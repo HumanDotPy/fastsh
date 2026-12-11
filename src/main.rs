@@ -530,7 +530,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check.")]
+    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check. Multi-line `wait_for` regexes (`\\r?\\n`, `(?s)`) must start within the last 16 KiB before new output.")]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
