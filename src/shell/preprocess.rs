@@ -713,12 +713,43 @@ pub fn preprocess_command(cmd: &str) -> String {
                     }
                 }
 
+                if cur == b'`' {
+                    // `deno_task_shell` parses a backtick body inside double quotes as an
+                    // unquoted command list, so it must get the unquoted rewrites rather than the
+                    // double-quote ones below (e.g. `"`printf %s \(`"` must still yield `(`).
+                    if let Some(end) = find_backtick_close(bytes, i) {
+                        out.push('`');
+                        out.push_str(&preprocess_command(&cmd[i + 1..end]));
+                        out.push('`');
+                        i = end + 1;
+                        continue;
+                    }
+                }
+
+                if cur == b'\\' && bytes.get(i + 1) == Some(&b'\\') {
+                    // POSIX `\\` is one literal backslash, but `deno_task_shell` 0.33 never treats
+                    // `\\` as an escape inside double quotes: a lone `\` stays literal unless the
+                    // next char is in its escape set. Emit a single `\` when the following char
+                    // cannot pair with it; keep `\\` before deno escape chars, line breaks and
+                    // the closing quote, where a single `\` would change the parse.
+                    let keep_pair = matches!(
+                        bytes.get(i + 2).copied(),
+                        None | Some(b'(' | b')' | b'~' | b'\'' | b'$' | b'`' | b'"' | b'\n' | b'\r')
+                    );
+                    out.push_str(if keep_pair { "\\\\" } else { "\\" });
+                    i += 2;
+                    continue;
+                }
+
                 if cur == b'\\' && i + 1 < bytes.len() {
                     let next_ch = cmd[i + 1..].chars().next().unwrap();
-                    if next_ch == '\'' {
-                        // `deno_task_shell` 0.33 mistakenly treats `\'` as an escape inside double
-                        // quotes instead of unquoted mode; emitting `\\'` preserves POSIX `\'`.
-                        out.push_str("\\\\'");
+                    if matches!(next_ch, '\'' | '(' | ')' | '~') {
+                        // `deno_task_shell` 0.33 mistakenly strips the backslash from `\'`, `\(`,
+                        // `\)`, and `\~` inside double quotes (violating POSIX §2.2.3). Emitting
+                        // `\\<ch>` preserves the literal backslash: the first `\` stays literal
+                        // (it is followed by `\`, not an escape char) and `\<ch>` becomes `<ch>`.
+                        out.push_str("\\\\");
+                        out.push(next_ch);
                     } else {
                         out.push('\\');
                         out.push(next_ch);
@@ -2334,6 +2365,19 @@ fn msys_drive_exists(letter: u8) -> bool {
     {
         true
     }
+}
+
+/// Returns the index of the backtick closing the one at `open`, skipping `\X` escape pairs.
+fn find_backtick_close(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut j = open + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'`' => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
 }
 
 pub(super) fn find_cmd_subst_close(cmd: &str, start_paren: usize) -> Option<usize> {

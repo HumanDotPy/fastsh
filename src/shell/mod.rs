@@ -2396,6 +2396,9 @@ mod tests {
             r#"ls "//server/share/""#
         );
         assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo "\\""#);
+        // Double-quoted `\\` emits one `\` unless the next char would pair with it in deno
+        assert_eq!(preprocess_command(r#"echo "a\\b""#), r#"echo "a\b""#);
+        assert_eq!(preprocess_command(r#"echo "a\\\(b""#), r#"echo "a\\\(b""#);
         assert_eq!(preprocess_command(r#"cat \\?\C:\foo"#), r#"cat \\?\C:\foo"#);
         assert_eq!(preprocess_command("sed /a/d file.txt"), "sed /a/d file.txt");
         assert_eq!(
@@ -4693,6 +4696,100 @@ mod tests {
             .unwrap();
         assert_eq!(r_dbl_bs.exit_code, 0, "stderr={}", r_dbl_bs.stderr);
         assert!(r_dbl_bs.stdout.ends_with("hi"), "stdout={:?}", r_dbl_bs.stdout);
+    }
+
+    #[tokio::test]
+    async fn double_quoted_backslash_escapes_preserve_parens_and_tilde_issue95() {
+        // Exact Issue #95 `echo` / `printf` repros and double-backslash collapsing
+        let cases = [
+            (r#"echo "drop\(close\(""#, "drop\\(close\\(\n"),
+            (r#"echo "\(\)\~""#, "\\(\\)\\~\n"),
+            (r#"printf '%s' "\~""#, "\\~"),
+            (r#"printf '%s' "\~foo""#, "\\~foo"),
+            (r#"printf '%s' "a\\(b\\)c\\~d""#, "a\\(b\\)c\\~d"),
+            // Nested & compound contexts
+            (
+                r#"printf '%s' $(printf '%s' "drop\(close\)")"#,
+                "drop\\(close\\)",
+            ),
+            (
+                r#"printf '%s' "$(printf '%s' "drop\(close\)")""#,
+                "drop\\(close\\)",
+            ),
+            (
+                r#"printf '%s' "${FASTSH_UNSET_95:-a\(b\)c\~d}""#,
+                "a\\(b\\)c\\~d",
+            ),
+            // Unquoted `\(`, `\)`, `\~` still strip their backslash per POSIX
+            (r#"printf '%s' \( \) \~"#, "()~"),
+            // Double-quoted POSIX specials (`\"`, `\$`, `` \` ``) still unescape
+            (r#"printf '%s' "\"\$x\`""#, "\"$x`"),
+            // `\\` collapses to one backslash, including before an escaped paren / tilde
+            (r#"printf '%s' "a\\b""#, "a\\b"),
+            (r#"printf '%s' "a\\\\b""#, "a\\\\b"),
+            (r#"printf '%s' "a\\\(b""#, "a\\\\(b"),
+            (r#"printf '%s' "a\\\~b""#, "a\\\\~b"),
+            (r#"printf '%s' "a\\\\(b""#, "a\\\\(b"),
+            (r#"printf '%s' "a\\\'b""#, "a\\\\'b"),
+            // Backtick bodies inside double quotes are unquoted command lists
+            (r#"printf '%s' "`printf '%s' \(`""#, "("),
+            (r#"printf '%s' "`printf '%s' \)\~`""#, ")~"),
+            (r#"printf '%s' "x`printf '%s' "a\(b"`y""#, "xa\\(by"),
+        ];
+        for (cmd, expected) in cases {
+            let res = run_command(cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(res.exit_code, 0, "cmd={cmd:?} stderr={}", res.stderr);
+            assert_eq!(res.stdout, expected, "cmd={cmd:?}");
+        }
+
+        // Full ASCII non-special punctuation & letter sweep inside double quotes
+        let sweep = "()[]{}+*?^.|/!@#%&-=:;,<>~'aAbBnNrRtT";
+        for ch in sweep.chars() {
+            let cmd = format!(r#"printf '%s' "\{ch}""#);
+            let expected = format!(r#"\{ch}"#);
+            let res = run_command(&cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(res.exit_code, 0, "ch={ch:?} stderr={}", res.stderr);
+            assert_eq!(res.stdout, expected, "ch={ch:?}");
+        }
+
+        // Real-world `rg` repro (both direct built-in fast path and piped LocalSet path)
+        let dir = std::env::temp_dir().join(format!("fastsh_issue95_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd_s = dir.to_string_lossy().to_string();
+        fs::write(
+            dir.join("sample.rs"),
+            "fn drop() {}\nlet _ = drop(x);\nlet _ = close(y);\nother()\n",
+        )
+        .unwrap();
+
+        let r_rg = run_command(
+            r#"rg -n "fn drop|drop\(|close\(" sample.rs"#,
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_rg.exit_code, 0, "stderr={}", r_rg.stderr);
+        assert!(r_rg.stdout.contains("1:fn drop() {}"), "stdout={:?}", r_rg.stdout);
+        assert!(r_rg.stdout.contains("2:let _ = drop(x);"), "stdout={:?}", r_rg.stdout);
+        assert!(r_rg.stdout.contains("3:let _ = close(y);"), "stdout={:?}", r_rg.stdout);
+        assert!(!r_rg.stdout.contains("other()"), "stdout={:?}", r_rg.stdout);
+
+        let r_pipe = run_command(
+            r#"cat sample.rs | rg "fn drop|drop\(|close\(""#,
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pipe.exit_code, 0, "stderr={}", r_pipe.stderr);
+        assert!(r_pipe.stdout.contains("fn drop() {}"), "stdout={:?}", r_pipe.stdout);
+        assert!(r_pipe.stdout.contains("let _ = drop(x);"), "stdout={:?}", r_pipe.stdout);
+        assert!(r_pipe.stdout.contains("let _ = close(y);"), "stdout={:?}", r_pipe.stdout);
+        assert!(!r_pipe.stdout.contains("other()"), "stdout={:?}", r_pipe.stdout);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
