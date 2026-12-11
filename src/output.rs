@@ -2108,8 +2108,30 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
             break;
         }
         let (kept_raw, mut body) = take_lossless_line_prefix(&lines, body_cap);
-        let (eff_kept, cursor) = build_slice_cursor(&sections, kept_raw, cursor_cap);
-        if eff_kept < kept_raw {
+        let (eff_kept, mut cursor) = build_slice_cursor(&sections, kept_raw, cursor_cap);
+        if eff_kept == 0
+            && kept_raw == 1
+            && !sections.is_empty()
+            && !sections[0].past_eof
+            && sections[0].body_start_idx < lines.len()
+            && body_cap > lines[0].len() + 17
+        {
+            let line_cap = body_cap.saturating_sub(lines[0].len() + 1);
+            let clipped = fit_head_utf8_fence_safe(lines[sections[0].body_start_idx], line_cap);
+            if !clipped.is_empty() {
+                body = format!("{}\n{}", lines[0], clipped);
+                let (_, next_cursor) =
+                    build_slice_cursor(&sections, sections[0].body_start_idx + 1, cursor_cap);
+                cursor = if next_cursor.is_empty() {
+                    format!(
+                        "[truncated mid-line at {}:L{}]",
+                        sections[0].file, sections[0].start_line
+                    )
+                } else {
+                    next_cursor
+                };
+            }
+        } else if eff_kept < kept_raw {
             // Trim orphan trailing header & preceding blank separator line.
             let mut trimmed_kept = eff_kept;
             while trimmed_kept > 0 && lines[trimmed_kept - 1].is_empty() {
@@ -4366,5 +4388,23 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
                 "cargo test job did not fold warnings:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn slice_overflow_oversized_first_line_emits_clipped_content_not_self_loop() {
+        let huge_line = "a".repeat(10_000);
+        let text = format!("==> minified.js:1-2 (of 2) <==\n{huge_line}\nb\n");
+        let rendered = format_slice_overflow(&text, 1024, &JumpHint::None);
+        assert!(rendered.len() <= 1024, "exceeded budget: {}", rendered.len());
+        assert!(rendered.contains("==> minified.js:1-2"), "missing header: {rendered}");
+        assert!(rendered.contains("aaaaaaaaaa"), "missing clipped line content: {rendered}");
+        assert!(
+            !rendered.contains("continue: slice minified.js:1-2"),
+            "self-referential cursor: {rendered}"
+        );
+        assert!(
+            rendered.contains("continue: slice minified.js:2-2"),
+            "expected continuation at line 2: {rendered}"
+        );
     }
 }

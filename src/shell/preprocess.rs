@@ -10,7 +10,8 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use super::exec::{is_builtin_name, is_control_flow_builtin};
 use super::fence::{
     canonicalize_clean, check_path_within_root_access, normalize_lexical_components,
-    normalize_windows_path, resolve_arg_path, PathAccess,
+    normalize_windows_path, raw_win32_trailing_dot_or_space_segment, resolve_arg_path,
+    validate_safe_write_path_components, PathAccess,
 };
 use super::fs_ops::{parse_slice_line_count, SliceCount};
 
@@ -1737,7 +1738,14 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
             continue;
         }
         if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
-            return Ok(input.to_string());
+            if bytes.get(i + 2) == Some(&b'<') {
+                seg.push_str("<<<");
+                i += 3;
+                continue;
+            }
+            out.push_str(&seg);
+            out.push_str(&input[i..]);
+            return Ok(out);
         }
         if b == b';' || b == b'\n' {
             mr_flush_segment(&mut out, &mut seg, table)?;
@@ -1746,7 +1754,7 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
             continue;
         }
         if b == b'&' {
-            if seg.ends_with('>') || bytes.get(i + 1) == Some(&b'>') {
+            if seg.ends_with('>') || seg.ends_with('<') || bytes.get(i + 1) == Some(&b'>') {
                 seg.push('&');
                 i += 1;
             } else if bytes.get(i + 1) == Some(&b'&') {
@@ -2700,11 +2708,22 @@ impl<'a> ArithParser<'a> {
             let cond = self.parse_log_or()?;
             if matches!(self.peek(), Some(ArithTok::Question)) {
                 self.next();
-                let t_val = self.parse_expr()?;
+                let saved_syntax = self.syntax_only;
+                if cond == 0 {
+                    self.syntax_only = true;
+                }
+                let t_val = self.parse_expr();
+                self.syntax_only = saved_syntax;
+                let t_val = t_val?;
                 if !matches!(self.next(), Some(ArithTok::Colon)) {
                     return Err("expected `:` in ternary arithmetic expression".to_string());
                 }
-                let f_val = self.parse_ternary()?;
+                if cond != 0 {
+                    self.syntax_only = true;
+                }
+                let f_val = self.parse_ternary();
+                self.syntax_only = saved_syntax;
+                let f_val = f_val?;
                 Ok(if cond != 0 { t_val } else { f_val })
             } else {
                 Ok(cond)
@@ -2718,7 +2737,13 @@ impl<'a> ArithParser<'a> {
         let mut lhs = self.parse_log_and()?;
         while matches!(self.peek(), Some(ArithTok::LogOr)) {
             self.next();
-            let rhs = self.parse_log_and()?;
+            let saved_syntax = self.syntax_only;
+            if lhs != 0 {
+                self.syntax_only = true;
+            }
+            let rhs = self.parse_log_and();
+            self.syntax_only = saved_syntax;
+            let rhs = rhs?;
             lhs = i64::from(lhs != 0 || rhs != 0);
         }
         Ok(lhs)
@@ -2728,7 +2753,13 @@ impl<'a> ArithParser<'a> {
         let mut lhs = self.parse_bit_or()?;
         while matches!(self.peek(), Some(ArithTok::LogAnd)) {
             self.next();
-            let rhs = self.parse_bit_or()?;
+            let saved_syntax = self.syntax_only;
+            if lhs == 0 {
+                self.syntax_only = true;
+            }
+            let rhs = self.parse_bit_or();
+            self.syntax_only = saved_syntax;
+            let rhs = rhs?;
             lhs = i64::from(lhs != 0 && rhs != 0);
         }
         Ok(lhs)
@@ -3708,7 +3739,35 @@ fn check_redirect_within_root(
     sim_cwd: Option<&Path>,
     root: Option<&Path>,
 ) -> Result<(), String> {
-    let (Some(redir), Some(r)) = (redirect.as_ref(), root) else {
+    let Some(redir) = redirect.as_ref() else {
+        return Ok(());
+    };
+    if matches!(redir.op, parser::RedirectOp::Output(_)) {
+        if let IoFile::Word(w) = &redir.io_file {
+            if let Some(raw) = literal_word_text(w) {
+                if !raw.is_empty() && raw != "/dev/null" && !raw.eq_ignore_ascii_case("NUL") {
+                    if let Some(bad) = raw_win32_trailing_dot_or_space_segment(&raw) {
+                        return Err(format!(
+                            "redirect: refusing to write unsafe Win32 path segment '{bad}' in '{raw}'"
+                        ));
+                    }
+                    let p = normalize_windows_path(&raw);
+                    let cand = if p.is_absolute()
+                        || matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
+                    {
+                        p
+                    } else if let Some(cur) = sim_cwd {
+                        cur.join(p)
+                    } else {
+                        p
+                    };
+                    validate_safe_write_path_components(&cand, false)
+                        .map_err(|e| format!("redirect: {raw}: {e}"))?;
+                }
+            }
+        }
+    }
+    let Some(r) = root else {
         return Ok(());
     };
     match &redir.io_file {
@@ -4643,13 +4702,28 @@ fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
     }
 }
 
-pub(super) fn rewrite_shell_words_into(list: &mut SequentialList, table: &RewriteTable) {
+fn word_needs_bash_eval_for_root(w: &parser::Word, under_root: bool) -> bool {
+    if under_root
+        && w.parts()
+            .iter()
+            .any(|p| matches!(p, WordPart::Variable(_) | WordPart::Command(_)))
+    {
+        return true;
+    }
+    word_needs_bash_eval(w)
+}
+
+pub(super) fn rewrite_shell_words_into(
+    list: &mut SequentialList,
+    table: &RewriteTable,
+    under_root: bool,
+) {
     for item in &mut list.items {
-        rewrite_words_sequence(&mut item.sequence, table);
+        rewrite_words_sequence(&mut item.sequence, table, under_root);
     }
 }
 
-fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable) {
+fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable, under_root: bool) {
     match seq {
         Sequence::ShellVar(ev) => {
             if word_needs_assign_eval(&ev.value) {
@@ -4664,29 +4738,32 @@ fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable) {
                 .into();
             }
         }
-        Sequence::Pipeline(p) => rewrite_words_pipeline(&mut p.inner, table),
+        Sequence::Pipeline(p) => rewrite_words_pipeline(&mut p.inner, table, under_root),
         Sequence::BooleanList(b) => {
-            rewrite_words_sequence(&mut b.current, table);
-            rewrite_words_sequence(&mut b.next, table);
+            rewrite_words_sequence(&mut b.current, table, under_root);
+            rewrite_words_sequence(&mut b.next, table, under_root);
         }
     }
 }
 
-fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable) {
+fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable, under_root: bool) {
     match inner {
-        PipelineInner::Command(c) => rewrite_words_command(c, table),
+        PipelineInner::Command(c) => rewrite_words_command(c, table, under_root),
         PipelineInner::PipeSequence(ps) => {
-            rewrite_words_command(&mut ps.current, table);
-            rewrite_words_pipeline(&mut ps.next, table);
+            rewrite_words_command(&mut ps.current, table, under_root);
+            rewrite_words_pipeline(&mut ps.next, table, under_root);
         }
     }
 }
 
-fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable) {
+fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_root: bool) {
     match &mut cmd.inner {
         CommandInner::Simple(simple) => {
             let redir_needs = cmd.redirect.as_ref().is_some_and(redirect_needs_bash_eval);
-            let cmd_needs = simple.args.iter().any(word_needs_bash_eval)
+            let cmd_needs = simple
+                .args
+                .iter()
+                .any(|w| word_needs_bash_eval_for_root(w, under_root))
                 || simple.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
                 || redir_needs;
             if cmd_needs {
@@ -4707,7 +4784,7 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable) {
             }
         }
         CommandInner::Subshell(sub) => {
-            rewrite_shell_words_into(sub, table);
+            rewrite_shell_words_into(sub, table, under_root);
         }
     }
 }

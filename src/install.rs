@@ -1097,11 +1097,13 @@ fn is_clean_fastsh_cli_rhs(rhs: &str) -> bool {
             Quote::Double => match b {
                 b'`' => return false,
                 b'$' if bytes.get(i + 1) == Some(&b'(') => return false,
+                b'\\' if bytes.get(i + 1) == Some(&b'\\') => {
+                    i += 2;
+                    continue;
+                }
+                b'\\' if bytes.get(i + 1) == Some(&b'"') => return false,
                 b'"' => {
                     if bytes.get(i + 1) == Some(&b'"') {
-                        if i > 0 && bytes[i - 1] == b'\\' {
-                            return false;
-                        }
                         i += 2;
                         continue;
                     }
@@ -7388,5 +7390,13 @@ model:
         assert!(!rules_after.contains(RULE_BLOCK_START));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pretooluse_rejects_backslash_quote_desync() {
+        assert!(!is_clean_fastsh_cli_rhs(r#"fastsh run "x\"y" ; whoami # ""#));
+        assert!(!is_clean_fastsh_cli_rhs(r#"fastsh run "x\\\"y" ; whoami # ""#));
+        assert!(is_clean_fastsh_cli_rhs(r#"fastsh run "c:\users\foo""#));
+        assert!(is_clean_fastsh_cli_rhs(r#"fastsh run "c:\users\foo\\""#));
     }
 }

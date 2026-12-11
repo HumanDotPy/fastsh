@@ -92,6 +92,7 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Result<String, String> {
+    let sums_text = sums_text.strip_prefix('\u{FEFF}').unwrap_or(sums_text);
     for raw_line in sums_text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -248,11 +249,16 @@ async fn stream_download_to_file(
     let mut file = File::create(dst)
         .map_err(|e| format!("failed to create temp file '{}': {e}", dst.display()))?;
     let mut total = 0usize;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("download read error: {e}"))?
-    {
+    loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(dst);
+                return Err(format!("download read error: {e}"));
+            }
+        };
         total += chunk.len();
         if total > max_bytes {
             drop(file);
@@ -481,5 +487,13 @@ mod tests {
         assert!(keep_other.exists(), "unrelated files must remain untouched");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_sha256_for_asset_strips_utf8_bom() {
+        let hex = "a".repeat(64);
+        let sums = format!("\u{FEFF}{hex}  fastsh-windows-x86_64.exe\n");
+        let parsed = parse_sha256_for_asset(&sums, "fastsh-windows-x86_64.exe").unwrap();
+        assert_eq!(parsed, hex);
     }
 }

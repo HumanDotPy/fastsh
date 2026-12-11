@@ -2736,7 +2736,7 @@ fn detect_alerts(
                     substantive.join(", ")
                 }
             };
-            let sig_short = &sig[..sig.len().min(6)];
+            let sig_short: String = sig.chars().take(6).collect();
             let mut params = serde_json::Map::new();
             params.insert("streak".to_string(), serde_json::json!(best_streak));
             params.insert("total".to_string(), serde_json::json!(total));

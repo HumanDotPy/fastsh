@@ -112,14 +112,15 @@ impl SessionOutputState {
     /// Extracts an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES` before `cursor`,
     /// aligned to a UTF-8 char boundary and (when a newline exists in the overlap) to line start.
     /// Returns `(text, prev_byte_or_nl, end_offset, generation)`.
-    fn snapshot_window_from(&self, cursor: u64) -> (String, u8, u64, u64) {
+    fn snapshot_window_from(&self, cursor: u64, floor_offset: u64) -> (String, u8, u64, u64) {
         let end = self.end_offset();
         if self.buf.is_empty() || cursor >= end {
             return (String::new(), b'\n', end, self.generation);
         }
+        let floor = floor_offset.max(self.base_offset);
         let raw_from = cursor
             .saturating_sub(REGEX_SCAN_OVERLAP_BYTES as u64)
-            .max(self.base_offset);
+            .max(floor);
         let mut start_idx = (raw_from - self.base_offset) as usize;
         let cursor_idx = (cursor.max(self.base_offset) - self.base_offset)
             .min(self.buf.len() as u64) as usize;
@@ -414,7 +415,7 @@ impl SessionManager {
         self.ensure_capacity_before_spawn()?;
 
         let env = runner_win::cached_process_env();
-        let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
+        let launch = resolve_session_command_with_root(cmd, &resolved_cwd, &env, root)?;
 
         let mut child = match launch {
             SessionLaunch::Direct(program, args, launch_env) => {
@@ -1002,9 +1003,10 @@ fn wait_for_session_condition(
         WaitForSpec::Regex(matcher) => {
             let matched;
             let mut guard = lock_unpoisoned(lock);
-            let mut scan_cursor = start_cursor
+            let floor_offset = start_cursor
                 .unwrap_or(guard.base_offset)
                 .max(guard.base_offset);
+            let mut scan_cursor = floor_offset;
             let mut last_gen: Option<u64> = None;
             loop {
                 if is_cancelled(cancel) {
@@ -1014,7 +1016,7 @@ fn wait_for_session_condition(
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
                     let (snap, prev_byte, end_offset, snap_gen) =
-                        guard.snapshot_window_from(scan_cursor);
+                        guard.snapshot_window_from(scan_cursor, floor_offset);
                     last_gen = Some(snap_gen);
                     if !snap.is_empty() {
                         drop(guard);
@@ -1141,10 +1143,20 @@ fn is_valid_env_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+#[cfg(test)]
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
+) -> Result<SessionLaunch, String> {
+    resolve_session_command_with_root(cmd, cwd, env, None)
+}
+
+fn resolve_session_command_with_root(
+    cmd: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    root: Option<&Path>,
 ) -> Result<SessionLaunch, String> {
     let normalized = shell::preprocess_command(cmd);
     if let Ok(list) = parser::parse(&normalized) {
@@ -1220,11 +1232,30 @@ fn resolve_session_command(
                                                     }
                                                     parts.drain(..idx);
                                                 }
+                                                let has_sep = parts[0].contains('/')
+                                                    || parts[0].contains('\\')
+                                                    || parts[0].contains(':');
+                                                if let Some(r) = root {
+                                                    if has_sep {
+                                                        let p = shell::normalize_windows_path(&parts[0]);
+                                                        let cand = if p.is_absolute() {
+                                                            p
+                                                        } else {
+                                                            cwd.join(p)
+                                                        };
+                                                        shell::check_path_within_root(r, &cand)?;
+                                                    }
+                                                }
                                                 let prog = runner_win::resolve_executable(
                                                     OsStr::new(&parts[0]),
                                                     cwd,
                                                     &eff_env,
                                                 )?;
+                                                if let Some(r) = root {
+                                                    if has_sep {
+                                                        shell::check_path_within_root(r, &prog)?;
+                                                    }
+                                                }
                                                 let args: Vec<OsString> = parts
                                                     .into_iter()
                                                     .skip(1)
@@ -1934,7 +1965,7 @@ mod tests {
         let mut cursor = 0u64;
         for _ in 0..256 {
             st.push_bytes(line.as_bytes());
-            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor);
+            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor, 0);
             assert_eq!(prev_byte, b'\n');
             assert!(
                 win.len() <= REGEX_SCAN_OVERLAP_BYTES + line.len() + 256,
@@ -1944,7 +1975,7 @@ mod tests {
             cursor = end;
         }
         st.push_bytes(b"READY_TOKEN\n");
-        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor);
+        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor, 0);
         assert_eq!(prev_byte, b'\n');
         assert!(win.contains("READY_TOKEN"));
 
@@ -2064,5 +2095,41 @@ mod tests {
             Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
         };
         assert!(err.contains("KEY=VAL"), "got: {err}");
+    }
+
+    #[test]
+    fn session_start_blocks_out_of_root_executable_paths() {
+        let base = std::env::temp_dir().join(format!("fastsh_sess_root_exec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("sandbox");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let marker = outside.join("ran.txt");
+        let evil = outside.join("evil.cmd");
+        std::fs::write(
+            &evil,
+            format!("@echo off\r\necho pwned > \"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+
+        let mgr = SessionManager::new();
+        let cwd = root.to_string_lossy().into_owned();
+        let abs_evil = evil.to_string_lossy().replace('\\', "/");
+        for cmd in [
+            "../outside/evil.cmd".to_string(),
+            format!("\"{abs_evil}\""),
+        ] {
+            let err = mgr
+                .start_with_root_opts_cancel(&cmd, Some(&cwd), Some(&root), None, Some(1000), None)
+                .expect_err(&format!("expected --root block for {cmd}"));
+            assert!(
+                err.contains("blocked by --root"),
+                "{cmd}: unexpected error: {err}"
+            );
+            assert!(!marker.exists(), "{cmd}: evil.cmd should never execute");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

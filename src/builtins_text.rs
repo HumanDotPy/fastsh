@@ -3468,6 +3468,8 @@ impl Default for AwkVm {
     }
 }
 
+const MAX_AWK_FIELD_IDX: usize = 1_000_000;
+
 impl AwkVm {
     fn aborted(&self) -> bool {
         self.stats
@@ -3573,11 +3575,16 @@ impl AwkVm {
         }
     }
 
-    fn set_field(&mut self, idx: usize, val: AwkVal) {
+    fn set_field(&mut self, idx: usize, val: AwkVal) -> Result<(), String> {
+        if idx > MAX_AWK_FIELD_IDX {
+            return Err(format!(
+                "awk: field index {idx} exceeds maximum ({MAX_AWK_FIELD_IDX})"
+            ));
+        }
         if idx == 0 {
             let s = val.to_awk_str().into_owned();
             self.split_fields(&s);
-            return;
+            return Ok(());
         }
         if idx >= self.field_count {
             if self.fields.len() <= idx {
@@ -3601,6 +3608,7 @@ impl AwkVm {
             self.fields[0] = AwkVal::from_input(rebuilt);
         }
         self.pinned &= !awk_pin("NF");
+        Ok(())
     }
 
     fn get_var(&self, name: &str) -> AwkVal {
@@ -3622,6 +3630,37 @@ impl AwkVm {
     }
 
     fn set_var(&mut self, name: String, val: AwkVal) {
+        if name == "NF" {
+            const MAX_AWK_NF: usize = 1_000_000;
+            let new_nf = awk_record_no_seed(&val).min(MAX_AWK_NF);
+            let new_count = new_nf + 1;
+            if self.fields.len() < new_count {
+                self.fields.resize(new_count, AwkVal::Str(String::new()));
+            }
+            if new_count > self.field_count {
+                for slot in &mut self.fields[self.field_count..new_count] {
+                    *slot = AwkVal::Str(String::new());
+                }
+            }
+            self.field_count = new_count;
+            let rebuilt = if self.field_count > 1 {
+                self.fields[1..self.field_count]
+                    .iter()
+                    .map(|v| v.to_awk_str())
+                    .collect::<Vec<_>>()
+                    .join(&self.ofs)
+            } else {
+                String::new()
+            };
+            if self.fields.is_empty() {
+                self.fields.push(AwkVal::from_input(rebuilt));
+            } else {
+                self.fields[0] = AwkVal::from_input(rebuilt);
+            }
+            self.pinned &= !awk_pin("NF");
+            self.vars.insert(name, AwkVal::Num(new_nf as f64));
+            return;
+        }
         self.pinned |= awk_pin(&name);
         if name == "FS" {
             self.fs = val.to_awk_str().into_owned();
@@ -3681,12 +3720,19 @@ impl AwkVm {
         }
     }
 
-    fn eval_lvalue_set(&mut self, lv: &AwkLValue, key_opt: Option<String>, idx_opt: Option<usize>, val: AwkVal) {
+    fn eval_lvalue_set(
+        &mut self,
+        lv: &AwkLValue,
+        key_opt: Option<String>,
+        idx_opt: Option<usize>,
+        val: AwkVal,
+    ) -> Result<(), String> {
         match lv {
             AwkLValue::Var(name) => self.set_var(name.clone(), val),
-            AwkLValue::Field(_) => self.set_field(idx_opt.unwrap_or(0), val),
+            AwkLValue::Field(_) => self.set_field(idx_opt.unwrap_or(0), val)?,
             AwkLValue::ArrElem { arr, .. } => self.set_arr(arr, key_opt.unwrap_or_default(), val),
         }
+        Ok(())
     }
 
     fn eval_expr(&mut self, expr: &AwkExpr, depth: usize) -> Result<AwkVal, String> {
@@ -3730,21 +3776,21 @@ impl AwkVm {
             AwkExpr::PreInc { target, delta } => {
                 let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
                 let next = AwkVal::Num(cur.as_num() + *delta);
-                self.eval_lvalue_set(target, key_opt, idx_opt, next.clone());
+                self.eval_lvalue_set(target, key_opt, idx_opt, next.clone())?;
                 Ok(next)
             }
             AwkExpr::PostInc { target, delta } => {
                 let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
                 let old_num = cur.as_num();
                 let next = AwkVal::Num(old_num + *delta);
-                self.eval_lvalue_set(target, key_opt, idx_opt, next);
+                self.eval_lvalue_set(target, key_opt, idx_opt, next)?;
                 Ok(AwkVal::Num(old_num))
             }
             AwkExpr::Assign { target, op, rhs } => {
                 if *op == AwkAssignOp::Assign {
                     let rval = self.eval_expr(rhs, depth + 1)?;
                     let (_, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
-                    self.eval_lvalue_set(target, key_opt, idx_opt, rval.clone());
+                    self.eval_lvalue_set(target, key_opt, idx_opt, rval.clone())?;
                     Ok(rval)
                 } else {
                     let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
@@ -3771,7 +3817,7 @@ impl AwkVm {
                         AwkAssignOp::Assign => unreachable!(),
                     };
                     let nv = AwkVal::Num(v);
-                    self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone());
+                    self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone())?;
                     Ok(nv)
                 }
             }
@@ -3986,12 +4032,13 @@ impl AwkVm {
                     let mut list = Vec::new();
                     let mut last = 0usize;
                     let _ = rm.find_iter(s.as_bytes(), |m| {
-                        if m.start() >= last && m.end() > m.start() {
-                            if let Some(seg) = s.get(last..m.start()) {
-                                list.push(seg.to_string());
-                                last = m.end();
-                                return true;
-                            }
+                        if m.end() <= m.start() || m.start() < last {
+                            return true;
+                        }
+                        if let Some(seg) = s.get(last..m.start()) {
+                            list.push(seg.to_string());
+                            last = m.end();
+                            return true;
                         }
                         false
                     });
@@ -4071,7 +4118,7 @@ impl AwkVm {
                     SubTarget::WholeLine => self.split_fields(&res),
                     SubTarget::Var(v) => self.set_var(v, AwkVal::from_input(res)),
                     SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::from_input(res)),
-                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res)),
+                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res))?,
                     SubTarget::None => {}
                 }
                 Ok(AwkVal::Num(count as f64))
@@ -6551,5 +6598,27 @@ mod tests {
             };
         }
         drop(deep_stmt);
+    }
+
+    #[tokio::test]
+    async fn awk_set_field_index_cap_exits_2_and_skips_end() {
+        let r = crate::shell::run_command(
+            "printf 'hello\\n' | awk '{ $2000000 = 1 } END { print \"end\" }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 2, "expected exit 2, stdout={} stderr={}", r.stdout, r.stderr);
+        assert!(
+            r.stderr.contains("exceeds maximum") && r.stderr.contains("2000000"),
+            "expected field-index diagnostic on stderr, got: {}",
+            r.stderr
+        );
+        assert!(
+            !r.stdout.contains("end"),
+            "END block must not run after field index error, stdout={}",
+            r.stdout
+        );
     }
 }

@@ -5149,4 +5149,100 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn v143_audit_shell_and_awk_regressions() {
+        let base = std::env::temp_dir().join(format!("fastsh_v143_audit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sandbox = base.join("sandbox");
+        let outside = base.join("outside");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "TOPSECRET\n").unwrap();
+        fs::write(sandbox.join("inside.txt"), "ok\n").unwrap();
+
+        let cwd_s = sandbox.to_string_lossy().into_owned();
+        let outside_slash = outside.to_string_lossy().replace('\\', "/");
+
+        // 1. --root fence must block ${...} param subcommand read/write/glob outside root
+        let r_param = run_command_with_root(
+            &format!("echo \"${{UNSET:-$(cat < {outside_slash}/secret.txt)}}\""),
+            Some(&cwd_s),
+            Some(5_000),
+            Some(&sandbox),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_param.exit_code, 0, "param subcommand bypassed --root: out={}", r_param.stdout);
+        assert!(!r_param.stdout.contains("TOPSECRET"));
+
+        // 2. --root fence must block unquoted variable globbing outside root
+        let r_glob = run_command_with_root(
+            &format!("P=\"{outside_slash}/*\"; echo $P"),
+            Some(&cwd_s),
+            Some(5_000),
+            Some(&sandbox),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_glob.exit_code, 0, "unquoted $P glob bypassed --root: out={}", r_glob.stdout);
+        assert!(!r_glob.stdout.contains("secret.txt"));
+
+        // 3. Shell output redirect must block Win32 ADS, DOS device, and trailing dot
+        for bad_redir in [
+            "echo x > file.txt:ads",
+            "echo x > CON",
+            "echo x > \"trailing.\"",
+        ] {
+            let r_bad = run_command(bad_redir, Some(&cwd_s), Some(5_000))
+                .await
+                .unwrap();
+            assert_ne!(
+                r_bad.exit_code, 0,
+                "expected unsafe redirect to fail for `{bad_redir}`, got out={} err={}",
+                r_bad.stdout, r_bad.stderr
+            );
+        }
+
+        // 4. ArithParser short-circuit in &&, ||, ?:
+        let r_arith = run_command(
+            "echo $(( 0 ? 1/0 : 42 )) $(( 0 && 1/0 )) $(( 1 || 1/0 ))",
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_arith.exit_code, 0, "err={}", r_arith.stderr);
+        assert_eq!(r_arith.stdout.trim(), "42 0 1");
+
+        // 5. POSIX test 3-arg precedence with "!" as operand
+        let r_test = run_command("test \"!\" = \"!\" && echo YES", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_test.exit_code, 0, "err={}", r_test.stderr);
+        assert_eq!(r_test.stdout.trim(), "YES");
+
+        // 6. awk NF assignment updates $0 and trailing fields; split handles zero-width regex
+        let r_awk = run_command(
+            "printf 'a b c\\n' | awk '{ NF = 2; print $0 \"|\" $3 }'",
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_awk.exit_code, 0, "err={}", r_awk.stderr);
+        assert_eq!(r_awk.stdout.trim(), "a b|");
+
+        let r_split = run_command(
+            "awk 'BEGIN { n = split(\"a  b\", arr, / */); print n, arr[1], arr[2] }'",
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_split.exit_code, 0, "err={}", r_split.stderr);
+        assert_eq!(r_split.stdout.trim(), "2 a b");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

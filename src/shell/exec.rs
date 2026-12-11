@@ -39,7 +39,8 @@ use crate::workspace_cache;
 
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
-    normalize_windows_path, resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
+    normalize_windows_path, raw_win32_trailing_dot_or_space_segment, resolve_arg_path, resolve_cwd,
+    validate_safe_write_path_components, ExecCtx, PathAccess,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
@@ -1100,8 +1101,9 @@ pub(crate) fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str)
 fn is_builtin_opted_out_env(
     spec: &BuiltinSpec,
     env: Option<&HashMap<OsString, OsString>>,
+    has_root: bool,
 ) -> bool {
-    if spec.control_flow {
+    if has_root || spec.control_flow {
         return false;
     }
     let val_opt = match env {
@@ -1111,8 +1113,8 @@ fn is_builtin_opted_out_env(
     val_opt.is_some_and(|v| parse_no_builtin_opt_out(&v, spec.name))
 }
 
-fn is_builtin_opted_out_state(spec: &BuiltinSpec, state: &ShellState) -> bool {
-    if spec.control_flow {
+fn is_builtin_opted_out_state(spec: &BuiltinSpec, state: &ShellState, has_root: bool) -> bool {
+    if has_root || spec.control_flow {
         return false;
     }
     state
@@ -1253,7 +1255,7 @@ fn resolve_safe_external_fallback(
 impl ShellCommand for OptOutBuiltinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.record_fallback_from_env(context.state.env_vars());
-        if is_builtin_opted_out_state(self.spec, &context.state) {
+        if is_builtin_opted_out_state(self.spec, &context.state, self.ctx.root.is_some()) {
             ExternalWinCommand {
                 command_name: self.spec.name.to_string(),
                 ctx: self.ctx.clone(),
@@ -1453,6 +1455,7 @@ fn expand_unquoted_glob(
     state: &ShellState,
     text_parts: Vec<EvalTextPart>,
     no_glob: bool,
+    root: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
     if no_glob
         || !text_parts.iter().any(|p| match p {
@@ -1515,10 +1518,43 @@ fn expand_unquoted_glob(
         }
     }
     let pattern = if is_abs {
-        pattern_text
+        pattern_text.clone()
     } else {
         format!("{}/{}", cwd.display(), pattern_text)
     };
+    if let Some(r) = root {
+        if pattern_text.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(format!(
+                "[blocked by --root: glob pattern '{current_text}' traverses parent directory under --root]"
+            ));
+        }
+        let mut static_prefix = String::new();
+        for seg in pattern_text.split(['/', '\\']) {
+            if seg.chars().any(|c| matches!(c, '?' | '*' | '[')) {
+                break;
+            }
+            if !static_prefix.is_empty() && !static_prefix.ends_with('/') {
+                static_prefix.push('/');
+            }
+            static_prefix.push_str(seg);
+        }
+        let base_check = if static_prefix.is_empty() {
+            cwd.to_path_buf()
+        } else {
+            let norm = normalize_windows_path(&static_prefix);
+            if norm.is_absolute()
+                || matches!(
+                    norm.components().next(),
+                    Some(std::path::Component::Prefix(_))
+                )
+            {
+                norm
+            } else {
+                cwd.join(norm)
+            }
+        };
+        check_path_within_root_access(r, &base_check, PathAccess::Read)?;
+    }
     let opts = glob::MatchOptions {
         case_sensitive: false,
         require_literal_separator: true,
@@ -1529,7 +1565,15 @@ fn expand_unquoted_glob(
     };
     match glob::glob_with(&pattern, opts) {
         Ok(paths) => {
-            let paths: Vec<PathBuf> = paths.into_iter().filter_map(Result::ok).collect();
+            let paths: Vec<PathBuf> = paths
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|p| {
+                    root.is_none_or(|r| {
+                        check_path_within_root_access(r, p, PathAccess::Read).is_ok()
+                    })
+                })
+                .collect();
             if paths.is_empty() {
                 if options.contains(ShellOptions::FAILGLOB) {
                     Err(format!("glob: no matches found '{pattern}'"))
@@ -1590,12 +1634,13 @@ fn execute_sub_raw<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
         let mut list = sub;
         let is_arith = is_arith_subst_list(&list);
         uppercase_var_names(&mut list);
-        rewrite_shell_words_into(&mut list, table);
+        rewrite_shell_words_into(&mut list, table, root.is_some());
         rewrite_dynamic_commands(&mut list);
         let (stdout_r, stdout_w) = pipe();
         let out_handle = tokio::task::spawn_blocking(move || {
@@ -1623,6 +1668,7 @@ fn eval_param_sub_snippet<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
@@ -1641,6 +1687,10 @@ fn eval_param_sub_snippet<'a>(
         let mut parsed =
             parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
         uppercase_var_names(&mut parsed);
+        if root.is_some() {
+            let mut info = AstWalkInfo::default();
+            collect_ast_commands(&parsed, state.cwd(), root, table, &mut info)?;
+        }
         let Some(first_item) = parsed.items.pop() else {
             return Ok(String::new());
         };
@@ -1666,6 +1716,7 @@ fn eval_param_sub_snippet<'a>(
             stdin,
             stderr,
             table,
+            root,
             depth + 1,
         )
         .await?;
@@ -1700,6 +1751,7 @@ fn eval_param_word_str<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
@@ -1796,6 +1848,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1814,6 +1867,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1834,6 +1888,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1865,6 +1920,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1930,6 +1986,7 @@ fn eval_param_body<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
@@ -1962,6 +2019,7 @@ fn eval_param_body<'a>(
                         stdin,
                         stderr,
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?
@@ -1980,6 +2038,7 @@ fn eval_param_body<'a>(
                         stdin,
                         stderr,
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?;
@@ -2003,6 +2062,7 @@ fn eval_param_body<'a>(
                         stdin,
                         stderr,
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?
@@ -2026,6 +2086,7 @@ fn eval_param_body<'a>(
                             stdin,
                             stderr,
                             table,
+                            root,
                             depth + 1,
                         )
                         .await?
@@ -2044,6 +2105,7 @@ fn eval_param_body<'a>(
                     stdin,
                     stderr,
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -2060,6 +2122,7 @@ fn eval_param_body<'a>(
                     stdin,
                     stderr,
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -2081,6 +2144,7 @@ fn eval_word_parts_inner_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
@@ -2123,11 +2187,13 @@ fn eval_word_parts_inner_bash<'a>(
                             stdin.clone(),
                             stderr.clone(),
                             table,
+                            root,
                             depth + 1,
                         )
                         .await?
                     } else {
-                        execute_sub_raw(sub, state, stdin.clone(), stderr.clone(), table).await?
+                        execute_sub_raw(sub, state, stdin.clone(), stderr.clone(), table, root)
+                            .await?
                     };
                     Some(val)
                 }
@@ -2142,6 +2208,7 @@ fn eval_word_parts_inner_bash<'a>(
                         stdin.clone(),
                         stderr.clone(),
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?;
@@ -2171,6 +2238,7 @@ fn eval_word_parts_inner_bash<'a>(
                                 state,
                                 std::mem::take(&mut current_text),
                                 no_glob,
+                                root,
                             )?);
                         }
                         continue;
@@ -2180,6 +2248,7 @@ fn eval_word_parts_inner_bash<'a>(
                             state,
                             std::mem::take(&mut current_text),
                             no_glob,
+                            root,
                         )?);
                     }
                     let n = fields.len();
@@ -2190,6 +2259,7 @@ fn eval_word_parts_inner_bash<'a>(
                                 state,
                                 std::mem::take(&mut current_text),
                                 no_glob,
+                                root,
                             )?);
                         }
                     }
@@ -2200,7 +2270,7 @@ fn eval_word_parts_inner_bash<'a>(
             if in_quotes || no_word_split {
                 result.push(text_parts_concat(current_text));
             } else {
-                result.extend(expand_unquoted_glob(state, current_text, no_glob)?);
+                result.extend(expand_unquoted_glob(state, current_text, no_glob, root)?);
             }
         }
         Ok(result)
@@ -2228,6 +2298,7 @@ fn eval_word_parts_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
@@ -2248,6 +2319,7 @@ fn eval_word_parts_bash<'a>(
                 stdin.clone(),
                 stderr.clone(),
                 table,
+                root,
                 depth,
             )
             .await?;
@@ -2320,12 +2392,19 @@ async fn open_output_redirect_async(
         return Ok((ShellPipeWriter::null(), None));
     }
     tokio::task::spawn_blocking(move || {
+        if let Some(bad) = raw_win32_trailing_dot_or_space_segment(&raw_path) {
+            return Err(format!(
+                "redirect: refusing to write unsafe Win32 path segment '{bad}' in '{raw_path}'"
+            ));
+        }
         let norm = normalize_windows_path(&raw_path);
         let resolved = if norm.is_absolute() {
             norm
         } else {
             resolve_arg_path(&cwd, &raw_path)
         };
+        validate_safe_write_path_components(&resolved, false)
+            .map_err(|e| format!("redirect: {raw_path}: {e}"))?;
         if let Some(ref r) = root {
             check_path_within_root_access(r, &resolved, PathAccess::Write)?;
         }
@@ -2367,6 +2446,7 @@ impl ShellCommand for ParamCommand {
             .boxed_local();
         };
         let table = self.table.clone();
+        let root = self.ctx.root.clone();
         Box::pin(async move {
             let (outer_dq, body) = match decode_param_payload(&hex) {
                 Ok(b) => b,
@@ -2385,6 +2465,7 @@ impl ShellCommand for ParamCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                root.as_deref(),
                 0,
             )
             .await
@@ -2430,6 +2511,7 @@ impl ShellCommand for SetVarCommand {
             .boxed_local();
         };
         let table = self.table.clone();
+        let root = self.ctx.root.clone();
         Box::pin(async move {
             let mut eval_state = context.state.clone();
             let mut changes = Vec::new();
@@ -2442,6 +2524,7 @@ impl ShellCommand for SetVarCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                root.as_deref(),
                 0,
             ))
             .await;
@@ -2500,6 +2583,7 @@ async fn apply_redirect_specs_async(
                     orig_stdin.clone(),
                     orig_stderr.clone(),
                     table,
+                    ctx.root.as_deref(),
                     0,
                 )
                 .await?;
@@ -2732,6 +2816,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    ctx.root.as_deref(),
                     0,
                 )
                 .await
@@ -2790,6 +2875,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    ctx.root.as_deref(),
                     0,
                 )
                 .await
@@ -3458,7 +3544,12 @@ fn run_test_sync(
             }
         }
         3 => {
-            if slice[0] == "!" {
+            if matches!(
+                slice[1].as_str(),
+                "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+            ) {
+                eval_test_binary(&slice[0], &slice[1], &slice[2])
+            } else if slice[0] == "!" {
                 eval_test_unary(&slice[1], &slice[2], cwd, ctx).map(|b| !b)
             } else {
                 eval_test_binary(&slice[0], &slice[1], &slice[2])
@@ -4240,6 +4331,15 @@ impl ShellCommand for ExternalWinCommand {
             let stats_for_ext = ctx.stats.clone();
             let abort_ev = ctx.abort_event.clone();
             let code = tokio::task::spawn_blocking(move || {
+                let has_sep = command_name.contains('/')
+                    || command_name.contains('\\')
+                    || command_name.contains(':');
+                if ctx.root.is_some() && has_sep {
+                    if let Err(msg) = ctx.resolve_path(&cwd, &command_name, PathAccess::Read) {
+                        let _ = stderr.write_line(&msg);
+                        return 1;
+                    }
+                }
                 let exe = match runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
                     Ok(p) => p,
                     Err(msg) => {
@@ -4247,6 +4347,16 @@ impl ShellCommand for ExternalWinCommand {
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
+                if let Some(ref root) = ctx.root {
+                    if has_sep {
+                        if let Err(msg) =
+                            check_path_within_root_access(root, &exe, PathAccess::Read)
+                        {
+                            let _ = stderr.write_line(&msg);
+                            return 1;
+                        }
+                    }
+                }
                 let res = runner_win::run_external(
                     &exe,
                     &args,
@@ -4521,9 +4631,14 @@ async fn try_direct_external(
         return Ok(None);
     }
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
-        if spec.control_flow || !is_builtin_opted_out_env(spec, None) {
+        if spec.control_flow || !is_builtin_opted_out_env(spec, None, root.is_some()) {
             return Ok(None);
         }
+    }
+    // Under --root, defer path-qualified executables to ExternalWinCommand so
+    // pre- and post-resolution root fence checks are enforced consistently.
+    if root.is_some() && (name.contains('/') || name.contains('\\') || name.contains(':')) {
+        return Ok(None);
     }
     // Preserve live FASTSH_NO_BUILTIN propagation to nested child processes.
     if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
@@ -4703,7 +4818,7 @@ async fn try_direct_builtin(
     if spec.direct_tier == DirectTier::None
         || (spec.case_sensitive_deno && name != lower)
         || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
-        || is_builtin_opted_out_env(spec, None)
+        || is_builtin_opted_out_env(spec, None, root.is_some())
     {
         return Ok(None);
     }
@@ -4845,7 +4960,7 @@ async fn try_direct_builtin(
             let ctx_ext = ctx.clone();
             let lower_owned = lower.clone();
             let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-            let ext_res = tokio::task::spawn_blocking(move || {
+            let mut ext_handle = tokio::task::spawn_blocking(move || {
                 runner_win::run_external::<std::io::Empty>(
                     &exe,
                     &os_args,
@@ -4856,9 +4971,73 @@ async fn try_direct_builtin(
                     &ctx_ext.stats.abort_flag,
                     ctx_ext.abort_event.as_deref(),
                 )
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?;
+            });
+            let ext_res = if cancel.is_none() && timeout_ms.is_none() {
+                ext_handle
+                    .await
+                    .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
+            } else {
+                enum ExtRaceOutcome {
+                    Done(
+                        Result<Result<runner_win::ExternalResult, String>, tokio::task::JoinError>,
+                    ),
+                    Cancelled,
+                    TimedOut,
+                }
+                let cancel_fut = async {
+                    match cancel {
+                        Some(c) => c.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let timeout_fut = async {
+                    match ext_deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            tokio::time::sleep(rem).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let outcome = tokio::select! {
+                    res = &mut ext_handle => ExtRaceOutcome::Done(res),
+                    _ = cancel_fut => ExtRaceOutcome::Cancelled,
+                    _ = timeout_fut => ExtRaceOutcome::TimedOut,
+                };
+                match outcome {
+                    ExtRaceOutcome::Done(res) => {
+                        res.map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
+                    }
+                    aborted @ (ExtRaceOutcome::Cancelled | ExtRaceOutcome::TimedOut) => {
+                        let is_timeout = matches!(aborted, ExtRaceOutcome::TimedOut);
+                        if is_timeout {
+                            stats.timed_out.store(true, Ordering::Release);
+                        }
+                        stats.abort_flag.store(true, Ordering::Release);
+                        if let Some(ref ev) = abort_event {
+                            runner_win::signal_event(ev);
+                        }
+                        match tokio::time::timeout(Duration::from_millis(120), &mut ext_handle)
+                            .await
+                        {
+                            Ok(Ok(Ok(mut r))) => {
+                                r.exit_code = 124;
+                                r.timed_out = is_timeout;
+                                Ok(r)
+                            }
+                            Ok(Ok(Err(e))) => Err(e),
+                            Ok(Err(join_err)) => return Err(join_err.into()),
+                            Err(_elapsed) => Ok(runner_win::ExternalResult {
+                                exit_code: 124,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                timed_out: is_timeout,
+                                reaped_helpers: 0,
+                            }),
+                        }
+                    }
+                }
+            };
             if !readonly_ext {
                 workspace_cache::global().invalidate_tree(&invalidate_root);
             }
@@ -5060,7 +5239,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     if has_async {
         rewrite_top_level_exit(&mut list);
     }
-    rewrite_shell_words_into(&mut list, &rewrite_table);
+    rewrite_shell_words_into(&mut list, &rewrite_table, root.is_some());
     rewrite_dynamic_commands(&mut list);
     if has_async {
         append_fg_done_sentinel(&mut list);
@@ -5632,7 +5811,7 @@ pub(crate) fn dispatch_subcommand(
 ) -> (i32, String, String, bool) {
     let lower = cmd_name.to_ascii_lowercase();
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
-        if !is_builtin_opted_out_env(spec, Some(env)) {
+        if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
             let fallback_ext = check_unsupported_flag_for_fallback(&lower, args)
                 .filter(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx).is_some());
             if fallback_ext.is_none() {
