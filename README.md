@@ -6,6 +6,12 @@ See [Windows measurements](docs/windows-benchmark.md) for the local comparison w
 
 ---
 
+### Fork updates on Windows x64
+
+Use PowerShell 7.2+ with the installed copy at `%LOCALAPPDATA%\fastsh\fastsh.exe`. Run `./scripts/update-fork.ps1` manually or schedule it as a regular user. Keep `verify-release.ps1` alongside the updater. Use `-Rollback` to restore the last backup and hold that release until a newer version is available.
+
+The updater accepts newer stable `vX.Y.Z` releases from `HumanDotPy/fastsh`. It checks GitHub asset digests and the release checksum, then runs the release verifier before and after replacement. A failed activation restores the previous file. Interrupted updates recover on the next check. Existing MCP processes keep their running image until they reconnect. The log is at `%LOCALAPPDATA%\fastsh\update.log`.
+
 ## Why AI Agents Are Slow on Windows
 
 AI coding agents are significantly slower on Windows than on Linux for two direct technical reasons:
