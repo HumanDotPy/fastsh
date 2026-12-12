@@ -47,3 +47,8 @@ jobs:
       - name: Verify release binary, PE metadata, doctor & live MCP
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch ${{ matrix.arch }}
+
+      - name: Exercise stable fork update and rollback offline
+        if: matrix.arch == 'amd64'
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/test-update-fork.ps1
