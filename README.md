@@ -1,6 +1,8 @@
 # fastsh
 
-**Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
+This Windows fork tracks [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh). Build it with `cargo build --release --locked` and run `target\release\fastsh.exe mcp`. The upstream downloads and `fastsh update` still point to the original project and can replace this build.
+
+See [Windows measurements](docs/windows-benchmark.md) for the local comparison with PowerShell and the original release.
 
 ---
 
