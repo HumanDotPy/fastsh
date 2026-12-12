@@ -494,12 +494,16 @@ pub fn resolve_executable(
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     search_dirs.push(cwd.to_path_buf());
+    let mut cwd_in_path = false;
     if let Some(pv) = path_var {
         for seg in std::env::split_paths(pv) {
             if seg.as_os_str().is_empty() {
                 continue;
             }
             let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+            if dir == cwd {
+                cwd_in_path = true;
+            }
             if !search_dirs.iter().any(|d| d == &dir) {
                 search_dirs.push(dir);
             }
@@ -526,9 +530,10 @@ pub fn resolve_executable(
         }
         let is_global = resolved.parent() != Some(cwd) && !path_has_relative;
         let store_cwd = if is_global { String::new() } else { cwd_key };
-        // Drop caller's `cwd` (index 0) from global `prefix_dirs` so deleting caller1's
-        // directory does not spuriously invalidate global PATH hits for other cwds.
-        if is_global && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
+        // Drop caller's `cwd` (index 0) from global `prefix_dirs` unless `cwd` is itself
+        // an entry in `PATH`, so deleting caller1's directory does not spuriously invalidate
+        // global PATH hits for other cwds while preserving shadowing detection for PATH dirs.
+        if is_global && !cwd_in_path && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
             prefix_dirs.remove(0);
         }
         guard.insert(

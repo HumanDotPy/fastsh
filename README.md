@@ -1,6 +1,8 @@
 # fastsh
 
-**Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
+This Windows fork tracks [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh). Build it with `cargo build --release --locked` and run `target\release\fastsh.exe mcp`. The upstream downloads and `fastsh update` still point to the original project and can replace this build.
+
+See [Windows measurements](docs/windows-benchmark.md) for the local comparison with PowerShell and the original release.
 
 ---
 
@@ -61,6 +63,8 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 ---
 
 ## Built-In Utilities That Reduce Context & API Cost
+
+Built-in `grep` uses basic-regexp operator escaping. Use `\(...\)` for groups in `grep`, `(...)` in `grep -E`, and `grep -F` for literal text.
 
 - **Smart web & output distillation (`< 8.8 KB` inline):** Instead of dumping `150 KB` HTML pages or build logs into context — or spilling past Antigravity's `10 KB` inline cutoff — `fastsh` distills output into a compact line-numbered structural map (`L...`) and caches web pages locally for 1 hour so agents retrieve exact answers via `--query`, `--section`, `--find`, or `--lines A-B` in milliseconds.
 

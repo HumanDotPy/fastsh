@@ -422,6 +422,7 @@ pub(super) fn run_ls_sync(
             opts,
             show_headers,
             &mut visited,
+            ctx,
         );
     }
 
@@ -438,6 +439,7 @@ fn list_dir_recursive(
     opts: LsOpts,
     show_header: bool,
     visited: &mut HashSet<PathBuf>,
+    ctx: &ExecCtx,
 ) {
     if opts.recursive {
         if let Ok(canon) = canonicalize_clean(dir_path) {
@@ -486,6 +488,14 @@ fn list_dir_recursive(
     for (name, path, meta) in &entries {
         format_ls_entry(out, name, path, meta, opts);
         if opts.recursive && meta.is_dir() && name != "." && name != ".." {
+            if is_reparse_or_symlink(meta) {
+                continue;
+            }
+            if let Some(ref root_dir) = ctx.root {
+                if check_path_within_clean_root(root_dir, path, PathAccess::Read).is_err() {
+                    continue;
+                }
+            }
             let sub_disp = if display == "." {
                 name.clone()
             } else {
@@ -497,7 +507,17 @@ fn list_dir_recursive(
 
     for (sub_disp, sub_path) in subdirs {
         out.push('\n');
-        list_dir_recursive(out, err, exit_code, &sub_disp, &sub_path, opts, true, visited);
+        list_dir_recursive(
+            out,
+            err,
+            exit_code,
+            &sub_disp,
+            &sub_path,
+            opts,
+            true,
+            visited,
+            ctx,
+        );
     }
 }
 

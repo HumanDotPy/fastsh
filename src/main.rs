@@ -245,13 +245,30 @@ struct SessionArgs {
 }
 
 #[derive(Clone)]
+struct ClientProfile {
+    attribution: String,
+    output_limit: usize,
+}
+
+impl ClientProfile {
+    fn from_info(info: &rmcp::model::Implementation) -> Self {
+        // Environment hints help attribution but cannot negotiate a larger response.
+        let explicit = explicit_client_from_info(info);
+        Self {
+            attribution: resolve_client_info(info),
+            output_limit: output::host_default_run_mtu(explicit.as_deref().unwrap_or("other")),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct FastshMcp {
     tool_router: ToolRouter<Self>,
     sessions: Arc<SessionManager>,
     metrics_writer: Arc<metrics::MetricsWriter>,
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
-    client_name: Arc<OnceLock<String>>,
+    client_profile: Arc<OnceLock<ClientProfile>>,
 }
 
 impl FastshMcp {
@@ -283,13 +300,8 @@ impl FastshMcp {
             metrics_writer,
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
-            client_name: Arc::new(OnceLock::new()),
+            client_profile: Arc::new(OnceLock::new()),
         }
-    }
-
-    fn default_run_cap_for_client(&self, client: &str) -> usize {
-        self.env_max_output_bytes
-            .unwrap_or_else(|| output::host_default_run_mtu(client))
     }
 
     fn default_batch_cap(&self) -> usize {
@@ -304,23 +316,26 @@ impl FastshMcp {
     fn record_client_from_ctx(
         &self,
         ctx: &rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Option<String> {
+    ) -> Option<ClientProfile> {
         let resolved = ctx
             .client_info()
             .as_ref()
-            .map(resolve_client_info)?;
-        let _ = self.client_name.set(resolved.clone());
+            .map(ClientProfile::from_info)?;
+        let _ = self.client_profile.set(resolved.clone());
         Some(resolved)
     }
 
-    fn client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> String {
+    fn client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> ClientProfile {
         if let Some(resolved) = self.record_client_from_ctx(ctx) {
             return resolved;
         }
-        self.client_name
+        self.client_profile
             .get()
             .cloned()
-            .unwrap_or_else(|| metrics::resolve_mcp_client(""))
+            .unwrap_or_else(|| ClientProfile {
+                attribution: metrics::resolve_mcp_client(""),
+                output_limit: output::DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            })
     }
 }
 
@@ -394,7 +409,8 @@ impl FastshMcp {
         let client = self.client_for(&ctx);
         let cap = args
             .max_output_bytes
-            .unwrap_or_else(|| self.default_run_cap_for_client(&client));
+            .or(self.env_max_output_bytes)
+            .unwrap_or(client.output_limit);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         match shell::run_command_with_root_cancel(
             &args.cmd,
@@ -409,7 +425,7 @@ impl FastshMcp {
                 let measured =
                     output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
                 let ev = metrics::build_run_event(
-                    &client,
+                    &client.attribution,
                     "run",
                     &args.cmd,
                     args.cwd.as_deref(),
@@ -451,7 +467,7 @@ impl FastshMcp {
                     spilled: false,
                 };
                 let ev = metrics::build_run_event(
-                    &client,
+                    &client.attribution,
                     "run",
                     &args.cmd,
                     args.cwd.as_deref(),
@@ -516,7 +532,7 @@ impl FastshMcp {
         )
         .await;
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
-        let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
+        let ev = metrics::build_batch_event(&client.attribution, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
             && batch_out.results.iter().all(|r| match r {
@@ -530,7 +546,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check.")]
+    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check. Multi-line `wait_for` regexes (`\\r?\\n`, `(?s)`) must start within the last 16 KiB before new output.")]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -544,7 +560,7 @@ impl FastshMcp {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = format!("session request cancelled\n[{elapsed_ms}ms · error]");
             let ev = metrics::build_session_event(
-                &client,
+                &client.attribution,
                 &action_name,
                 action_cwd.as_deref(),
                 elapsed_ms,
@@ -566,7 +582,7 @@ impl FastshMcp {
             })
         };
         let cancel_for_blocking = cancel_flag.clone();
-        let session_cap = self.default_run_cap_for_client(&client);
+        let session_cap = self.env_max_output_bytes.unwrap_or(client.output_limit);
         let res = tokio::task::spawn_blocking(move || {
             let cancel_ref = Some(cancel_for_blocking.as_ref());
             match args.action.as_str() {
@@ -638,7 +654,7 @@ impl FastshMcp {
         match res {
             Ok(Ok(text)) => {
                 let ev = metrics::build_session_event(
-                    &client,
+                    &client.attribution,
                     &action_name,
                     action_cwd.as_deref(),
                     elapsed_ms,
@@ -651,7 +667,7 @@ impl FastshMcp {
             Ok(Err(err)) => {
                 let msg = format!("{err}\n[{elapsed_ms}ms · error]");
                 let ev = metrics::build_session_event(
-                    &client,
+                    &client.attribution,
                     &action_name,
                     action_cwd.as_deref(),
                     elapsed_ms,
@@ -664,7 +680,7 @@ impl FastshMcp {
             Err(e) => {
                 let msg = format!("session task error: {e}\n[{elapsed_ms}ms · error]");
                 let ev = metrics::build_session_event(
-                    &client,
+                    &client.attribution,
                     &action_name,
                     action_cwd.as_deref(),
                     elapsed_ms,
@@ -692,8 +708,8 @@ impl ServerHandler for FastshMcp {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::InitializeResult, McpError> {
         let _ = self
-            .client_name
-            .set(resolve_client_info(&request.client_info));
+            .client_profile
+            .set(ClientProfile::from_info(&request.client_info));
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }

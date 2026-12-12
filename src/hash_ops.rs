@@ -341,17 +341,21 @@ fn parse_checksum_line(line: &str, algo: HashAlgo) -> Option<(&str, String)> {
         Some(r) => (true, r),
         None => (false, trimmed),
     };
-    if rest.len() <= expected_hex_len + 2 {
+    if rest.len() < expected_hex_len + 2 {
         return None;
     }
     let bytes = rest.as_bytes();
-    let hex_part = &rest[..expected_hex_len];
-    if !is_hex_digest(hex_part, expected_hex_len) {
+    if !bytes[..expected_hex_len]
+        .iter()
+        .all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
-    // Standard GNU has two spaces or space + '*', and tolerate single tab/space separators
+    let hex_part = &rest[..expected_hex_len];
+    // Standard GNU has two spaces or space + '*', and tolerate single tab separator
     // followed by a non-empty filename.
-    let file_part = if bytes[expected_hex_len] == b' '
+    let file_part = if bytes.len() > expected_hex_len + 2
+        && bytes[expected_hex_len] == b' '
         && matches!(bytes[expected_hex_len + 1], b' ' | b'*')
     {
         &rest[expected_hex_len + 2..]
@@ -813,5 +817,20 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn parse_checksum_line_utf8_boundary_and_short_tab_filename() {
+        // Multi-byte UTF-8 char straddling offset 32 must not panic.
+        let mut bad = "a".repeat(31);
+        bad.push_str("é  file.txt");
+        assert!(parse_checksum_line(&bad, HashAlgo::Md5).is_none());
+
+        // 1-byte filename with tab separator must be accepted.
+        let hex = "d41d8cd98f00b204e9800998ecf8427e";
+        let line = format!("{hex}\ta");
+        let parsed = parse_checksum_line(&line, HashAlgo::Md5).expect("tab + 1-byte filename");
+        assert_eq!(parsed.0, hex);
+        assert_eq!(parsed.1, "a");
     }
 }

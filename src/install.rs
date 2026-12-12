@@ -1097,11 +1097,13 @@ fn is_clean_fastsh_cli_rhs(rhs: &str) -> bool {
             Quote::Double => match b {
                 b'`' => return false,
                 b'$' if bytes.get(i + 1) == Some(&b'(') => return false,
+                b'\\' if bytes.get(i + 1) == Some(&b'\\') => {
+                    i += 2;
+                    continue;
+                }
+                b'\\' if bytes.get(i + 1) == Some(&b'"') => return false,
                 b'"' => {
                     if bytes.get(i + 1) == Some(&b'"') {
-                        if i > 0 && bytes[i - 1] == b'\\' {
-                            return false;
-                        }
                         i += 2;
                         continue;
                     }
@@ -2304,8 +2306,15 @@ fn to_wide_z(s: &str) -> Vec<u16> {
         .collect()
 }
 
+// Concurrent shell notifications from independent temporary profiles can
+// terminate the Windows test host. Serialize only the shell integration.
+#[cfg(all(test, windows))]
+static SHORTCUT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    let _guard = SHORTCUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
@@ -2508,6 +2517,8 @@ fn create_start_menu_shortcut(_shortcut_path: &Path, _target_exe: &Path) -> Resu
 
 #[cfg(windows)]
 fn remove_start_menu_shortcut(shortcut_path: &Path) -> Result<bool, String> {
+    #[cfg(test)]
+    let _guard = SHORTCUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null;
@@ -7388,5 +7399,13 @@ model:
         assert!(!rules_after.contains(RULE_BLOCK_START));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pretooluse_rejects_backslash_quote_desync() {
+        assert!(!is_clean_fastsh_cli_rhs(r#"fastsh run "x\"y" ; whoami # ""#));
+        assert!(!is_clean_fastsh_cli_rhs(r#"fastsh run "x\\\"y" ; whoami # ""#));
+        assert!(is_clean_fastsh_cli_rhs(r#"fastsh run "c:\users\foo""#));
+        assert!(is_clean_fastsh_cli_rhs(r#"fastsh run "c:\users\foo\\""#));
     }
 }

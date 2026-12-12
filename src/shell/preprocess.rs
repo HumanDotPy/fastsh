@@ -10,7 +10,8 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use super::exec::{is_builtin_name, is_control_flow_builtin};
 use super::fence::{
     canonicalize_clean, check_path_within_root_access, normalize_lexical_components,
-    normalize_windows_path, resolve_arg_path, PathAccess,
+    normalize_windows_path, raw_win32_trailing_dot_or_space_segment, resolve_arg_path,
+    validate_safe_write_path_components, PathAccess,
 };
 use super::fs_ops::{parse_slice_line_count, SliceCount};
 
@@ -712,12 +713,43 @@ pub fn preprocess_command(cmd: &str) -> String {
                     }
                 }
 
+                if cur == b'`' {
+                    // `deno_task_shell` parses a backtick body inside double quotes as an
+                    // unquoted command list, so it must get the unquoted rewrites rather than the
+                    // double-quote ones below (e.g. `"`printf %s \(`"` must still yield `(`).
+                    if let Some(end) = find_backtick_close(bytes, i) {
+                        out.push('`');
+                        out.push_str(&preprocess_command(&cmd[i + 1..end]));
+                        out.push('`');
+                        i = end + 1;
+                        continue;
+                    }
+                }
+
+                if cur == b'\\' && bytes.get(i + 1) == Some(&b'\\') {
+                    // POSIX `\\` is one literal backslash, but `deno_task_shell` 0.33 never treats
+                    // `\\` as an escape inside double quotes: a lone `\` stays literal unless the
+                    // next char is in its escape set. Emit a single `\` when the following char
+                    // cannot pair with it; keep `\\` before deno escape chars, line breaks and
+                    // the closing quote, where a single `\` would change the parse.
+                    let keep_pair = matches!(
+                        bytes.get(i + 2).copied(),
+                        None | Some(b'(' | b')' | b'~' | b'\'' | b'$' | b'`' | b'"' | b'\n' | b'\r')
+                    );
+                    out.push_str(if keep_pair { "\\\\" } else { "\\" });
+                    i += 2;
+                    continue;
+                }
+
                 if cur == b'\\' && i + 1 < bytes.len() {
                     let next_ch = cmd[i + 1..].chars().next().unwrap();
-                    if next_ch == '\'' {
-                        // `deno_task_shell` 0.33 mistakenly treats `\'` as an escape inside double
-                        // quotes instead of unquoted mode; emitting `\\'` preserves POSIX `\'`.
-                        out.push_str("\\\\'");
+                    if matches!(next_ch, '\'' | '(' | ')' | '~') {
+                        // `deno_task_shell` 0.33 mistakenly strips the backslash from `\'`, `\(`,
+                        // `\)`, and `\~` inside double quotes (violating POSIX §2.2.3). Emitting
+                        // `\\<ch>` preserves the literal backslash: the first `\` stays literal
+                        // (it is followed by `\`, not an escape char) and `\<ch>` becomes `<ch>`.
+                        out.push_str("\\\\");
+                        out.push(next_ch);
                     } else {
                         out.push('\\');
                         out.push(next_ch);
@@ -1737,7 +1769,14 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
             continue;
         }
         if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
-            return Ok(input.to_string());
+            if bytes.get(i + 2) == Some(&b'<') {
+                seg.push_str("<<<");
+                i += 3;
+                continue;
+            }
+            out.push_str(&seg);
+            out.push_str(&input[i..]);
+            return Ok(out);
         }
         if b == b';' || b == b'\n' {
             mr_flush_segment(&mut out, &mut seg, table)?;
@@ -1746,7 +1785,7 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
             continue;
         }
         if b == b'&' {
-            if seg.ends_with('>') || bytes.get(i + 1) == Some(&b'>') {
+            if seg.ends_with('>') || seg.ends_with('<') || bytes.get(i + 1) == Some(&b'>') {
                 seg.push('&');
                 i += 1;
             } else if bytes.get(i + 1) == Some(&b'&') {
@@ -1793,8 +1832,18 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
 /// Linear, quote-aware pre-parse guard that rejects deeply nested subshells /
 /// substitutions / braces or long `&&`/`||`/`|` chains before `preprocess_*`,
 /// `deno_task_shell::parser::parse`, or `execute_sequence` can overflow a worker stack.
-pub(super) fn validate_shell_complexity(cmd: &str) -> Result<(), String> {
+/// Returns true if a heredoc redirect was found outside literals or arithmetic.
+pub(super) fn validate_shell_complexity(cmd: &str) -> Result<bool, String> {
     validate_shell_complexity_inner(cmd, 0, 0, 0)
+}
+
+// The executor does not implement heredocs. Reject them before rewriting the
+// body, where even a quoted delimiter could otherwise trigger expansion.
+pub(super) fn validate_shell_input(cmd: &str) -> Result<(), String> {
+    if validate_shell_complexity(cmd)? {
+        return Err("shell parse error: heredocs (<<) are not supported. Use a file or printf instead".into());
+    }
+    Ok(())
 }
 
 fn validate_shell_complexity_inner(
@@ -1802,7 +1851,7 @@ fn validate_shell_complexity_inner(
     base_nest: usize,
     base_bool: usize,
     base_pipe: usize,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let check_limits = |nest: usize, bools: usize, pipes: usize| -> Result<(), String> {
         if nest > MAX_SHELL_NEST_DEPTH {
             return Err(format!(
@@ -1826,6 +1875,7 @@ fn validate_shell_complexity_inner(
 
     let bytes = cmd.as_bytes();
     let mut stack = vec![ShellScanFrame::new(ShellScanScope::Top)];
+    let mut has_heredoc = false;
     let mut pending_heredocs: std::collections::VecDeque<(Vec<u8>, bool, bool)> =
         std::collections::VecDeque::new();
     let mut nest_depth = base_nest;
@@ -1930,7 +1980,7 @@ fn validate_shell_complexity_inner(
             }
             if let Some(end) = closed {
                 let inner = unescape_backtick_body(&cmd[start..end], scope == ShellScanScope::DoubleQuote);
-                validate_shell_complexity_inner(&inner, nest_depth + 1, total_bool, total_pipe)?;
+                has_heredoc |= validate_shell_complexity_inner(&inner, nest_depth + 1, total_bool, total_pipe)?;
                 i = end + 1;
             } else {
                 // Unclosed backtick — still validate inner depth so `deno_task_shell` isn't fed deep text.
@@ -2151,6 +2201,7 @@ fn validate_shell_complexity_inner(
                         }
                         let two = bytes.get(i..i + 2);
                         if two == Some(b"<<") && bytes.get(i + 2) != Some(&b'<') {
+                            has_heredoc = true;
                             let mut j = i + 2;
                             let strip_tabs = if bytes.get(j) == Some(&b'-') {
                                 j += 1;
@@ -2289,7 +2340,7 @@ fn validate_shell_complexity_inner(
         }
     }
 
-    Ok(())
+    Ok(has_heredoc)
 }
 
 fn is_option_value_equals(bytes: &[u8], i: usize) -> bool {
@@ -2326,6 +2377,19 @@ fn msys_drive_exists(letter: u8) -> bool {
     {
         true
     }
+}
+
+/// Returns the index of the backtick closing the one at `open`, skipping `\X` escape pairs.
+fn find_backtick_close(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut j = open + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'`' => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
 }
 
 pub(super) fn find_cmd_subst_close(cmd: &str, start_paren: usize) -> Option<usize> {
@@ -2700,11 +2764,22 @@ impl<'a> ArithParser<'a> {
             let cond = self.parse_log_or()?;
             if matches!(self.peek(), Some(ArithTok::Question)) {
                 self.next();
-                let t_val = self.parse_expr()?;
+                let saved_syntax = self.syntax_only;
+                if cond == 0 {
+                    self.syntax_only = true;
+                }
+                let t_val = self.parse_expr();
+                self.syntax_only = saved_syntax;
+                let t_val = t_val?;
                 if !matches!(self.next(), Some(ArithTok::Colon)) {
                     return Err("expected `:` in ternary arithmetic expression".to_string());
                 }
-                let f_val = self.parse_ternary()?;
+                if cond != 0 {
+                    self.syntax_only = true;
+                }
+                let f_val = self.parse_ternary();
+                self.syntax_only = saved_syntax;
+                let f_val = f_val?;
                 Ok(if cond != 0 { t_val } else { f_val })
             } else {
                 Ok(cond)
@@ -2718,7 +2793,13 @@ impl<'a> ArithParser<'a> {
         let mut lhs = self.parse_log_and()?;
         while matches!(self.peek(), Some(ArithTok::LogOr)) {
             self.next();
-            let rhs = self.parse_log_and()?;
+            let saved_syntax = self.syntax_only;
+            if lhs != 0 {
+                self.syntax_only = true;
+            }
+            let rhs = self.parse_log_and();
+            self.syntax_only = saved_syntax;
+            let rhs = rhs?;
             lhs = i64::from(lhs != 0 || rhs != 0);
         }
         Ok(lhs)
@@ -2728,7 +2809,13 @@ impl<'a> ArithParser<'a> {
         let mut lhs = self.parse_bit_or()?;
         while matches!(self.peek(), Some(ArithTok::LogAnd)) {
             self.next();
-            let rhs = self.parse_bit_or()?;
+            let saved_syntax = self.syntax_only;
+            if lhs == 0 {
+                self.syntax_only = true;
+            }
+            let rhs = self.parse_bit_or();
+            self.syntax_only = saved_syntax;
+            let rhs = rhs?;
             lhs = i64::from(lhs != 0 && rhs != 0);
         }
         Ok(lhs)
@@ -3708,7 +3795,35 @@ fn check_redirect_within_root(
     sim_cwd: Option<&Path>,
     root: Option<&Path>,
 ) -> Result<(), String> {
-    let (Some(redir), Some(r)) = (redirect.as_ref(), root) else {
+    let Some(redir) = redirect.as_ref() else {
+        return Ok(());
+    };
+    if matches!(redir.op, parser::RedirectOp::Output(_)) {
+        if let IoFile::Word(w) = &redir.io_file {
+            if let Some(raw) = literal_word_text(w) {
+                if !raw.is_empty() && raw != "/dev/null" && !raw.eq_ignore_ascii_case("NUL") {
+                    if let Some(bad) = raw_win32_trailing_dot_or_space_segment(&raw) {
+                        return Err(format!(
+                            "redirect: refusing to write unsafe Win32 path segment '{bad}' in '{raw}'"
+                        ));
+                    }
+                    let p = normalize_windows_path(&raw);
+                    let cand = if p.is_absolute()
+                        || matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
+                    {
+                        p
+                    } else if let Some(cur) = sim_cwd {
+                        cur.join(p)
+                    } else {
+                        p
+                    };
+                    validate_safe_write_path_components(&cand, false)
+                        .map_err(|e| format!("redirect: {raw}: {e}"))?;
+                }
+            }
+        }
+    }
+    let Some(r) = root else {
         return Ok(());
     };
     match &redir.io_file {
@@ -4643,13 +4758,28 @@ fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
     }
 }
 
-pub(super) fn rewrite_shell_words_into(list: &mut SequentialList, table: &RewriteTable) {
+fn word_needs_bash_eval_for_root(w: &parser::Word, under_root: bool) -> bool {
+    if under_root
+        && w.parts()
+            .iter()
+            .any(|p| matches!(p, WordPart::Variable(_) | WordPart::Command(_)))
+    {
+        return true;
+    }
+    word_needs_bash_eval(w)
+}
+
+pub(super) fn rewrite_shell_words_into(
+    list: &mut SequentialList,
+    table: &RewriteTable,
+    under_root: bool,
+) {
     for item in &mut list.items {
-        rewrite_words_sequence(&mut item.sequence, table);
+        rewrite_words_sequence(&mut item.sequence, table, under_root);
     }
 }
 
-fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable) {
+fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable, under_root: bool) {
     match seq {
         Sequence::ShellVar(ev) => {
             if word_needs_assign_eval(&ev.value) {
@@ -4664,29 +4794,32 @@ fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable) {
                 .into();
             }
         }
-        Sequence::Pipeline(p) => rewrite_words_pipeline(&mut p.inner, table),
+        Sequence::Pipeline(p) => rewrite_words_pipeline(&mut p.inner, table, under_root),
         Sequence::BooleanList(b) => {
-            rewrite_words_sequence(&mut b.current, table);
-            rewrite_words_sequence(&mut b.next, table);
+            rewrite_words_sequence(&mut b.current, table, under_root);
+            rewrite_words_sequence(&mut b.next, table, under_root);
         }
     }
 }
 
-fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable) {
+fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable, under_root: bool) {
     match inner {
-        PipelineInner::Command(c) => rewrite_words_command(c, table),
+        PipelineInner::Command(c) => rewrite_words_command(c, table, under_root),
         PipelineInner::PipeSequence(ps) => {
-            rewrite_words_command(&mut ps.current, table);
-            rewrite_words_pipeline(&mut ps.next, table);
+            rewrite_words_command(&mut ps.current, table, under_root);
+            rewrite_words_pipeline(&mut ps.next, table, under_root);
         }
     }
 }
 
-fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable) {
+fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_root: bool) {
     match &mut cmd.inner {
         CommandInner::Simple(simple) => {
             let redir_needs = cmd.redirect.as_ref().is_some_and(redirect_needs_bash_eval);
-            let cmd_needs = simple.args.iter().any(word_needs_bash_eval)
+            let cmd_needs = simple
+                .args
+                .iter()
+                .any(|w| word_needs_bash_eval_for_root(w, under_root))
                 || simple.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
                 || redir_needs;
             if cmd_needs {
@@ -4707,7 +4840,7 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable) {
             }
         }
         CommandInner::Subshell(sub) => {
-            rewrite_shell_words_into(sub, table);
+            rewrite_shell_words_into(sub, table, under_root);
         }
     }
 }

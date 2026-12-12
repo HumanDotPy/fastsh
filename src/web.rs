@@ -149,12 +149,15 @@ struct ProxyConfig {
 
 fn env_lookup_ci(env: Option<&HashMap<OsString, OsString>>, keys: &[&str]) -> Option<String> {
     if let Some(map) = env {
+        let mut shadowed_empty = false;
         for wanted in keys {
             if let Some(v) = map.get(std::ffi::OsStr::new(wanted)) {
                 let s = v.to_string_lossy().trim().to_string();
                 if !s.is_empty() {
                     return Some(s);
                 }
+                shadowed_empty = true;
+                continue;
             }
             for (k, v) in map {
                 if k.to_string_lossy().eq_ignore_ascii_case(wanted) {
@@ -162,8 +165,13 @@ fn env_lookup_ci(env: Option<&HashMap<OsString, OsString>>, keys: &[&str]) -> Op
                     if !s.is_empty() {
                         return Some(s);
                     }
+                    shadowed_empty = true;
+                    break;
                 }
             }
+        }
+        if shadowed_empty {
+            return None;
         }
     }
     for wanted in keys {
@@ -360,7 +368,7 @@ fn matches_no_proxy_rule(rule: &str, host_lower: &str, host_ip: Option<IpAddr>, 
         return true;
     }
     if r == "<local>" {
-        return !host_lower.contains('.')
+        return (host_ip.is_none() && !host_lower.contains('.'))
             || host_lower == "localhost"
             || host_ip.is_some_and(|ip| ip.is_loopback());
     }
@@ -4839,5 +4847,14 @@ mod tests {
         assert_eq!(mem.len(), MAX_MEM_CACHE_ENTRIES);
         assert!(!mem.contains_key("k0"), "oldest entry k0 should be evicted");
         assert!(mem.contains_key(&format!("k{}", MAX_MEM_CACHE_ENTRIES + 4)));
+    }
+
+    #[test]
+    fn no_proxy_local_does_not_bypass_public_ipv6() {
+        let ip: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        assert!(!matches_no_proxy_rule("<local>", "2606:4700:4700::1111", Some(ip), 443));
+        let lo: IpAddr = "::1".parse().unwrap();
+        assert!(matches_no_proxy_rule("<local>", "::1", Some(lo), 443));
+        assert!(matches_no_proxy_rule("<local>", "intranet", None, 80));
     }
 }

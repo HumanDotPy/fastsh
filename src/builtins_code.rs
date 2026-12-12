@@ -2619,7 +2619,7 @@ fn is_kotlin_declaration(line: &str) -> bool {
 }
 
 fn is_markdown_heading(line: &str) -> bool {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 || !trimmed.starts_with('#') {
         return false;
     }
@@ -2890,29 +2890,13 @@ pub(crate) fn run_outline_sync(
         let disp = format_path_display(cwd, &file);
         let mut file_matched_outline = false;
         let is_md = is_markdown_ext(&ext);
-        let mut md_fence: Option<(u8, usize)> = None;
+        let mut md_fence = crate::digest::FenceTracker::default();
         for (idx, line) in text.lines().enumerate() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return (124, out, String::new());
             }
-            if is_md {
-                let t = line.trim_start();
-                if let Some((fc, flen)) = md_fence {
-                    let run = t.bytes().take_while(|&b| b == fc).count();
-                    if run >= flen && t[run..].trim().is_empty() {
-                        md_fence = None;
-                    }
-                    continue;
-                }
-                if let Some(&first) = t.as_bytes().first() {
-                    if matches!(first, b'`' | b'~') {
-                        let run = t.bytes().take_while(|&b| b == first).count();
-                        if run >= 3 {
-                            md_fence = Some((first, run));
-                            continue;
-                        }
-                    }
-                }
+            if is_md && md_fence.feed_line(line) {
+                continue;
             }
             if is_outline_line(&ext, line) {
                 file_matched_outline = true;
@@ -3759,6 +3743,30 @@ mod tests {
             r_unsup.stderr
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn markdown_outline_handles_inline_triple_backticks_and_tabs() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_md_outline_fix_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("doc.md"),
+            "# Intro\n```code``` inline span\n\t# tab indented not heading\n## Section Two\n",
+        )
+        .unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command("outline doc.md", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert!(r.stdout.contains("# Intro"), "out={}", r.stdout);
+        assert!(r.stdout.contains("## Section Two"), "out={}", r.stdout);
+        assert!(!r.stdout.contains("tab indented"), "tab heading leaked: {}", r.stdout);
         let _ = fs::remove_dir_all(&dir);
     }
 }

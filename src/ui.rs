@@ -472,8 +472,8 @@ fn render_ui_html(token: &str, locales_dir: &Path) -> String {
     let safe_savings = escape_json_for_inline_script(&savings_raw);
     UI_HTML_TEMPLATE
         .replace("__FASTSH_CSRF_TOKEN__", token)
-        .replace("__FASTSH_CUSTOM_LOCALES__", &safe_json)
         .replace("__FASTSH_SAVINGS_CONFIG__", &safe_savings)
+        .replace("__FASTSH_CUSTOM_LOCALES__", &safe_json)
 }
 
 pub fn start_ui_server_background(
@@ -571,7 +571,7 @@ fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
         }
     }
     let mut cmd = Command::new("cmd");
-    cmd.args(["/C", "start", "", url])
+    cmd.args(["/C", "start", ""])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -579,7 +579,12 @@ fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.raw_arg(format!("\"{url}\""));
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.arg(url);
     }
     let _ = cmd.spawn();
     None
