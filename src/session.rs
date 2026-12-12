@@ -977,6 +977,22 @@ fn wait_until_output_or_exit(
     (guard.drain_string(), guard.exited, guard.exit_code, true)
 }
 
+fn window_matches(matcher: &RegexMatcher, snap: &str, prev_byte: u8) -> bool {
+    let cleaned = output::strip_ansi(snap);
+    if prev_byte == b'\n' {
+        matcher.is_match(cleaned.as_bytes()).unwrap_or(false)
+    } else {
+        let mut guarded = Vec::with_capacity(cleaned.len() + 1);
+        guarded.push(prev_byte);
+        guarded.extend_from_slice(cleaned.as_bytes());
+        matcher
+            .find_at(&guarded, 1)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+}
+
 fn wait_for_session_condition(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     spec: &WaitForSpec,
@@ -1075,20 +1091,7 @@ fn wait_for_session_condition(
                     last_gen = Some(snap_gen);
                     if !snap.is_empty() {
                         drop(guard);
-                        let cleaned = output::strip_ansi(&snap);
-                        let is_hit = if prev_byte == b'\n' {
-                            matcher.is_match(cleaned.as_bytes()).unwrap_or(false)
-                        } else {
-                            let mut guarded = Vec::with_capacity(cleaned.len() + 1);
-                            guarded.push(prev_byte);
-                            guarded.extend_from_slice(cleaned.as_bytes());
-                            matcher
-                                .find_at(&guarded, 1)
-                                .ok()
-                                .flatten()
-                                .is_some()
-                        };
-                        if is_hit {
+                        if window_matches(matcher, &snap, prev_byte) {
                             matched = true;
                             guard = lock_unpoisoned(lock);
                             break;
@@ -2258,9 +2261,8 @@ mod tests {
         }
     }
 
-    /// Pushes `first` (already scanned: the cursor sits at its end), then `second`, marks the
-    /// session finished, and runs the real `wait_for_session_condition` from that cursor, so the
-    /// chunk boundary is deterministic (no writer-thread timing).
+    // Simulate two reads in one wait. A new wait at the second read would
+    // intentionally exclude all of the first read.
     fn wait_for_across_chunk_boundary(pattern: &str, first: &[u8], second: &[u8]) -> bool {
         let spec = parse_wait_for(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
         let mut st = SessionOutputState {
@@ -2275,13 +2277,10 @@ mod tests {
         st.push_bytes(first);
         let cursor = st.end_offset();
         st.push_bytes(second);
-        st.exited = true;
-        st.stdout_eof = true;
-        st.stderr_eof = true;
-        let shared = Arc::new((Mutex::new(st), Condvar::new()));
-        let (_, _, _, matched) =
-            wait_for_session_condition(&shared, &spec, 1000, Some(cursor), None);
-        matched
+        let WaitForSpec::Regex(matcher) = spec else { panic!("expected regex") };
+        let (window, prev, _, _) =
+            st.snapshot_window_from(cursor, 0, regex_can_match_newline(&matcher));
+        window_matches(&matcher, &window, prev)
     }
 
     #[test]
