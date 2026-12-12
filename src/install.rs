@@ -2306,8 +2306,15 @@ fn to_wide_z(s: &str) -> Vec<u16> {
         .collect()
 }
 
+// Concurrent shell notifications from independent temporary profiles can
+// terminate the Windows test host. Serialize only the shell integration.
+#[cfg(all(test, windows))]
+static SHORTCUT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    let _guard = SHORTCUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
@@ -2510,6 +2517,8 @@ fn create_start_menu_shortcut(_shortcut_path: &Path, _target_exe: &Path) -> Resu
 
 #[cfg(windows)]
 fn remove_start_menu_shortcut(shortcut_path: &Path) -> Result<bool, String> {
+    #[cfg(test)]
+    let _guard = SHORTCUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null;
