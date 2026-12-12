@@ -4681,6 +4681,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reject_heredocs_before_expansion_without_rejecting_literals() {
+        for command in [
+            "cat <<'EOF'\n${missing:?body}\nEOF",
+            "cat <<-END\n\tbody\n\tEND",
+            "echo $(cat <<EOF\nbody\nEOF\n)",
+            "echo `cat <<EOF\nbody\nEOF\n`",
+        ] {
+            let err = run_command(command, None, Some(2000)).await.err().unwrap();
+            assert!(err.to_string().contains("heredocs"), "{err}");
+        }
+        for command in ["echo '<<EOF'", "echo \"<<\"", "echo ok # <<", "echo $((1 << 2))"] {
+            assert!(preprocess::validate_shell_input(command).is_ok(), "{command}");
+        }
+    }
+
+    #[tokio::test]
     async fn unquoted_escaped_apostrophe_and_tab_work_across_contexts() {
         // Exact Issue #79 repro: `'a'\''b'` -> exact bytes `61 27 62` (`a'b`)
         let r1 = run_command("printf '%s' 'a'\\''b'", None, Some(5_000))

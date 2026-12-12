@@ -1832,8 +1832,18 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
 /// Linear, quote-aware pre-parse guard that rejects deeply nested subshells /
 /// substitutions / braces or long `&&`/`||`/`|` chains before `preprocess_*`,
 /// `deno_task_shell::parser::parse`, or `execute_sequence` can overflow a worker stack.
-pub(super) fn validate_shell_complexity(cmd: &str) -> Result<(), String> {
+/// Returns true if a heredoc redirect was found outside literals or arithmetic.
+pub(super) fn validate_shell_complexity(cmd: &str) -> Result<bool, String> {
     validate_shell_complexity_inner(cmd, 0, 0, 0)
+}
+
+// The executor does not implement heredocs. Reject them before rewriting the
+// body, where even a quoted delimiter could otherwise trigger expansion.
+pub(super) fn validate_shell_input(cmd: &str) -> Result<(), String> {
+    if validate_shell_complexity(cmd)? {
+        return Err("shell parse error: heredocs (<<) are not supported. Use a file or printf instead".into());
+    }
+    Ok(())
 }
 
 fn validate_shell_complexity_inner(
@@ -1841,7 +1851,7 @@ fn validate_shell_complexity_inner(
     base_nest: usize,
     base_bool: usize,
     base_pipe: usize,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let check_limits = |nest: usize, bools: usize, pipes: usize| -> Result<(), String> {
         if nest > MAX_SHELL_NEST_DEPTH {
             return Err(format!(
@@ -1865,6 +1875,7 @@ fn validate_shell_complexity_inner(
 
     let bytes = cmd.as_bytes();
     let mut stack = vec![ShellScanFrame::new(ShellScanScope::Top)];
+    let mut has_heredoc = false;
     let mut pending_heredocs: std::collections::VecDeque<(Vec<u8>, bool, bool)> =
         std::collections::VecDeque::new();
     let mut nest_depth = base_nest;
@@ -1969,7 +1980,7 @@ fn validate_shell_complexity_inner(
             }
             if let Some(end) = closed {
                 let inner = unescape_backtick_body(&cmd[start..end], scope == ShellScanScope::DoubleQuote);
-                validate_shell_complexity_inner(&inner, nest_depth + 1, total_bool, total_pipe)?;
+                has_heredoc |= validate_shell_complexity_inner(&inner, nest_depth + 1, total_bool, total_pipe)?;
                 i = end + 1;
             } else {
                 // Unclosed backtick — still validate inner depth so `deno_task_shell` isn't fed deep text.
@@ -2190,6 +2201,7 @@ fn validate_shell_complexity_inner(
                         }
                         let two = bytes.get(i..i + 2);
                         if two == Some(b"<<") && bytes.get(i + 2) != Some(&b'<') {
+                            has_heredoc = true;
                             let mut j = i + 2;
                             let strip_tabs = if bytes.get(j) == Some(&b'-') {
                                 j += 1;
@@ -2328,7 +2340,7 @@ fn validate_shell_complexity_inner(
         }
     }
 
-    Ok(())
+    Ok(has_heredoc)
 }
 
 fn is_option_value_equals(bytes: &[u8], i: usize) -> bool {

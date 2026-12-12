@@ -54,7 +54,7 @@ use super::preprocess::{
     literal_simple_command, literal_word_text, param_glob_strip, parse_param_spec,
     preprocess_arithmetic, preprocess_command, preprocess_multiple_redirects,
     preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
-    unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
+    unescape_backtick_body, uppercase_var_names, validate_shell_input, AstWalkInfo,
     FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable,
     ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
     PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
@@ -1677,13 +1677,13 @@ fn eval_param_sub_snippet<'a>(
                 "shell parse error: parameter expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
             ));
         }
-        validate_shell_complexity(&snippet)?;
+        validate_shell_input(&snippet)?;
         let p1 = preprocess_command(&snippet);
         let p_mr = preprocess_multiple_redirects(&p1, table)?;
         let p2 = preprocess_param_expansions(&p_mr)?;
         let p3 = preprocess_arithmetic(&p2)?;
         let dummy = format!("__w \"{p3}\"");
-        validate_shell_complexity(&dummy)?;
+        validate_shell_input(&dummy)?;
         let mut parsed =
             parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
         uppercase_var_names(&mut parsed);
@@ -5174,7 +5174,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         ));
     }
 
-    validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
+    validate_shell_input(cmd).map_err(anyhow::Error::msg)?;
     let normalized_cmd = preprocess_command(cmd);
     let rewrite_table = RewriteTable::default();
     let multi_cmd =
