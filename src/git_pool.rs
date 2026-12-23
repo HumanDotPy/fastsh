@@ -9,7 +9,8 @@
 //! - Always delegates to the real resolved `git.exe` binary.
 //! - Keyed by `(canonical_git_exe, canonical_git_dir, WorkerKind)` so separate repos
 //!   and linked worktrees (each with its own `.git/worktrees/<name>` gitdir) never share state.
-//! - Evicts workers when `objects/pack` mtime changes, on idle TTL (45s), on LRU cap (6),
+//! - Evicts workers when `objects/pack` mtime changes, on idle TTL (10 min default,
+//!   configurable via `FASTSH_GIT_POOL_TTL_SECS`), on LRU cap (6),
 //!   or immediately before mutating Git commands (`gc`, `repack`, `prune`, `worktree`, etc.)
 //!   so Windows packfiles/worktrees are never held open.
 //! - Every worker process is attached to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object
@@ -27,21 +28,38 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Threading::{WaitForSingleObject, DETACHED_PROCESS};
 
-use crate::runner_win::{create_kill_on_close_job_pub, ExternalResult, OwnedHandle};
+use crate::runner_win::{
+    create_kill_on_close_job_pub, fast_dir_mtime_ns_wide, fast_stat_path, to_wide_null,
+    ExternalResult, OwnedHandle,
+};
 use crate::session::Stream;
 use crate::shell::OutputTap;
 
 const MAX_POOLED_WORKERS: usize = 6;
-const WORKER_IDLE_TTL: Duration = Duration::from_secs(45);
+const DEFAULT_WORKER_IDLE_TTL_SECS: u64 = 600;
+const MAX_WORKER_IDLE_TTL_SECS: u64 = 3600;
 const MAX_DRAIN_BLOB_BYTES: usize = 32 * 1024 * 1024;
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
+
+fn worker_idle_ttl(env: &HashMap<OsString, OsString>) -> Duration {
+    let raw = env
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("FASTSH_GIT_POOL_TTL_SECS"))
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+        .or_else(|| std::env::var("FASTSH_GIT_POOL_TTL_SECS").ok());
+    let secs = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WORKER_IDLE_TTL_SECS)
+        .min(MAX_WORKER_IDLE_TTL_SECS);
+    Duration::from_secs(secs)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WorkerKind {
@@ -71,7 +89,8 @@ struct PooledWorker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     pack_dir: PathBuf,
-    pack_mtime: Option<SystemTime>,
+    pack_dir_wide: Vec<u16>,
+    pack_mtime: Option<u128>,
     last_used: Instant,
 }
 
@@ -87,7 +106,8 @@ impl PooledWorker {
             WorkerKind::Batch => "--batch",
         };
         let pack_dir = common_git_dir.join("objects").join("pack");
-        let pack_mtime = dir_mtime(&pack_dir);
+        let pack_dir_wide = to_wide_null(pack_dir.as_os_str());
+        let pack_mtime = fast_dir_mtime_ns_wide(&pack_dir_wide, &pack_dir);
         let git_dir_arg = strip_verbatim_prefix(git_dir);
 
         let mut cmd = Command::new(git_exe);
@@ -126,13 +146,14 @@ impl PooledWorker {
             stdin,
             stdout: BufReader::with_capacity(64 * 1024, stdout),
             pack_dir,
+            pack_dir_wide,
             pack_mtime,
             last_used: Instant::now(),
         })
     }
 
-    fn is_healthy_and_fresh(&self) -> bool {
-        if self.last_used.elapsed() > WORKER_IDLE_TTL {
+    fn is_healthy_and_fresh(&self, idle_ttl: Duration) -> bool {
+        if self.last_used.elapsed() > idle_ttl {
             return false;
         }
         let raw = self.child.as_raw_handle() as HANDLE;
@@ -140,7 +161,7 @@ impl PooledWorker {
         if wait != WAIT_TIMEOUT_WIN32 {
             return false;
         }
-        dir_mtime(&self.pack_dir) == self.pack_mtime
+        fast_dir_mtime_ns_wide(&self.pack_dir_wide, &self.pack_dir) == self.pack_mtime
     }
 
     fn query_check(&mut self, spec: &str) -> Result<Option<(String, String, usize)>, String> {
@@ -270,11 +291,12 @@ impl GitWorkerPool {
         &self,
         key: PoolKey,
         common_git_dir: PathBuf,
+        idle_ttl: Duration,
     ) -> Arc<Mutex<Option<PooledWorker>>> {
         let mut guard = self.entries.lock();
         let now = Instant::now();
         // Opportunistically evict expired entries.
-        guard.retain(|_, e| now.duration_since(e.last_touched) <= WORKER_IDLE_TTL);
+        guard.retain(|_, e| now.duration_since(e.last_touched) <= idle_ttl);
         if let Some(entry) = guard.get_mut(&key) {
             entry.last_touched = now;
             return entry.worker.clone();
@@ -322,10 +344,6 @@ fn pool_job_object() -> Option<&'static OwnedHandle> {
         .as_ref()
 }
 
-fn dir_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.modified().ok()
-}
-
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
@@ -370,13 +388,15 @@ fn is_pool_disabled(env: &HashMap<OsString, OsString>) -> bool {
     })
 }
 
-fn is_real_git_binary(program: &Path) -> bool {
+fn cached_canonical_git_exe(program: &Path) -> Option<PathBuf> {
+    type ExeCache = HashMap<PathBuf, (u64, Option<u128>, PathBuf)>;
+    static CACHE: OnceLock<RwLock<ExeCache>> = OnceLock::new();
     let is_git = program
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case("git.exe"));
     if !is_git {
-        return false;
+        return None;
     }
     let in_cmd_wrapper = program
         .parent()
@@ -384,23 +404,59 @@ fn is_real_git_binary(program: &Path) -> bool {
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case("cmd"));
     if in_cmd_wrapper {
-        return false;
+        return None;
     }
-    std::fs::metadata(program).is_ok_and(|m| m.is_file() && m.len() > 256 * 1024)
+    let (len, mt, is_dir) = fast_stat_path(program)?;
+    if is_dir || len <= 256 * 1024 {
+        return None;
+    }
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    {
+        let guard = cache.read();
+        if let Some((c_len, c_mt, canon)) = guard.get(program) {
+            if *c_len == len && *c_mt == mt {
+                return Some(canon.clone());
+            }
+        }
+    }
+    let canon = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    let mut guard = cache.write();
+    if guard.len() >= 32 {
+        guard.clear();
+    }
+    guard.insert(program.to_path_buf(), (len, mt, canon.clone()));
+    Some(canon)
+}
+
+#[cfg(test)]
+fn is_real_git_binary(program: &Path) -> bool {
+    cached_canonical_git_exe(program).is_some()
 }
 
 /// Resolves `(canonical_git_dir, canonical_common_git_dir)` for `dir`, supporting both normal
 /// `.git/` directories and linked worktree `.git` gitdir pointer files.
+/// Caches canonicalized paths keyed by `.git` path + handle-free `(size, mtime, is_dir)` stat.
 pub(crate) fn discover_git_dirs(start_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    type GitDirCache = HashMap<PathBuf, (u64, Option<u128>, bool, PathBuf, PathBuf)>;
+    static CACHE: OnceLock<RwLock<GitDirCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+
     let mut cur = start_dir.to_path_buf();
     loop {
         let dot_git = cur.join(".git");
-        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
-            if meta.is_dir() {
-                let canon = std::fs::canonicalize(&dot_git).ok()?;
-                return Some((canon.clone(), canon));
+        if let Some((len, mt, is_dir)) = fast_stat_path(&dot_git) {
+            {
+                let guard = cache.read();
+                if let Some((c_len, c_mt, c_dir, gd, cd)) = guard.get(&dot_git) {
+                    if *c_len == len && *c_mt == mt && *c_dir == is_dir {
+                        return Some((gd.clone(), cd.clone()));
+                    }
+                }
             }
-            if meta.is_file() {
+            let resolved = if is_dir {
+                let canon = std::fs::canonicalize(&dot_git).ok()?;
+                (canon.clone(), canon)
+            } else {
                 let text = std::fs::read_to_string(&dot_git).ok()?;
                 let first = text.lines().next()?.trim();
                 let target = first.strip_prefix("gitdir:")?.trim();
@@ -422,8 +478,17 @@ pub(crate) fn discover_git_dirs(start_dir: &Path) -> Option<(PathBuf, PathBuf)> 
                 } else {
                     git_dir.clone()
                 };
-                return Some((git_dir, common_dir));
+                (git_dir, common_dir)
+            };
+            let mut guard = cache.write();
+            if guard.len() >= 64 {
+                guard.clear();
             }
+            guard.insert(
+                dot_git,
+                (len, mt, is_dir, resolved.0.clone(), resolved.1.clone()),
+            );
+            return Some(resolved);
         }
         if !cur.pop() {
             return None;
@@ -631,14 +696,14 @@ pub(crate) fn try_run_pooled_git(
         || deadline.is_some_and(|dl| Instant::now() >= dl)
         || is_pool_disabled(env)
         || has_custom_git_env(env)
-        || !is_real_git_binary(program)
     {
         return None;
     }
 
+    let git_exe = cached_canonical_git_exe(program)?;
     let (effective_cwd, query) = parse_poolable_git_query(args, cwd)?;
     let (git_dir, common_git_dir) = discover_git_dirs(&effective_cwd)?;
-    let git_exe = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    let idle_ttl = worker_idle_ttl(env);
 
     let kind = match &query {
         ReadOnlyGitQuery::ShowBlob { .. } | ReadOnlyGitQuery::CatFilePretty { .. } => {
@@ -655,7 +720,7 @@ pub(crate) fn try_run_pooled_git(
         git_dir: git_dir.clone(),
         kind,
     };
-    let slot = global_pool().get_or_create_slot(key, common_git_dir.clone());
+    let slot = global_pool().get_or_create_slot(key, common_git_dir.clone(), idle_ttl);
     let mut guard = slot.try_lock_for(Duration::from_millis(250))?;
 
     if abort_flag.load(Ordering::Relaxed) || deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -663,7 +728,7 @@ pub(crate) fn try_run_pooled_git(
     }
 
     let needs_spawn = match guard.as_ref() {
-        Some(w) => !w.is_healthy_and_fresh(),
+        Some(w) => !w.is_healthy_and_fresh(idle_ttl),
         None => true,
     };
     if needs_spawn {
@@ -923,6 +988,62 @@ mod tests {
         assert_ne!(err_res.exit_code, 0);
 
         // Evict workers cleanly before deleting worktree/temp dir on Windows.
+        global_pool().clear_all();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worker_idle_ttl_defaults_to_10m_and_respects_env_override() {
+        let mut env = HashMap::new();
+        if std::env::var_os("FASTSH_GIT_POOL_TTL_SECS").is_none() {
+            assert_eq!(worker_idle_ttl(&env), Duration::from_secs(600));
+        }
+        env.insert(OsString::from("FASTSH_GIT_POOL_TTL_SECS"), OsString::from("120"));
+        assert_eq!(worker_idle_ttl(&env), Duration::from_secs(120));
+        env.insert(OsString::from("FASTSH_GIT_POOL_TTL_SECS"), OsString::from("999999"));
+        assert_eq!(worker_idle_ttl(&env), Duration::from_secs(MAX_WORKER_IDLE_TTL_SECS));
+    }
+
+    #[tokio::test]
+    async fn compound_git_chain_uses_pool_and_returns_exact_output() {
+        let env = cached_process_env();
+        let Ok(git) = resolve_executable(OsStr::new("git"), Path::new("."), &env) else {
+            return;
+        };
+        if !is_real_git_binary(&git) {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("fastsh_git_compound_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new(&git)
+                .args(args)
+                .current_dir(&base)
+                .creation_flags(DETACHED_PROCESS)
+                .output()
+                .unwrap();
+            assert!(st.status.success());
+            String::from_utf8_lossy(&st.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "PoolTest"]);
+        run_git(&["config", "user.email", "pool@test.local"]);
+        std::fs::write(base.join("a.txt"), "hello_compound\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+
+        let out = crate::shell::run_command(
+            "git rev-parse HEAD && git show HEAD:a.txt && git cat-file -t HEAD",
+            Some(base.to_str().unwrap()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+        assert_eq!(out.stdout, format!("{head}\nhello_compound\ncommit\n"));
+
         global_pool().clear_all();
         let _ = std::fs::remove_dir_all(&base);
     }

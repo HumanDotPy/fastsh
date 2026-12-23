@@ -4037,28 +4037,46 @@ impl<'a> Preflight<'a> {
     }
 }
 
+/// Result of probing a literal command before direct execution:
+/// - `Ok(Some(exe))` when an external program on PATH was already resolved (reusable by caller).
+/// - `Ok(None)` when handled directly by fastsh (built-in or path-qualified executable).
+/// - `Err(())` when the command lacks fastsh coverage and may belong to another shell.
+pub(super) async fn probe_command_or_resolve(
+    name: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Result<Option<PathBuf>, ()> {
+    if is_cmd_form(name, args.iter().map(String::as_str)) || matches!(name, "egrep" | "fgrep") {
+        return Err(());
+    }
+    if is_builtin_name(name) {
+        return if has_builtin_gap(name, args) {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    }
+    if name.contains(['/', '\\', ':']) {
+        return Ok(None);
+    }
+    let name = OsString::from(name);
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        runner_win::resolve_executable(&name, &cwd, runner_win::cached_process_env_ref())
+    })
+    .await
+    .map_err(|_| ())
+    .and_then(|res| res.map(Some).map_err(|_| ()))
+}
+
 /// Whether a literal command is neither built in nor on PATH, or is a built-in used in a way
 /// that only the real program supports, or may be meant for cmd.exe.
 ///
 /// The PATH probe walks the file system, so it runs on `spawn_blocking` to avoid blocking the
 /// single-threaded `LocalSet` executor.
+#[cfg(test)]
 pub(super) async fn lacks_command(name: &str, args: &[String], cwd: &Path) -> bool {
-    if is_cmd_form(name, args.iter().map(String::as_str)) || matches!(name, "egrep" | "fgrep") {
-        return true;
-    }
-    if is_builtin_name(name) {
-        return has_builtin_gap(name, args);
-    }
-    if name.contains(['/', '\\', ':']) {
-        return false;
-    }
-    let name = OsString::from(name);
-    let cwd = cwd.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        runner_win::resolve_executable(&name, &cwd, runner_win::cached_process_env_ref()).is_err()
-    })
-    .await
-    .unwrap_or(false)
+    probe_command_or_resolve(name, args, cwd).await.is_err()
 }
 
 /// Whether a built-in would reject these arguments although the real program accepts them.
@@ -11184,6 +11202,35 @@ fn run_streaming_external(
         return Ok(130);
     }
     let cwd = &frame.cwd;
+    if stdin_file.is_none() && shared_stdin.is_none() {
+        let max_bytes = if sink.live_stdout.is_some() {
+            runner_win::MAX_PIPE_CAPTURE_BYTES
+        } else {
+            sink.max_bytes.saturating_sub(sink.stdout.len())
+        };
+        if let Some(pooled) = crate::git_pool::try_run_pooled_git(
+            exe,
+            args,
+            cwd,
+            env,
+            frame.deadline,
+            &frame.stats.abort_flag,
+            max_bytes,
+            None,
+        ) {
+            if let Some(cb) = sink.live_stdout.as_ref() {
+                if !pooled.stdout.is_empty() {
+                    cb(&pooled.stdout);
+                }
+            } else {
+                sink.push_stdout(&pooled.stdout);
+                sink.drops.add(0, pooled.truncated_stdout_bytes);
+            }
+            return Ok(pooled.exit_code);
+        }
+    }
+    crate::git_pool::maybe_evict_before_git_mutation(exe, args, cwd);
+
     // The script and the program share one input, so the program gets a real pipe whose read end
     // stays open here: whatever it leaves unread is taken back for the next command.
     let (stdin_file, shared) = match shared_stdin {
