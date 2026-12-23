@@ -22,9 +22,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetVolumeInformationW, GetVolumePathNameW, ReadFile, WriteFile,
-    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    CreateFileW, GetFileAttributesExW, GetFileExInfoStandard, GetVolumeInformationW,
+    GetVolumePathNameW, ReadFile, WriteFile, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
     FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+    WIN32_FILE_ATTRIBUTE_DATA,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
@@ -232,11 +234,13 @@ pub struct ExternalResult {
 #[derive(Clone)]
 struct CachedPathEntry {
     resolved: PathBuf,
+    resolved_wide: Vec<u16>,
     /// Directories checked (in search order up to and including the directory containing `resolved`)
-    /// paired with their observed modification timestamp (ns) to detect shadowing/staleness.
+    /// paired with their pre-encoded UTF-16 path and observed modification timestamp (ns) to detect
+    /// shadowing/staleness without allocating or opening directory handles on warm lookups.
     /// A program found on PATH is the same for every caller, so its entry is global
     /// (`store_cwd == ""`); one found in the current directory is stored for that directory only.
-    prefix_dirs: Vec<(PathBuf, Option<u128>)>,
+    prefix_dirs: Vec<(PathBuf, Vec<u16>, Option<u128>)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -344,12 +348,58 @@ fn pathext_candidates(env: &HashMap<OsString, OsString>) -> Vec<String> {
     exts
 }
 
-fn dir_mtime_ns(dir: &Path) -> Option<u128> {
-    std::fs::metadata(dir)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
+const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
+fn filetime_to_unix_ns(low: u32, high: u32) -> Option<u128> {
+    let ticks = ((high as u64) << 32) | (low as u64);
+    ticks
+        .checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS)
+        .map(|d| (d as u128) * 100)
+}
+
+/// Fast, handle-free Win32 file/directory stat via `GetFileAttributesExW` (returns `(len, mtime_ns, is_dir)`).
+/// Falls back to `std::fs::metadata` for reparse points (junctions/symlinks) so target metadata is exact.
+pub(crate) fn fast_stat_wide(wide: &[u16], path: &Path) -> Option<(u64, Option<u128>, bool)> {
+    let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileAttributesExW(
+            wide.as_ptr(),
+            GetFileExInfoStandard,
+            (&raw mut data).cast::<c_void>(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        let meta = std::fs::metadata(path).ok()?;
+        let mt = meta
+            .modified()
+            .ok()
+            .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        return Some((meta.len(), mt, meta.is_dir()));
+    }
+    let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+    let mt = filetime_to_unix_ns(
+        data.ftLastWriteTime.dwLowDateTime,
+        data.ftLastWriteTime.dwHighDateTime,
+    );
+    let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    Some((size, mt, is_dir))
+}
+
+pub(crate) fn fast_stat_path(path: &Path) -> Option<(u64, Option<u128>, bool)> {
+    let wide = to_wide_null(path.as_os_str());
+    fast_stat_wide(&wide, path)
+}
+
+pub(crate) fn fast_dir_mtime_ns_wide(wide: &[u16], dir: &Path) -> Option<u128> {
+    fast_stat_wide(wide, dir).and_then(|(_, mt, _)| mt)
+}
+
+fn fast_is_file_wide(wide: &[u16], path: &Path) -> bool {
+    fast_stat_wide(wide, path).is_some_and(|(_, _, is_dir)| !is_dir)
 }
 
 /// Two seconds is the coarsest file time in use (FAT). A time in the future counts as recent.
@@ -1128,13 +1178,13 @@ fn resolve_on_path(
         }
     };
 
-    // Phase 2: lock-free disk stat validation.
+    // Phase 2: lock-free, handle-free GetFileAttributesExW validation using pre-encoded UTF-16 paths.
     if let Some((is_cwd_specific, entry)) = candidate_hit {
         let dirs_fresh = entry
             .prefix_dirs
             .iter()
-            .all(|(dir, old_mt)| dir_mtime_ns(dir) == *old_mt);
-        if dirs_fresh && entry.resolved.is_file() {
+            .all(|(dir, wide, old_mt)| fast_dir_mtime_ns_wide(wide, dir) == *old_mt);
+        if dirs_fresh && fast_is_file_wide(&entry.resolved_wide, &entry.resolved) {
             return Ok(entry.resolved);
         }
         let mut guard = cache.write();
@@ -1152,9 +1202,11 @@ fn resolve_on_path(
     }
 
     let path_dirs = path_search_dirs(path_var, cwd);
-    let mut prefix_dirs: Vec<(PathBuf, Option<u128>)> = Vec::new();
+    let mut prefix_dirs: Vec<(PathBuf, Vec<u16>, Option<u128>)> = Vec::new();
     let mut found = path_dirs.iter().find_map(|dir| {
-        prefix_dirs.push((dir.clone(), dir_mtime_ns(dir)));
+        let wide = to_wide_null(dir.as_os_str());
+        let mt = fast_dir_mtime_ns_wide(&wide, dir);
+        prefix_dirs.push((dir.clone(), wide, mt));
         resolve_candidate_in_dir(&dir.join(cmd_name), &exts)
     });
     if found.is_none() {
@@ -1162,7 +1214,9 @@ fn resolve_on_path(
     }
     let same_everywhere = found.is_some();
     if found.is_none() && !skip_default_cwd && !path_dirs.iter().any(|d| d == cwd) {
-        prefix_dirs.push((cwd.to_path_buf(), dir_mtime_ns(cwd)));
+        let wide = to_wide_null(cwd.as_os_str());
+        let mt = fast_dir_mtime_ns_wide(&wide, cwd);
+        prefix_dirs.push((cwd.to_path_buf(), wide, mt));
         found = resolve_candidate_in_dir(&cwd.join(cmd_name), &exts);
     }
     let mut resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
@@ -1172,13 +1226,14 @@ fn resolve_on_path(
 
     // A program added in the same clock tick as the last change of its directory leaves the
     // directory's time as it was, so an answer from a directory changed just now is not kept.
-    if !prefix_dirs.iter().any(|(_, mtime)| changed_just_now(*mtime)) {
+    if !prefix_dirs.iter().any(|(_, _, mtime)| changed_just_now(*mtime)) {
         let mut guard = cache.write();
         if guard.len() >= 256 {
             guard.clear();
         }
         let is_global = same_everywhere && !path_has_relative;
         let store_cwd = if is_global { String::new() } else { cwd_key };
+        let resolved_wide = to_wide_null(resolved.as_os_str());
         guard.insert(
             PathCacheKey {
                 path_hash,
@@ -1188,6 +1243,7 @@ fn resolve_on_path(
             },
             CachedPathEntry {
                 resolved: resolved.clone(),
+                resolved_wide,
                 prefix_dirs,
             },
         );
@@ -1264,7 +1320,7 @@ pub fn resolve_all_executables(
     candidates
 }
 
-fn to_wide_null(s: &OsStr) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 

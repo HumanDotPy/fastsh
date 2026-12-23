@@ -5270,6 +5270,7 @@ fn is_reserved_shell_command(lower: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn try_direct_external(
     simple: &(String, Vec<String>),
+    pre_resolved: Option<PathBuf>,
     cwd: &Path,
     root: Option<&Path>,
     ephemeral: bool,
@@ -5340,12 +5341,15 @@ async fn try_direct_external(
     let root_owned = root.map(Path::to_path_buf);
 
     let mut handle = tokio::task::spawn_blocking(move || -> (i32, String, String) {
-        let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
-            Ok(p) => p,
-            Err(msg) => {
-                let code = runner_win::unresolved_status(&msg);
-                return (code, String::new(), format!("{msg}\n"));
-            }
+        let exe = match pre_resolved {
+            Some(p) => p,
+            None => match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let code = runner_win::unresolved_status(&msg);
+                    return (code, String::new(), format!("{msg}\n"));
+                }
+            },
         };
         if let Some(msg) = refuse_program_outside_root(&name_owned, &exe, root_owned.as_deref()) {
             return (1, String::new(), format!("{msg}\n"));
@@ -6507,13 +6511,17 @@ async fn run_command_core(
     let allowed_read_files = Arc::new(allowed_read_files);
     let mut stdin = stdin;
     // A command fastsh does not have, or not in this form, may exist in another shell. The
-    // evaluator decides that for whole scripts.
-    let may_need_other_shell = match (!has_background_job)
+    // evaluator decides that for whole scripts. Reuse any PATH lookup result directly so
+    // `try_direct_external` never probes PATH a second time.
+    let (may_need_other_shell, pre_resolved_exe) = match (!has_background_job)
         .then(|| literal_simple_command(&list))
         .flatten()
     {
-        Some((name, args)) => super::plan::lacks_command(&name, &args, &resolved_cwd).await,
-        None => false,
+        Some((name, args)) => match super::plan::probe_command_or_resolve(&name, &args, &resolved_cwd).await {
+            Ok(exe) => (false, exe),
+            Err(()) => (true, None),
+        },
+        None => (false, None),
     };
     if !may_need_other_shell && extra_env.is_none_or(|env| env.is_empty()) {
         if let Some(out) = try_direct_builtin(
@@ -6534,6 +6542,7 @@ async fn run_command_core(
         if let Some(simple) = literal_simple_command(&list) {
             if let Some(out) = try_direct_external(
                 &simple,
+                pre_resolved_exe,
                 &resolved_cwd,
                 root_owned.as_deref(),
                 ephemeral_direct,
