@@ -3175,15 +3175,24 @@ fn is_detached_fastpath_disabled(env: &HashMap<OsString, OsString>) -> bool {
     })
 }
 
+fn is_known_shim_wrapper_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    lower.contains(r"\chocolatey\bin\")
+        || lower.contains(r"\scoop\shims\")
+        || lower.contains(r"\winget\links\")
+        || lower.contains(r"\windowsapps\")
+}
+
 /// Unwraps known small Windows trampoline shims resolved via PATH into their real sibling binary,
 /// eliminating an extra CreateProcess + Defender scan on every invocation while preserving normal
 /// PATH shadowing and explicit path invocations.
 fn unwrap_known_windows_shim(resolved: PathBuf) -> PathBuf {
-    const MAX_SHIM_BYTES: u64 = 256 * 1024;
+    const MAX_GIT_WRAPPER_BYTES: u64 = 256 * 1024;
+    const MAX_CHOCO_SHIM_BYTES: u64 = 1024 * 1024;
     let Ok(meta) = std::fs::metadata(&resolved) else {
         return resolved;
     };
-    if !meta.is_file() || meta.len() > MAX_SHIM_BYTES {
+    if !meta.is_file() || meta.len() > MAX_CHOCO_SHIM_BYTES {
         return resolved;
     }
     let Some(file_name) = resolved.file_name().and_then(|s| s.to_str()) else {
@@ -3200,7 +3209,10 @@ fn unwrap_known_windows_shim(resolved: PathBuf) -> PathBuf {
     };
 
     // 1. Git for Windows `<GitRoot>\cmd\git.exe` (~44 KB wrapper) -> real `ucrt64\bin\git.exe` (etc.).
-    if file_name.eq_ignore_ascii_case("git.exe") && parent_name.eq_ignore_ascii_case("cmd") {
+    if meta.len() <= MAX_GIT_WRAPPER_BYTES
+        && file_name.eq_ignore_ascii_case("git.exe")
+        && parent_name.eq_ignore_ascii_case("cmd")
+    {
         for sub in [
             r"ucrt64\bin\git.exe",
             r"mingw64\bin\git.exe",
@@ -3209,14 +3221,14 @@ fn unwrap_known_windows_shim(resolved: PathBuf) -> PathBuf {
         ] {
             let candidate = grandparent.join(sub);
             if git_bash::local_file(&candidate)
-                && std::fs::metadata(&candidate).is_ok_and(|m| m.len() > MAX_SHIM_BYTES)
+                && std::fs::metadata(&candidate).is_ok_and(|m| m.len() > MAX_GIT_WRAPPER_BYTES)
             {
                 return candidate;
             }
         }
     }
 
-    // 2. Chocolatey `<ChocoRoot>\bin\rg.exe` shim -> `<ChocoRoot>\lib\ripgrep\tools\...\rg.exe`.
+    // 2. Chocolatey `<ChocoRoot>\bin\rg.exe` shimgen wrapper (~390 KB) -> `<ChocoRoot>\lib\ripgrep\tools\...\rg.exe`.
     if file_name.eq_ignore_ascii_case("rg.exe")
         && parent_name.eq_ignore_ascii_case("bin")
         && grandparent
@@ -3227,7 +3239,7 @@ fn unwrap_known_windows_shim(resolved: PathBuf) -> PathBuf {
         let tools_dir = grandparent.join(r"lib\ripgrep\tools");
         let direct = tools_dir.join("rg.exe");
         if git_bash::local_file(&direct)
-            && std::fs::metadata(&direct).is_ok_and(|m| m.len() > MAX_SHIM_BYTES)
+            && std::fs::metadata(&direct).is_ok_and(|m| m.len() > MAX_CHOCO_SHIM_BYTES)
         {
             return direct;
         }
@@ -3237,7 +3249,8 @@ fn unwrap_known_windows_shim(resolved: PathBuf) -> PathBuf {
                 if p.is_dir() {
                     let candidate = p.join("rg.exe");
                     if git_bash::local_file(&candidate)
-                        && std::fs::metadata(&candidate).is_ok_and(|m| m.len() > MAX_SHIM_BYTES)
+                        && std::fs::metadata(&candidate)
+                            .is_ok_and(|m| m.len() > MAX_CHOCO_SHIM_BYTES)
                     {
                         return candidate;
                     }
@@ -3257,7 +3270,7 @@ fn can_use_detached_process(
     args: &[OsString],
     env: &HashMap<OsString, OsString>,
 ) -> bool {
-    if is_detached_fastpath_disabled(env) {
+    if is_detached_fastpath_disabled(env) || is_known_shim_wrapper_path(actual_prog) {
         return false;
     }
     let Some(name) = actual_prog.file_name().and_then(|n| n.to_str()) else {
@@ -5783,8 +5796,8 @@ mod tests {
         std::fs::write(&git_cmd, vec![0u8; 44_000]).unwrap();
         std::fs::write(&git_real, vec![0u8; 400_000]).unwrap();
         std::fs::write(&custom_git, vec![0u8; 50_000]).unwrap();
-        std::fs::write(&choco_rg, vec![0u8; 40_000]).unwrap();
-        std::fs::write(&real_rg, vec![0u8; 400_000]).unwrap();
+        std::fs::write(&choco_rg, vec![0u8; 393_000]).unwrap();
+        std::fs::write(&real_rg, vec![0u8; 1_200_000]).unwrap();
 
         let cwd = base.join("work");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -5850,8 +5863,18 @@ mod tests {
         assert!(can_use_detached_process(&git_real, &oa(&["branch", "--show-current"]), &env));
         assert!(can_use_detached_process(Path::new(r"C:\tools\rg.exe"), &oa(&["--version"]), &env));
 
-        // Wrapper, mutating git, pager/ext-diff, shells, and opt-out are rejected.
+        // Wrapper, Chocolatey/Scoop/WinGet shims, mutating git, pager/ext-diff, shells, and opt-out are rejected.
         assert!(!can_use_detached_process(&git_cmd, &oa(&["rev-parse", "HEAD"]), &env));
+        assert!(!can_use_detached_process(
+            Path::new(r"C:\ProgramData\chocolatey\bin\rg.exe"),
+            &oa(&["--version"]),
+            &env
+        ));
+        assert!(!can_use_detached_process(
+            Path::new(r"C:\Users\u\scoop\shims\rg.exe"),
+            &oa(&["--version"]),
+            &env
+        ));
         assert!(!can_use_detached_process(&git_real, &oa(&["commit", "-m", "hi"]), &env));
         assert!(!can_use_detached_process(&git_real, &oa(&["push"]), &env));
         assert!(!can_use_detached_process(&git_real, &oa(&["-c", "core.pager=less", "log"]), &env));
