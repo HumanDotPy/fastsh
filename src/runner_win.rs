@@ -44,7 +44,8 @@ use windows_sys::Win32::System::Threading::{
     InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
     RegisterWaitForSingleObject, ResetEvent, ResumeThread, SetEvent, TerminateProcess,
     UnregisterWaitEx, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
+    EXTENDED_STARTUPINFO_PRESENT,
     INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     STARTUPINFOW, WT_EXECUTEONLYONCE,
@@ -571,7 +572,7 @@ mod git_bash {
 
     // A PATH entry is not authority to run an executable one or two directories
     // above it. Only inspect local paths without parent traversal or junctions.
-    fn local_file(path: &Path) -> bool {
+    pub(super) fn local_file(path: &Path) -> bool {
         if !path.is_absolute()
             || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
             || path.components().any(|c| match c {
@@ -1089,16 +1090,18 @@ fn resolve_on_path(
     }
 
     let skip_default_cwd = has_no_default_cwd_in_exe_path(env);
+    let no_shim_unwrap = is_shim_unwrap_disabled(env);
     let path_var = env
         .iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
         .map(|(_, v)| v.as_os_str());
     let path_hash = path_var.map(hash_os_str).unwrap_or(0);
-    let pathext_key = if skip_default_cwd {
-        format!("nocwd:{}", exts.join(";"))
-    } else {
+    let pathext_key = format!(
+        "{}{}{}",
+        if skip_default_cwd { "nocwd:" } else { "" },
+        if no_shim_unwrap { "noshim:" } else { "" },
         exts.join(";")
-    };
+    );
     let path_has_relative = path_var
         .map(|pv| {
             std::env::split_paths(pv)
@@ -1162,7 +1165,10 @@ fn resolve_on_path(
         prefix_dirs.push((cwd.to_path_buf(), dir_mtime_ns(cwd)));
         found = resolve_candidate_in_dir(&cwd.join(cmd_name), &exts);
     }
-    let resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
+    let mut resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
+    if !is_shim_unwrap_disabled(env) {
+        resolved = unwrap_known_windows_shim(resolved);
+    }
 
     // A program added in the same clock tick as the last change of its directory leaves the
     // directory's time as it was, so an answer from a directory changed just now is not kept.
@@ -3154,6 +3160,205 @@ struct ChildStdioHandles {
     stderr_write: OwnedHandle,
 }
 
+fn is_shim_unwrap_disabled(env: &HashMap<OsString, OsString>) -> bool {
+    env.iter().any(|(k, v)| {
+        k.to_string_lossy().eq_ignore_ascii_case("FASTSH_NO_SHIM_UNWRAP")
+            && matches!(v.to_string_lossy().trim(), "1" | "true" | "TRUE" | "yes")
+    })
+}
+
+fn is_detached_fastpath_disabled(env: &HashMap<OsString, OsString>) -> bool {
+    env.iter().any(|(k, v)| {
+        k.to_string_lossy()
+            .eq_ignore_ascii_case("FASTSH_NO_DETACHED_FASTPATH")
+            && matches!(v.to_string_lossy().trim(), "1" | "true" | "TRUE" | "yes")
+    })
+}
+
+/// Unwraps known small Windows trampoline shims resolved via PATH into their real sibling binary,
+/// eliminating an extra CreateProcess + Defender scan on every invocation while preserving normal
+/// PATH shadowing and explicit path invocations.
+fn unwrap_known_windows_shim(resolved: PathBuf) -> PathBuf {
+    const MAX_SHIM_BYTES: u64 = 256 * 1024;
+    let Ok(meta) = std::fs::metadata(&resolved) else {
+        return resolved;
+    };
+    if !meta.is_file() || meta.len() > MAX_SHIM_BYTES {
+        return resolved;
+    }
+    let Some(file_name) = resolved.file_name().and_then(|s| s.to_str()) else {
+        return resolved;
+    };
+    let Some(parent) = resolved.parent() else {
+        return resolved;
+    };
+    let Some(parent_name) = parent.file_name().and_then(|s| s.to_str()) else {
+        return resolved;
+    };
+    let Some(grandparent) = parent.parent() else {
+        return resolved;
+    };
+
+    // 1. Git for Windows `<GitRoot>\cmd\git.exe` (~44 KB wrapper) -> real `ucrt64\bin\git.exe` (etc.).
+    if file_name.eq_ignore_ascii_case("git.exe") && parent_name.eq_ignore_ascii_case("cmd") {
+        for sub in [
+            r"ucrt64\bin\git.exe",
+            r"mingw64\bin\git.exe",
+            r"clangarm64\bin\git.exe",
+            r"mingw32\bin\git.exe",
+        ] {
+            let candidate = grandparent.join(sub);
+            if git_bash::local_file(&candidate)
+                && std::fs::metadata(&candidate).is_ok_and(|m| m.len() > MAX_SHIM_BYTES)
+            {
+                return candidate;
+            }
+        }
+    }
+
+    // 2. Chocolatey `<ChocoRoot>\bin\rg.exe` shim -> `<ChocoRoot>\lib\ripgrep\tools\...\rg.exe`.
+    if file_name.eq_ignore_ascii_case("rg.exe")
+        && parent_name.eq_ignore_ascii_case("bin")
+        && grandparent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("chocolatey"))
+    {
+        let tools_dir = grandparent.join(r"lib\ripgrep\tools");
+        let direct = tools_dir.join("rg.exe");
+        if git_bash::local_file(&direct)
+            && std::fs::metadata(&direct).is_ok_and(|m| m.len() > MAX_SHIM_BYTES)
+        {
+            return direct;
+        }
+        if let Ok(entries) = std::fs::read_dir(&tools_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let candidate = p.join("rg.exe");
+                    if git_bash::local_file(&candidate)
+                        && std::fs::metadata(&candidate).is_ok_and(|m| m.len() > MAX_SHIM_BYTES)
+                    {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+
+    resolved
+}
+
+/// Returns true iff `actual_prog` + `args` is a verified pure-stdio one-shot CLI invocation that
+/// never allocates a Win32 console window and can safely use `DETACHED_PROCESS` instead of
+/// `CREATE_NO_WINDOW` (eliminating per-call hidden `conhost.exe` creation).
+fn can_use_detached_process(
+    actual_prog: &Path,
+    args: &[OsString],
+    env: &HashMap<OsString, OsString>,
+) -> bool {
+    if is_detached_fastpath_disabled(env) {
+        return false;
+    }
+    let Some(name) = actual_prog.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "rg.exe"
+            | "fd.exe"
+            | "ty.exe"
+            | "ruff.exe"
+            | "rustc.exe"
+            | "rustfmt.exe"
+            | "clippy-driver.exe"
+            | "ninja.exe"
+            | "lld.exe"
+            | "lld-link.exe"
+            | "jq.exe"
+            | "g++.exe"
+            | "gcc.exe"
+            | "clang.exe"
+            | "clang++.exe"
+    ) {
+        return true;
+    }
+
+    if lower != "git.exe" {
+        return false;
+    }
+    // Only direct real git.exe (never the cmd\git.exe wrapper, which spawns a second process).
+    if actual_prog
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|p| p.eq_ignore_ascii_case("cmd"))
+    {
+        return false;
+    }
+    if !std::fs::metadata(actual_prog).is_ok_and(|m| m.is_file() && m.len() > 256 * 1024) {
+        return false;
+    }
+
+    // Parse Git global options; allow only pure read-only, non-hook, non-interactive subcommands.
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let Some(a) = args[idx].to_str() else {
+            return false;
+        };
+        if a == "-C" {
+            idx += 2;
+        } else if a.starts_with("-C")
+            || matches!(
+                a,
+                "--no-pager" | "--literal-pathspecs" | "--no-optional-locks"
+            )
+            || a.starts_with("--git-dir=")
+            || a.starts_with("--work-tree=")
+        {
+            idx += 1;
+        } else if matches!(a, "--version" | "-v") {
+            return true;
+        } else if a.starts_with('-') {
+            // Reject -c, -p/--paginate, --exec-path, etc.
+            return false;
+        } else {
+            break;
+        }
+    }
+    let Some(subcmd) = args.get(idx).and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let tail = &args[idx + 1..];
+    // Reject flags that can invoke external diff/merge/GUI tools.
+    if tail.iter().any(|a| {
+        a.to_str().is_none_or(|s| {
+            matches!(s, "--ext-diff" | "--gui" | "-g" | "--tool")
+                || s.starts_with("--tool=")
+                || s.starts_with("--difftool")
+        })
+    }) {
+        return false;
+    }
+
+    match subcmd {
+        "rev-parse" | "status" | "diff" | "diff-tree" | "log" | "show" | "cat-file"
+        | "ls-files" | "ls-tree" | "rev-list" | "merge-base" | "check-ignore" | "symbolic-ref"
+        | "for-each-ref" | "count-objects" | "describe" | "version" | "shortlog" | "blame"
+        | "show-ref" | "name-rev" => true,
+        "branch" => tail.iter().all(|a| {
+            a.to_str().is_some_and(|s| {
+                matches!(
+                    s,
+                    "--show-current" | "--list" | "-l" | "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv"
+                )
+            })
+        }),
+        _ => false,
+    }
+}
+
 fn spawn_into_job_with_stdio(
     actual_prog: &Path,
     mut cmdline_w: Vec<u16>,
@@ -3161,6 +3366,7 @@ fn spawn_into_job_with_stdio(
     env: &HashMap<OsString, OsString>,
     job: &OwnedHandle,
     stdio: ChildStdioHandles,
+    detached: bool,
 ) -> Result<(OwnedHandle, u32), String> {
     let ChildStdioHandles {
         stdin_read,
@@ -3217,6 +3423,30 @@ fn spawn_into_job_with_stdio(
             OsString::from("1"),
         );
         Cow::Owned(cloned)
+    } else if detached
+        && actual_prog
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("git.exe"))
+    {
+        let has_pager = env
+            .keys()
+            .any(|k| k.to_string_lossy().eq_ignore_ascii_case("GIT_PAGER"));
+        let has_prompt = env
+            .keys()
+            .any(|k| k.to_string_lossy().eq_ignore_ascii_case("GIT_TERMINAL_PROMPT"));
+        if has_pager && has_prompt {
+            Cow::Borrowed(env)
+        } else {
+            let mut cloned = env.clone();
+            if !has_pager {
+                cloned.insert(OsString::from("GIT_PAGER"), OsString::from("cat"));
+            }
+            if !has_prompt {
+                cloned.insert(OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0"));
+            }
+            Cow::Owned(cloned)
+        }
     } else {
         Cow::Borrowed(env)
     };
@@ -3234,6 +3464,11 @@ fn spawn_into_job_with_stdio(
     si_ex.lpAttributeList = attr_list.as_mut_ptr();
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let console_flag = if detached {
+        DETACHED_PROCESS
+    } else {
+        CREATE_NO_WINDOW
+    };
 
     let ok = unsafe {
         CreateProcessW(
@@ -3244,7 +3479,7 @@ fn spawn_into_job_with_stdio(
             1, // bInheritHandles = TRUE (restricted to inherit_list via PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
             EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
+                | console_flag
                 | CREATE_UNICODE_ENVIRONMENT,
             env_w.as_ptr() as *const c_void,
             cwd_w.as_ptr(),
@@ -3292,6 +3527,10 @@ fn spawn_into_job_with_stdio(
     drop(thread_h);
 
     Ok((process, pid))
+}
+
+pub(crate) fn create_kill_on_close_job_pub() -> Result<OwnedHandle, String> {
+    create_kill_on_close_job()
 }
 
 fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
@@ -3343,6 +3582,7 @@ fn spawn_win32_process(
             stdout_write,
             stderr_write,
         },
+        false,
     )?;
 
     Ok(SpawnedProcess {
@@ -3664,7 +3904,8 @@ impl ManagedChild {
         mode: ChildMode,
     ) -> Result<Self, String> {
         let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, cwd, env)?;
-        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env, mode, None)
+        let detached = mode == ChildMode::OneShot && can_use_detached_process(&actual_prog, args, env);
+        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env, mode, None, detached)
     }
 
     pub(crate) fn spawn_with_stdin_file(
@@ -3684,6 +3925,7 @@ impl ManagedChild {
             env,
             ChildMode::OneShot,
             stdin_file,
+            false,
         )?;
         child.ends_helpers = true;
         #[cfg(test)]
@@ -3701,7 +3943,7 @@ impl ManagedChild {
         env: &HashMap<OsString, OsString>,
     ) -> Result<Self, String> {
         let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
-        Self::spawn_inner(&comspec, cmdline_w, cwd, env, ChildMode::Session, None)
+        Self::spawn_inner(&comspec, cmdline_w, cwd, env, ChildMode::Session, None, false)
     }
 
     fn spawn_inner(
@@ -3711,6 +3953,7 @@ impl ManagedChild {
         env: &HashMap<OsString, OsString>,
         mode: ChildMode,
         stdin_file: Option<std::fs::File>,
+        detached: bool,
     ) -> Result<Self, String> {
         let iocp_raw = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         if iocp_raw.is_null() {
@@ -3786,6 +4029,7 @@ impl ManagedChild {
                 stdout_write,
                 stderr_write,
             },
+            detached,
         )?;
 
         Ok(Self {
@@ -4581,6 +4825,22 @@ pub(crate) fn run_external_with_cap<R: Read + Send + 'static>(
             timed_out: true,
         });
     }
+
+    if stdin_reader.is_none() {
+        if let Some(pooled) = crate::git_pool::try_run_pooled_git(
+            program,
+            args,
+            cwd,
+            env,
+            deadline,
+            abort_flag,
+            max_pipe_bytes,
+            tap,
+        ) {
+            return Ok(pooled);
+        }
+    }
+    crate::git_pool::maybe_evict_before_git_mutation(program, args, cwd);
 
     let mut child = ManagedChild::spawn(program, args, cwd, env, ChildMode::OneShot)?;
     let stdin_handle = child.take_stdin_write().expect("stdin_write");
@@ -5505,5 +5765,105 @@ mod tests {
         assert!(changed_just_now(Some(u128::MAX)));
         assert!(!changed_just_now(Some(0)));
         assert!(!changed_just_now(None));
+    }
+
+    #[test]
+    fn unwrap_known_windows_shims_preserves_shadowing_and_explicit_paths() {
+        let base = std::env::temp_dir().join(format!("fastsh_shim_unwrap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let git_cmd = base.join(r"Git\cmd\git.exe");
+        let git_real = base.join(r"Git\ucrt64\bin\git.exe");
+        let custom_git = base.join(r"Custom\git.exe");
+        let choco_rg = base.join(r"chocolatey\bin\rg.exe");
+        let real_rg = base.join(r"chocolatey\lib\ripgrep\tools\ripgrep-14\rg.exe");
+
+        for p in [&git_cmd, &git_real, &custom_git, &choco_rg, &real_rg] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&git_cmd, vec![0u8; 44_000]).unwrap();
+        std::fs::write(&git_real, vec![0u8; 400_000]).unwrap();
+        std::fs::write(&custom_git, vec![0u8; 50_000]).unwrap();
+        std::fs::write(&choco_rg, vec![0u8; 40_000]).unwrap();
+        std::fs::write(&real_rg, vec![0u8; 400_000]).unwrap();
+
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            OsString::from("PATH"),
+            std::env::join_paths([git_cmd.parent().unwrap(), choco_rg.parent().unwrap()]).unwrap(),
+        );
+        env.insert(OsString::from("PATHEXT"), OsString::from(".EXE"));
+
+        // Bare PATH lookup unwraps both Git wrapper and Chocolatey rg shim.
+        assert_eq!(resolve_executable(OsStr::new("git"), &cwd, &env).unwrap(), git_real);
+        assert_eq!(resolve_executable(OsStr::new("rg"), &cwd, &env).unwrap(), real_rg);
+
+        // Explicit path invocation is never unwrapped.
+        assert_eq!(
+            resolve_executable(git_cmd.as_os_str(), &cwd, &env).unwrap(),
+            git_cmd
+        );
+
+        // Opt-out env var returns raw shim cleanly (and doesn't collide in PATH_CACHE).
+        let mut env_noshim = env.clone();
+        env_noshim.insert(OsString::from("FASTSH_NO_SHIM_UNWRAP"), OsString::from("1"));
+        assert_eq!(
+            resolve_executable(OsStr::new("git"), &cwd, &env_noshim).unwrap(),
+            git_cmd
+        );
+
+        // Custom PATH shadowing before Git\cmd wins and is not unwrapped.
+        let mut env_shadow = env.clone();
+        env_shadow.insert(
+            OsString::from("PATH"),
+            std::env::join_paths([custom_git.parent().unwrap(), git_cmd.parent().unwrap()]).unwrap(),
+        );
+        assert_eq!(
+            resolve_executable(OsStr::new("git"), &cwd, &env_shadow).unwrap(),
+            custom_git
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detached_process_fastpath_allowlist_is_strict() {
+        let base = std::env::temp_dir().join(format!("fastsh_det_allow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let git_real = base.join(r"Git\ucrt64\bin\git.exe");
+        let git_cmd = base.join(r"Git\cmd\git.exe");
+        std::fs::create_dir_all(git_real.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(git_cmd.parent().unwrap()).unwrap();
+        std::fs::write(&git_real, vec![0u8; 400_000]).unwrap();
+        std::fs::write(&git_cmd, vec![0u8; 44_000]).unwrap();
+
+        let env = HashMap::new();
+        let oa = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+
+        // Pure read-only real git.exe allowed.
+        assert!(can_use_detached_process(&git_real, &oa(&["rev-parse", "HEAD"]), &env));
+        assert!(can_use_detached_process(&git_real, &oa(&["-C", "foo", "status", "--porcelain"]), &env));
+        assert!(can_use_detached_process(&git_real, &oa(&["log", "-n", "10", "--oneline"]), &env));
+        assert!(can_use_detached_process(&git_real, &oa(&["diff", "--stat", "HEAD~5..HEAD"]), &env));
+        assert!(can_use_detached_process(&git_real, &oa(&["branch", "--show-current"]), &env));
+        assert!(can_use_detached_process(Path::new(r"C:\tools\rg.exe"), &oa(&["--version"]), &env));
+
+        // Wrapper, mutating git, pager/ext-diff, shells, and opt-out are rejected.
+        assert!(!can_use_detached_process(&git_cmd, &oa(&["rev-parse", "HEAD"]), &env));
+        assert!(!can_use_detached_process(&git_real, &oa(&["commit", "-m", "hi"]), &env));
+        assert!(!can_use_detached_process(&git_real, &oa(&["push"]), &env));
+        assert!(!can_use_detached_process(&git_real, &oa(&["-c", "core.pager=less", "log"]), &env));
+        assert!(!can_use_detached_process(&git_real, &oa(&["diff", "--ext-diff"]), &env));
+        assert!(!can_use_detached_process(&git_real, &oa(&["branch", "new-branch"]), &env));
+        assert!(!can_use_detached_process(Path::new(r"C:\Windows\System32\cmd.exe"), &oa(&["/c", "echo"]), &env));
+        assert!(!can_use_detached_process(Path::new(r"C:\tools\python.exe"), &oa(&["-c", "print(1)"]), &env));
+
+        let mut env_off = env.clone();
+        env_off.insert(OsString::from("FASTSH_NO_DETACHED_FASTPATH"), OsString::from("1"));
+        assert!(!can_use_detached_process(&git_real, &oa(&["rev-parse", "HEAD"]), &env_off));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
