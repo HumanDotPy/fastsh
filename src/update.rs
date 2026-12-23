@@ -92,6 +92,7 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Result<String, String> {
+    // A UTF-8 BOM (common from PowerShell `Out-File`) must not hide the first entry.
     let sums_text = sums_text.strip_prefix('\u{FEFF}').unwrap_or(sums_text);
     for raw_line in sums_text.lines() {
         let line = raw_line.trim();
@@ -116,34 +117,112 @@ fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Result<String, S
     ))
 }
 
-fn check_updatable_exe_path(exe_path: &Path) -> Result<(), String> {
-    let lower = exe_path
-        .to_string_lossy()
+/// Package manager that owns an executable's location (Issue #121). `fastsh install` uses
+/// such binaries in place; `fastsh update` refuses to replace them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ManagedInstallKind {
+    Scoop,
+    WingetOrMsix,
+}
+
+impl ManagedInstallKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Scoop => "Scoop",
+            Self::WingetOrMsix => "winget/MSIX",
+        }
+    }
+}
+
+/// Lowercase, backslash-separated spelling of `path` with `.`/`..` cleaned lexically.
+/// `std::path::absolute` uses `GetFullPathNameW` on Windows, which never follows junctions,
+/// so Scoop's `current` junction is preserved.
+fn normalized_exe_path(path: &Path) -> String {
+    let absolute = std::path::absolute(path);
+    let raw = absolute.as_deref().unwrap_or(path).to_string_lossy();
+    raw.strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
         .to_ascii_lowercase()
-        .replace('/', "\\");
-    if lower.contains("\\target\\debug\\") || lower.contains("\\target\\release\\") {
+        .replace('/', "\\")
+}
+
+fn under_scoop_root(lower: &str, root: &Path) -> bool {
+    if !root.is_absolute() {
+        return false;
+    }
+    let root = normalized_exe_path(root);
+    let root = root.trim_end_matches('\\');
+    !root.is_empty()
+        && lower
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with(r"\apps\") || rest.starts_with(r"\shims\"))
+}
+
+fn is_cargo_build(lower: &str) -> bool {
+    lower.contains(r"\target\debug\") || lower.contains(r"\target\release\")
+}
+
+/// Auto-selects in-place installs only for known package layouts: a source checkout can
+/// itself live under a directory named `scoop` or `winget`.
+pub(crate) fn detect_managed_install_kind(exe_path: &Path) -> Option<ManagedInstallKind> {
+    let lower = normalized_exe_path(exe_path);
+    if is_cargo_build(&lower) {
+        return None;
+    }
+    managed_layout(&lower)
+}
+
+fn managed_layout(lower: &str) -> Option<ManagedInstallKind> {
+    if lower.contains(r"\scoop\apps\")
+        || lower.contains(r"\scoop\shims\")
+        || ["SCOOP", "SCOOP_GLOBAL"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .any(|root| under_scoop_root(lower, Path::new(&root)))
+    {
+        return Some(ManagedInstallKind::Scoop);
+    }
+    if lower.contains(r"\windowsapps\")
+        || lower.contains(r"\winget\packages\")
+        || lower.contains(r"\winget\links\")
+    {
+        return Some(ManagedInstallKind::WingetOrMsix);
+    }
+    None
+}
+
+fn check_updatable_exe_path(exe_path: &Path) -> Result<(), String> {
+    let lower = normalized_exe_path(exe_path);
+    if is_cargo_build(&lower) {
         return Err(format!(
             "refusing to self-update a Cargo build artifact ({}). Install via `fastsh install` or rebuild with `cargo build --release --locked`.",
             exe_path.display()
         ));
     }
-    if lower.contains("\\scoop\\") {
-        return Err(format!(
+    // Keep the original conservative self-update guard even for an unknown layout.
+    let managed = if lower.contains(r"\scoop\") {
+        Some(ManagedInstallKind::Scoop)
+    } else if lower.contains(r"\winget\") {
+        Some(ManagedInstallKind::WingetOrMsix)
+    } else {
+        managed_layout(&lower)
+    };
+    match managed {
+        Some(ManagedInstallKind::Scoop) => Err(format!(
             "fastsh appears to be managed by Scoop ({}). Run `scoop update fastsh` instead.",
             exe_path.display()
-        ));
-    }
-    if lower.contains("\\windowsapps\\") || lower.contains("\\winget\\") {
-        return Err(format!(
+        )),
+        Some(ManagedInstallKind::WingetOrMsix) => Err(format!(
             "fastsh appears to be managed by winget/MSIX ({}). Run `winget upgrade fastsh` instead.",
             exe_path.display()
-        ));
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Best-effort sweep of leftover `fastsh.exe.old.<pid>` and `fastsh.exe.tmp.<pid>` artifacts
 /// next to `exe_path` (locked files still held by an older running MCP server are skipped safely).
+/// Only all-digit PID suffixes belong to fastsh; user backups such as `fastsh.exe.old.backup` stay.
 pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
     let Some(dir) = exe_path.parent() else {
         return;
@@ -158,7 +237,10 @@ pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.starts_with(&prefix_old) || name.starts_with(&prefix_tmp) {
+        let suffix = name
+            .strip_prefix(&prefix_old)
+            .or_else(|| name.strip_prefix(&prefix_tmp));
+        if suffix.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -254,6 +336,7 @@ async fn stream_download_to_file(
             Ok(Some(c)) => c,
             Ok(None) => break,
             Err(e) => {
+                // Never leave a partial `fastsh.exe.tmp.<pid>` behind on a dropped connection.
                 drop(file);
                 let _ = fs::remove_file(dst);
                 return Err(format!("download read error: {e}"));
@@ -280,34 +363,10 @@ async fn stream_download_to_file(
 }
 
 fn replace_exe_atomic(tmp_exe: &Path, target_exe: &Path) -> Result<(), String> {
-    let pid = std::process::id();
-    let old_exe = target_exe.with_extension(format!("exe.old.{pid}"));
-    let _ = fs::remove_file(&old_exe);
-
-    let moved_old = if target_exe.exists() {
-        if let Err(e) = fs::rename(target_exe, &old_exe) {
-            return Err(format!(
-                "failed to rotate existing binary '{}': {e}",
-                target_exe.display()
-            ));
-        }
-        true
-    } else {
-        false
-    };
-
-    if let Err(e) = fs::rename(tmp_exe, target_exe) {
-        if moved_old {
-            let _ = fs::rename(&old_exe, target_exe);
-        }
-        return Err(format!(
-            "failed to install new binary '{}': {e}",
-            target_exe.display()
-        ));
-    }
-
-    if moved_old {
-        let _ = fs::remove_file(&old_exe);
+    // One installer at a time, with a checked rollback: a failed swap must never leave no fastsh.exe.
+    let _lock = crate::install::lock_binary_dir(target_exe)?;
+    if let Some(old_exe) = crate::install::swap_binary(tmp_exe, target_exe)? {
+        let _ = fs::remove_file(old_exe);
     }
     Ok(())
 }
@@ -318,7 +377,11 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         .ok_or_else(|| format!("invalid current package version '{current_str}'"))?;
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("failed to locate current fastsh executable: {e}"))?;
-    cleanup_stale_exe_artifacts(&exe_path);
+    // `--check` and package-managed binaries never touch files next to the executable.
+    let updatable = check_updatable_exe_path(&exe_path);
+    if !check_only && updatable.is_ok() {
+        cleanup_stale_exe_artifacts(&exe_path);
+    }
 
     let asset_name = current_asset_name()?;
 
@@ -357,7 +420,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         ));
     }
 
-    check_updatable_exe_path(&exe_path)?;
+    updatable?;
 
     let sums_asset = release
         .assets
@@ -417,9 +480,14 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         return Err(e);
     }
     cleanup_stale_exe_artifacts(&exe_path);
+    // The program was replaced without running `install`, so fix configs that older versions wrote.
+    let repairs: String = crate::install::repair_known_bad_configs()
+        .into_iter()
+        .map(|line| line + "\n")
+        .collect();
 
     Ok(format!(
-        "Updated fastsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n",
+        "Updated fastsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n{repairs}",
         exe_path.display()
     ))
 }
@@ -472,10 +540,14 @@ mod tests {
         let target = dir.join("fastsh.exe");
         let tmp = dir.join("fastsh.exe.tmp.999");
         let stale_old = dir.join("fastsh.exe.old.123");
+        let keep_backup = dir.join("fastsh.exe.old.backup");
+        let keep_binary = dir.join("fastsh.exe.tmp.fastsh.exe");
         let keep_other = dir.join("other.txt");
         fs::write(&target, b"old_bin").unwrap();
         fs::write(&tmp, b"new_bin").unwrap();
         fs::write(&stale_old, b"stale").unwrap();
+        fs::write(&keep_backup, b"backup").unwrap();
+        fs::write(&keep_binary, b"binary").unwrap();
         fs::write(&keep_other, b"keep").unwrap();
 
         replace_exe_atomic(&tmp, &target).unwrap();
@@ -484,6 +556,10 @@ mod tests {
 
         cleanup_stale_exe_artifacts(&target);
         assert!(!stale_old.exists(), "stale .old.* artifact must be swept");
+        assert!(
+            keep_backup.exists() && keep_binary.exists(),
+            "only PID suffixes belong to fastsh"
+        );
         assert!(keep_other.exists(), "unrelated files must remain untouched");
 
         let _ = fs::remove_dir_all(&dir);
@@ -493,7 +569,60 @@ mod tests {
     fn parse_sha256_for_asset_strips_utf8_bom() {
         let hex = "a".repeat(64);
         let sums = format!("\u{FEFF}{hex}  fastsh-windows-x86_64.exe\n");
-        let parsed = parse_sha256_for_asset(&sums, "fastsh-windows-x86_64.exe").unwrap();
-        assert_eq!(parsed, hex);
+        assert_eq!(
+            parse_sha256_for_asset(&sums, "fastsh-windows-x86_64.exe").unwrap(),
+            hex
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_install_normalizes_dot_components_issue121() {
+        for (path, expected) in [
+            (r"D:\scoop\.\apps\fastsh\current\fastsh.exe", Some(ManagedInstallKind::Scoop)),
+            (r"D:\WinGet\.\Links\fastsh.exe", Some(ManagedInstallKind::WingetOrMsix)),
+            (r"D:\scoop\apps\..\tools\fastsh.exe", None),
+            (r"D:\scoop\apps\demo\target\.\release\fastsh.exe", None),
+        ] {
+            assert_eq!(detect_managed_install_kind(Path::new(path)), expected, "{path}");
+        }
+        assert!(check_updatable_exe_path(Path::new(r"D:\repo\target\.\release\fastsh.exe")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_install_detection_uses_package_layout_issue121() {
+        let custom = Path::new(r"D:/My Apps/");
+        assert!(under_scoop_root(r"d:\my apps\apps\fastsh\current\fastsh.exe", custom));
+        assert!(!under_scoop_root(r"d:\my apps2\apps\fastsh\current\fastsh.exe", custom));
+        assert!(!under_scoop_root(r"d:\my apps\apps\fastsh.exe", Path::new("relative")));
+        for dev in [
+            r"D:\src\scoop\fastsh\target\release\fastsh.exe",
+            r"D:\src\winget\fastsh\target\debug\fastsh.exe",
+            r"D:\src\scoop\experiments\fastsh.exe",
+        ] {
+            assert_eq!(detect_managed_install_kind(Path::new(dev)), None, "{dev}");
+            assert!(check_updatable_exe_path(Path::new(dev)).is_err(), "{dev}");
+        }
+        for managed in [r"D:/SCOOP/apps/fastsh/current/fastsh.exe", r"D:\scoop\shims\fastsh.exe"] {
+            assert_eq!(
+                detect_managed_install_kind(Path::new(managed)),
+                Some(ManagedInstallKind::Scoop),
+                "{managed}"
+            );
+        }
+        for managed in [
+            r"D:\WinGet\Packages\fastsh\fastsh.exe",
+            r"D:\Microsoft\WinGet\Links\fastsh.exe",
+            r"D:\Microsoft\WindowsApps\fastsh.exe",
+        ] {
+            assert_eq!(
+                detect_managed_install_kind(Path::new(managed)),
+                Some(ManagedInstallKind::WingetOrMsix),
+                "{managed}"
+            );
+        }
+        assert_eq!(ManagedInstallKind::Scoop.label(), "Scoop");
+        assert_eq!(ManagedInstallKind::WingetOrMsix.label(), "winget/MSIX");
     }
 }

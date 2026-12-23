@@ -1,3 +1,4 @@
+use serde::Serialize;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -90,11 +91,69 @@ struct LedgerCache {
     len: u64,
     parsed_offset: u64,
     events: Arc<Vec<metrics::MetricEvent>>,
+    /// Identity of `events`' content: replaced with a fresh value from
+    /// `next_ledger_generation` whenever `events` is replaced or mutated.
+    /// Unlike an `Arc` pointer, a monotonic counter is never reused after a
+    /// free, so equal generations always mean identical events.
+    generation: u64,
+}
+
+static LEDGER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_ledger_generation() -> u64 {
+    LEDGER_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 struct AgentStatusCache {
     fetched_at: Instant,
     agents: Vec<install::AgentStatus>,
+}
+
+/// Connections whose `fastsh.exe` was started before the installed file was last replaced: they
+/// keep running the previous version until their agent is restarted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+struct SetupInfo {
+    version: &'static str,
+    /// Connections running the installed `fastsh.exe`.
+    connections: usize,
+    outdated: Vec<OutdatedConnection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OutdatedConnection {
+    /// Executable names above the connection, nearest first (names only, never paths).
+    started_by: String,
+    count: usize,
+}
+
+/// The snapshot plus setup facts that do not come from the ledger.
+#[derive(Serialize)]
+struct SnapshotResponse<'a> {
+    #[serde(flatten)]
+    snapshot: &'a metrics::DashboardSnapshot,
+    setup: &'a SetupInfo,
+}
+
+/// Everything a `/api/snapshot` response depends on. `now_bucket` (10 s)
+/// bounds how stale the cached relative-time fields can get.
+#[derive(PartialEq)]
+struct SnapshotCacheKey {
+    events_generation: u64,
+    ledger_len: u64,
+    ledger_mtime: Option<SystemTime>,
+    window: TimeWindow,
+    date_range: metrics::DateRange,
+    client: Option<String>,
+    project: Option<String>,
+    alerts_since_ms: u64,
+    agents: Vec<install::AgentStatus>,
+    setup: SetupInfo,
+    now_bucket: u64,
+}
+
+struct SnapshotCacheEntry {
+    key: SnapshotCacheKey,
+    json: Arc<Vec<u8>>,
 }
 
 struct UiServerState {
@@ -104,6 +163,8 @@ struct UiServerState {
     ledger_path: PathBuf,
     ledger_cache: Mutex<LedgerCache>,
     agent_cache: Mutex<Option<AgentStatusCache>>,
+    setup_cache: Mutex<Option<(Instant, SetupInfo)>>,
+    snapshot_cache: Mutex<Option<SnapshotCacheEntry>>,
     active: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     last_activity_ms: Arc<AtomicU64>,
@@ -126,7 +187,31 @@ fn parse_ledger_lines(slice: &[u8], out: &mut Vec<metrics::MetricEvent>) {
     }
 }
 
+#[cfg(test)]
 fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metrics::MetricEvent>> {
+    read_events_cached_gen(path, cache).0
+}
+
+/// Cached incremental ledger read. Returns the events plus a generation that
+/// is equal across calls only when the returned events are identical
+/// (transient and uncached results always get a fresh generation).
+fn read_events_cached_gen(
+    path: &Path,
+    cache: &Mutex<LedgerCache>,
+) -> (Arc<Vec<metrics::MetricEvent>>, u64) {
+    fn reset_events(guard: &mut LedgerCache) {
+        if !guard.events.is_empty() {
+            guard.events = Arc::new(Vec::new());
+            guard.generation = next_ledger_generation();
+        }
+    }
+    fn current(guard: &LedgerCache) -> (Arc<Vec<metrics::MetricEvent>>, u64) {
+        (guard.events.clone(), guard.generation)
+    }
+    fn transient(events: Vec<metrics::MetricEvent>) -> (Arc<Vec<metrics::MetricEvent>>, u64) {
+        (Arc::new(events), next_ledger_generation())
+    }
+
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -135,25 +220,23 @@ fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metric
                 guard.mtime = None;
                 guard.len = 0;
                 guard.parsed_offset = 0;
-                if !guard.events.is_empty() {
-                    guard.events = Arc::new(Vec::new());
-                }
-                return guard.events.clone();
+                reset_events(&mut guard);
+                return current(&guard);
             }
-            return Arc::new(Vec::new());
+            return transient(Vec::new());
         }
-        Err(_) => return Arc::new(Vec::new()),
+        Err(_) => return transient(Vec::new()),
     };
 
     let mtime = meta.modified().ok();
     let len = meta.len();
 
     let Ok(mut guard) = cache.lock() else {
-        return Arc::new(metrics::read_events_from_path(path));
+        return transient(metrics::read_events_from_path(path));
     };
 
     if guard.initialized && guard.len == len && mtime.is_some() && guard.mtime == mtime {
-        return guard.events.clone();
+        return current(&guard);
     }
 
     if len == 0 {
@@ -161,10 +244,8 @@ fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metric
         guard.mtime = mtime;
         guard.len = 0;
         guard.parsed_offset = 0;
-        if !guard.events.is_empty() {
-            guard.events = Arc::new(Vec::new());
-        }
-        return guard.events.clone();
+        reset_events(&mut guard);
+        return current(&guard);
     }
 
     // Incremental tail read only when the file grew strictly past our committed offset;
@@ -173,54 +254,55 @@ fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metric
     let start_offset = if can_tail {
         guard.parsed_offset
     } else {
-        guard.events = Arc::new(Vec::new());
+        reset_events(&mut guard);
         guard.parsed_offset = 0;
         0
     };
 
     let Ok(mut file) = fs::File::open(path) else {
-        return guard.events.clone();
+        return current(&guard);
     };
     let mut actual_start = if can_tail { start_offset } else { 0 };
     if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
-        guard.events = Arc::new(Vec::new());
+        reset_events(&mut guard);
         guard.parsed_offset = 0;
         actual_start = 0;
         if file.seek(SeekFrom::Start(0)).is_err() {
-            return guard.events.clone();
+            return current(&guard);
         }
     }
 
     let mut tail_buf = Vec::new();
     if file.read_to_end(&mut tail_buf).is_err() {
-        return guard.events.clone();
+        return current(&guard);
     }
     if let Some(last_nl) = tail_buf.iter().rposition(|&b| b == b'\n') {
         let complete = &tail_buf[..=last_nl];
         let trailing = &tail_buf[last_nl + 1..];
         let events_mut = Arc::make_mut(&mut guard.events);
         parse_ledger_lines(complete, events_mut);
+        guard.generation = next_ledger_generation();
         guard.parsed_offset = actual_start + (last_nl + 1) as u64;
         guard.initialized = true;
         guard.mtime = mtime;
 
         if trailing.is_empty() {
             guard.len = len;
-            guard.events.clone()
+            current(&guard)
         } else {
             // Keep `guard.len` behind `len` until the trailing partial line ends with `\n`.
             guard.len = guard.parsed_offset;
-            let mut transient = (*guard.events).clone();
-            parse_ledger_lines(trailing, &mut transient);
-            Arc::new(transient)
+            let mut events = (*guard.events).clone();
+            parse_ledger_lines(trailing, &mut events);
+            transient(events)
         }
     } else {
         guard.initialized = true;
         guard.mtime = mtime;
         guard.len = guard.parsed_offset;
-        let mut transient = (*guard.events).clone();
-        parse_ledger_lines(&tail_buf, &mut transient);
-        Arc::new(transient)
+        let mut events = (*guard.events).clone();
+        parse_ledger_lines(&tail_buf, &mut events);
+        transient(events)
     }
 }
 
@@ -313,6 +395,8 @@ fn known_en_locale_keys() -> &'static HashSet<String> {
             "unit.batch",
             "unit.run",
             "unit.web",
+            "unit.call",
+            "unit.agent",
         ] {
             keys.insert(single.to_string());
         }
@@ -448,6 +532,189 @@ fn load_custom_locales_from_dir(dir: &Path) -> Vec<CustomLocalePack> {
     packs
 }
 
+fn setup_info_cached(cache: &Mutex<Option<(Instant, SetupInfo)>>, ttl: Duration) -> SetupInfo {
+    if let Ok(guard) = cache.lock() {
+        if let Some((fetched_at, info)) = guard.as_ref() {
+            if fetched_at.elapsed() < ttl {
+                return info.clone();
+            }
+        }
+    }
+    let info = inspect_setup();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), info.clone()));
+    }
+    info
+}
+
+fn inspect_setup() -> SetupInfo {
+    let running = connections::running_fastsh();
+    summarize_connections(&running)
+}
+
+/// `(started before the installed file was written, starter executable name)` per connection.
+fn summarize_connections(running: &[(bool, String)]) -> SetupInfo {
+    let mut outdated: Vec<OutdatedConnection> = Vec::new();
+    for (_, started_by) in running.iter().filter(|(old, _)| *old) {
+        match outdated.iter_mut().find(|o| &o.started_by == started_by) {
+            Some(o) => o.count += 1,
+            None => outdated.push(OutdatedConnection {
+                started_by: started_by.clone(),
+                count: 1,
+            }),
+        }
+    }
+    outdated.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.started_by.cmp(&b.started_by))
+    });
+    SetupInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        connections: running.len(),
+        outdated,
+    }
+}
+
+#[cfg(not(windows))]
+mod connections {
+    pub(super) fn running_fastsh() -> Vec<(bool, String)> {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+mod connections {
+    use std::collections::HashMap;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// Shells and runtimes that sit between an agent and its MCP server. Editor language servers
+    /// (`language_server*.exe`) count too: the editor above them is the name people know.
+    const LAUNCHERS: &[&str] = &["cmd", "conhost", "node", "powershell", "pwsh"];
+
+    /// Running copies of the installed `fastsh.exe`, except this window, flagged when they run an
+    /// earlier file (see [`runs_earlier_file`]).
+    pub(super) fn running_fastsh() -> Vec<(bool, String)> {
+        let Some(installed) = std::env::var_os("LOCALAPPDATA").map(|base| {
+            std::path::PathBuf::from(base)
+                .join("fastsh")
+                .join("fastsh.exe")
+        }) else {
+            return Vec::new();
+        };
+        let Ok(meta) = std::fs::metadata(&installed) else {
+            return Vec::new();
+        };
+        let written = meta.last_write_time();
+        let installed = installed.to_string_lossy().to_lowercase();
+        let processes = process_table();
+        let own = std::process::id();
+        processes
+            .iter()
+            .filter(|(pid, (_, name))| **pid != own && name.as_str() == "fastsh.exe")
+            .filter_map(|(pid, (parent, _))| {
+                let (started, image) = start_time_and_image(*pid)?;
+                let earlier = runs_earlier_file(&image, &installed, started < written)?;
+                Some((earlier, starter_name(&processes, *parent)))
+            })
+            .collect()
+    }
+
+    /// `None` when the process is not a copy from the install folder. An update renames the running
+    /// file and Windows then reports the new name, so a `fastsh.exe` process whose image has
+    /// another name was started before the update. So was one older than the installed file.
+    pub(super) fn runs_earlier_file(
+        image: &str,
+        installed: &str,
+        started_before_install: bool,
+    ) -> Option<bool> {
+        let folder = |p: &str| p.rsplit_once('\\').map(|(dir, _)| dir.to_string());
+        if folder(image)? != folder(installed)? {
+            return None;
+        }
+        Some(image != installed || started_before_install)
+    }
+
+    pub(super) fn starter_name(processes: &HashMap<u32, (u32, String)>, mut pid: u32) -> String {
+        let mut nearest = String::new();
+        for _ in 0..6 {
+            let Some((parent, name)) = processes.get(&pid) else {
+                break;
+            };
+            let stem = name.strip_suffix(".exe").unwrap_or(name);
+            if nearest.is_empty() {
+                nearest = name.clone();
+            }
+            if !LAUNCHERS.contains(&stem) && !stem.starts_with("language_server") {
+                return name.clone();
+            }
+            pid = *parent;
+        }
+        nearest
+    }
+
+    /// pid -> (parent pid, lowercased executable name).
+    fn process_table() -> HashMap<u32, (u32, String)> {
+        let mut table = HashMap::new();
+        // SAFETY: the snapshot handle is checked, used only here and closed once.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+                return table;
+            }
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+                table.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        table
+    }
+
+    fn start_time_and_image(pid: u32) -> Option<(u64, String)> {
+        // SAFETY: the process handle is checked, used only here and closed once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+            let timed = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user);
+            let mut buf = vec![0u16; 32_768];
+            let mut len = buf.len() as u32;
+            let named = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(handle);
+            (timed != 0 && named != 0).then(|| {
+                let started =
+                    (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+                (
+                    started,
+                    String::from_utf16_lossy(&buf[..len as usize]).to_lowercase(),
+                )
+            })
+        }
+    }
+}
+
 fn escape_json_for_inline_script(raw_json: &str) -> String {
     let mut out = String::with_capacity(raw_json.len());
     for ch in raw_json.chars() {
@@ -467,12 +734,10 @@ fn render_ui_html(token: &str, locales_dir: &Path) -> String {
     let packs = load_custom_locales_from_dir(locales_dir);
     let raw_json = serde_json::to_string(&packs).unwrap_or_else(|_| "[]".to_string());
     let safe_json = escape_json_for_inline_script(&raw_json);
-    let savings_raw = serde_json::to_string(&metrics::DEFAULT_SAVINGS_CONFIG)
-        .unwrap_or_else(|_| "null".to_string());
-    let safe_savings = escape_json_for_inline_script(&savings_raw);
     UI_HTML_TEMPLATE
         .replace("__FASTSH_CSRF_TOKEN__", token)
-        .replace("__FASTSH_SAVINGS_CONFIG__", &safe_savings)
+        // Locale packs last: they are user-authored text, and a pack holding a literal
+        // placeholder must not be substituted.
         .replace("__FASTSH_CUSTOM_LOCALES__", &safe_json)
 }
 
@@ -496,6 +761,8 @@ pub fn start_ui_server_background(
         ledger_path,
         ledger_cache: Mutex::new(LedgerCache::default()),
         agent_cache: Mutex::new(None),
+        setup_cache: Mutex::new(None),
+        snapshot_cache: Mutex::new(None),
         active: Arc::new(AtomicUsize::new(0)),
         stop: stop.clone(),
         last_activity_ms: last_activity_ms.clone(),
@@ -559,7 +826,7 @@ fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
                 .args([
                     app_arg.as_str(),
                     profile_arg.as_str(),
-                    "--window-size=860,580",
+                    "--window-size=960,760",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-features=Translate",
@@ -579,6 +846,8 @@ fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // `cmd /C` re-parses its tail: an unquoted `&` in the URL query would
+        // split the command. Pass the URL as one explicitly quoted argument.
         cmd.raw_arg(format!("\"{url}\""));
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
@@ -1056,9 +1325,41 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
             let window = TimeWindow::parse(params.get("window").map(String::as_str).unwrap_or("24h"));
             let client = params.get("client").map(String::as_str);
             let project = params.get("project").map(String::as_str);
-            let events = read_events_cached(&state.ledger_path, &state.ledger_cache);
+            let (events, events_generation) =
+                read_events_cached_gen(&state.ledger_path, &state.ledger_cache);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&state.ledger_path);
             let agents = inspect_agent_status_cached(&state.agent_cache, AGENT_STATUS_TTL);
+            let setup = setup_info_cached(&state.setup_cache, AGENT_STATUS_TTL);
+            let now_ms = metrics::now_unix_ms();
+            let (ledger_len, ledger_mtime) = match fs::metadata(&state.ledger_path) {
+                Ok(m) => (m.len(), m.modified().ok()),
+                Err(_) => (0, None),
+            };
+            let key = SnapshotCacheKey {
+                events_generation,
+                ledger_len,
+                ledger_mtime,
+                window,
+                date_range,
+                client: client.map(ToOwned::to_owned),
+                project: project.map(ToOwned::to_owned),
+                alerts_since_ms,
+                agents: agents.clone(),
+                setup: setup.clone(),
+                now_bucket: now_ms / 10_000,
+            };
+            // Dashboard polling re-requests identical snapshots: serve the
+            // serialized JSON while nothing it depends on has changed.
+            let cached_json = state.snapshot_cache.lock().ok().and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|entry| entry.key == key)
+                    .map(|entry| Arc::clone(&entry.json))
+            });
+            if let Some(json) = cached_json {
+                write_response(stream, 200, "OK", "application/json", &json);
+                return;
+            }
             let snap = metrics::aggregate_with_date_range(
                 &events,
                 window,
@@ -1066,11 +1367,23 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 client,
                 project,
                 agents,
-                metrics::now_unix_ms(),
+                now_ms,
                 alerts_since_ms,
             );
-            match serde_json::to_vec(&snap) {
-                Ok(json) => write_response(stream, 200, "OK", "application/json", &json),
+            match serde_json::to_vec(&SnapshotResponse {
+                snapshot: &snap,
+                setup: &setup,
+            }) {
+                Ok(json) => {
+                    let json = Arc::new(json);
+                    if let Ok(mut guard) = state.snapshot_cache.lock() {
+                        *guard = Some(SnapshotCacheEntry {
+                            key,
+                            json: Arc::clone(&json),
+                        });
+                    }
+                    write_response(stream, 200, "OK", "application/json", &json)
+                }
                 Err(e) => {
                     let msg = format!("{{\"error\":\"{}\"}}", e);
                     write_response(stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
@@ -1172,6 +1485,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("b".into()),
@@ -1180,6 +1494,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("c".into()),
@@ -1188,6 +1503,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("d".into()),
@@ -1196,6 +1512,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
                 timeout_ms: None,
                 after: vec!["c".into()],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let batch_out = shell::run_batch(jobs.clone(), None).await;
@@ -1352,7 +1669,8 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(val["total_ledger_events"], 0);
         assert_eq!(val["buckets"].as_array().unwrap().len(), 24);
-        assert_eq!(val["savings_config"]["preset"], "gemini");
+        assert_eq!(val["savings_estimate"]["usd"], 0.0);
+        assert_eq!(val["agent_totals"]["calls"], 0);
         assert!(val["agents"]
             .as_array()
             .unwrap()
@@ -1396,6 +1714,7 @@ mod tests {
                     external: 1,
                     failed: 1,
                     timed_out: 0,
+                    cancelled: false,
                     reaped: 0,
                     web_hits: 0,
                     web_cached: 0,
@@ -1409,6 +1728,7 @@ mod tests {
                     ms: 50,
                     slowest_ms: 50,
                     slowest_op: Some("cargo".to_string()),
+                    ext: None,
                 },
             );
         }
@@ -1585,6 +1905,27 @@ mod tests {
     }
 
     #[test]
+    fn time_lead_keeps_bold_from_the_template_only() {
+        let code = UI_HTML_TEMPLATE.split("function trBold(").nth(1).unwrap();
+        let code = code.split("function fmtUnit(").next().unwrap();
+        let (unescape, values) = (code.find("\"<$1b>\"").unwrap(), code.find("esc(vars[k])").unwrap());
+        assert!(unescape < values, "log values must be inserted, escaped, after <b> is restored");
+        let render = UI_HTML_TEMPLATE.split("function renderTime(").nth(1).unwrap();
+        let lead = render.split("setHTML($(\"timeLead\")").next().unwrap();
+        assert_eq!(lead.matches("trBold(").count(), 2);
+        assert!(render.contains("setHTML($(\"timeLead\"), lead.join(\" \"));"));
+    }
+
+    #[test]
+    fn ui_html_localizes_replaceable_external_alert_in_every_builtin_locale() {
+        // en, ja, zh each carry both keys; the retired ratio-based strings are gone.
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"alert.replaceable.title\":").count(), 3);
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"alert.replaceable.detail\":").count(), 3);
+        assert!(!UI_HTML_TEMPLATE.contains("alert.externalDrag."));
+        assert!(UI_HTML_TEMPLATE.contains("p.replaceable != null"));
+    }
+
+    #[test]
     fn custom_locales_loader_enforces_limits_schema_and_script_escaping() {
         let dir = std::env::temp_dir().join(format!("fastsh-locales-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1593,7 +1934,7 @@ mod tests {
         // Valid custom locale + prototype/non-string/script-breakout edge cases
         fs::write(
             dir.join("ko.json"),
-            r#"{"name":"한국어","locale":"ko-KR","strings":{"hdr.share":"공유","__proto__":"bad","bad_num":123,"hero.timeSaved":"</script><img src=x>"}}"#,
+            r#"{"name":"한국어","locale":"ko-KR","strings":{"hdr.share":"공유","__proto__":"bad","bad_num":123,"hero.sent":"</script><img src=x>"}}"#,
         )
         .unwrap();
         // Regional code preserved as lowercase stem
@@ -1639,6 +1980,29 @@ mod tests {
     }
 
     #[test]
+    fn locale_pack_text_is_not_re_substituted_as_a_placeholder() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh-locales-placeholder-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("fr.json"),
+            r#"{"name":"Placeholder","locale":"fr-FR","strings":{"hdr.share":"__FASTSH_CSRF_TOKEN__"}}"#,
+        )
+        .unwrap();
+
+        let rendered = render_ui_html("tok", &dir);
+        // The user-authored pack value survives verbatim inside the locales JSON...
+        assert!(rendered.contains(r#""hdr.share":"__FASTSH_CSRF_TOKEN__""#));
+        // ...and the real token slot is still filled exactly once.
+        assert_eq!(rendered.matches("\"tok\"").count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn custom_locales_filter_unknown_keys_and_ui_html_invariants_hold() {
         let dir = std::env::temp_dir().join(format!("fastsh-locales-filter-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1660,16 +2024,13 @@ mod tests {
         assert!(!rendered.contains("unknown.injected.key"));
         assert!(!rendered.contains("arbitraryPayload"));
         assert!(!rendered.contains("should_not_appear"));
-        assert!(!rendered.contains("__FASTSH_SAVINGS_CONFIG__"));
-        assert!(rendered.contains("\"shell_bytes_per_token\":3.3"));
-        assert!(rendered.contains("\"web_bytes_per_token\":4.2"));
 
         // Verify ui.html P1 fixes & Wave 2 compression invariants
         assert!(!UI_HTML_TEMPLATE.contains("drawShareCard"));
         assert!(UI_HTML_TEMPLATE.contains("if ($(\"shareModal\").classList.contains(\"open\")) renderShareCard();"));
         assert!(UI_HTML_TEMPLATE.contains("traceIdBase(ev)"));
         assert!(UI_HTML_TEMPLATE.contains("if (!document.hidden && !st.pollingPaused) refresh(false);"));
-        assert!(UI_HTML_TEMPLATE.contains("clientLabel(st.client)"));
+        assert!(UI_HTML_TEMPLATE.contains("clientLabel(a.client)"));
         assert!(UI_HTML_TEMPLATE.contains("formatAlertText(a)"));
         assert!(UI_HTML_TEMPLATE.contains("alert.failureLoop.title"));
         assert!(UI_HTML_TEMPLATE.contains("snap?.agents"));
@@ -1678,12 +2039,11 @@ mod tests {
         assert!(UI_HTML_TEMPLATE.contains("/api/alerts/clear"));
         assert!(UI_HTML_TEMPLATE.contains("menu.clearAlerts"));
         assert!(UI_HTML_TEMPLATE.contains("savings_estimate"));
-        assert!(UI_HTML_TEMPLATE.contains("inpShellBpt"));
-        assert!(UI_HTML_TEMPLATE.contains("estMeasMapped"));
-        assert!(UI_HTML_TEMPLATE.contains("overrideFlags"));
+        // Prices live in `metrics::MODEL_PRICES` only; the page prints what the snapshot says.
+        assert!(!UI_HTML_TEMPLATE.contains("rate_per_m"));
+        assert!(UI_HTML_TEMPLATE.contains("prices_checked"));
         assert!(UI_HTML_TEMPLATE.contains("href=\"/favicon.svg\""));
-        assert!(UI_HTML_TEMPLATE.contains("preset_id"));
-        assert!(UI_HTML_TEMPLATE.contains("\"est.mixed\""));
+        assert!(UI_HTML_TEMPLATE.contains("price_known"));
         assert!(!UI_HTML_TEMPLATE.contains("/api/reset"));
         assert!(!UI_HTML_TEMPLATE.contains("Reset ledger"));
         assert!(!UI_HTML_TEMPLATE.contains("Telemetry Ledger"));
@@ -1821,6 +2181,7 @@ mod tests {
             external: 0,
             failed: 0,
             timed_out: 0,
+            cancelled: false,
             reaped: 0,
             dag: false,
             web_hits: 0,
@@ -1833,6 +2194,7 @@ mod tests {
             ms: 1,
             slowest_ms: 1,
             slowest_op: None,
+            ext: None,
         };
 
         metrics::record_event_to_path(&tmp, &mk_ev(1000));
@@ -1862,6 +2224,134 @@ mod tests {
         assert!(r5.is_empty());
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ledger_generation_changes_exactly_when_events_change() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-ui-ledger-gen-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let cache = Mutex::new(LedgerCache::default());
+        let line = |ts: u64| {
+            format!(
+                "{{\"v\":1,\"ts\":{ts},\"client\":\"cli\",\"project\":\"p\",\"tool\":\"run\",\"ops\":[],\"op_sig\":\"s\",\"jobs\":1,\"builtin\":1,\"external\":0,\"failed\":0,\"timed_out\":0,\"reaped\":0,\"dag\":false,\"web_hits\":0,\"web_cached\":0,\"effective_raw_b\":1,\"web_raw_b\":0,\"sent_b\":1,\"spilled\":false,\"host_spill_risk\":false,\"ms\":1,\"slowest_ms\":1}}\n"
+            )
+        };
+
+        fs::write(&tmp, line(1000)).unwrap();
+        let (e1, g1) = read_events_cached_gen(&tmp, &cache);
+        assert_eq!(e1.len(), 1, "fixture line must parse as a MetricEvent");
+        let (e2, g2) = read_events_cached_gen(&tmp, &cache);
+        assert_eq!(g1, g2, "unchanged ledger keeps its generation");
+        assert!(Arc::ptr_eq(&e1, &e2));
+
+        // Drop every outstanding Arc so the allocator may reuse the address:
+        // the generation must still differ (pointer identity would not).
+        drop((e1, e2));
+        fs::write(&tmp, format!("{}{}", line(1000), line(2000))).unwrap();
+        let (e3, g3) = read_events_cached_gen(&tmp, &cache);
+        assert_eq!(e3.len(), 2);
+        assert!(g3 > g2, "appended events get a new, larger generation");
+
+        // A trailing partial line yields a transient, never-reused generation.
+        let mut f = fs::OpenOptions::new().append(true).open(&tmp).unwrap();
+        f.write_all(b"{\"v\":1,\"ts\":3000").unwrap();
+        drop(f);
+        let (_, g4) = read_events_cached_gen(&tmp, &cache);
+        let (_, g5) = read_events_cached_gen(&tmp, &cache);
+        assert!(g4 != g3 && g5 != g4, "transient results are never cache-equal");
+
+        let _ = fs::remove_file(&tmp);
+        let (e6, g6) = read_events_cached_gen(&tmp, &cache);
+        assert!(e6.is_empty());
+        assert!(g6 > g5);
+    }
+
+    #[test]
+    fn setup_summary_groups_only_outdated_connections_by_starter() {
+        let info = summarize_connections(&[
+            (true, "codex.exe".into()),
+            (false, "claude.exe".into()),
+            (true, "codex.exe".into()),
+            (true, "agy.exe".into()),
+        ]);
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.connections, 4);
+        let got: Vec<(&str, usize)> = info
+            .outdated
+            .iter()
+            .map(|o| (o.started_by.as_str(), o.count))
+            .collect();
+        assert_eq!(got, [("codex.exe", 2), ("agy.exe", 1)]);
+        assert!(summarize_connections(&[(false, "claude.exe".into())])
+            .outdated
+            .is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn starter_is_the_app_above_shells_and_language_servers() {
+        let table = HashMap::from([
+            (10, (1, "antigravity.exe".to_string())),
+            (11, (10, "language_server.exe".to_string())),
+            (12, (11, "cmd.exe".to_string())),
+            (20, (99, "node.exe".to_string())),
+        ]);
+        assert_eq!(connections::starter_name(&table, 12), "antigravity.exe");
+        assert_eq!(connections::starter_name(&table, 20), "node.exe");
+        assert_eq!(connections::starter_name(&table, 77), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn renamed_or_older_images_count_as_an_earlier_fastsh() {
+        let installed = r"c:\apps\fastsh\fastsh.exe";
+        let check = |image, older| connections::runs_earlier_file(image, installed, older);
+        assert_eq!(check(installed, false), Some(false));
+        assert_eq!(check(installed, true), Some(true));
+        assert_eq!(
+            check(r"c:\apps\fastsh\fastsh.exe.old.42", false),
+            Some(true)
+        );
+        assert_eq!(check(r"c:\work\target\debug\fastsh.exe", true), None);
+    }
+
+    #[test]
+    fn every_builtin_locale_translates_every_english_string() {
+        fn keys(lang: &str) -> Vec<String> {
+            let open = format!("\n    {lang}: {{");
+            let body = &UI_HTML_TEMPLATE[UI_HTML_TEMPLATE.find(&open).unwrap() + open.len()..];
+            let end = body.find("\n    }").unwrap();
+            let mut keys: Vec<String> = body[..end]
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix('"')?.split_once("\":"))
+                // Plural forms differ per language: `unit.turn.one`/`.many` or just `unit.turn`.
+                .map(|(k, _)| {
+                    k.trim_end_matches(".one")
+                        .trim_end_matches(".many")
+                        .to_string()
+                })
+                .collect();
+            keys.sort();
+            keys.dedup();
+            keys
+        }
+        let en = keys("en");
+        assert!(en.len() > 100);
+        for lang in ["ja", "zh"] {
+            assert_eq!(keys(lang), en, "{lang} does not match the English key set");
+        }
+        // Every key the page asks for by literal name exists.
+        for (at, _) in UI_HTML_TEMPLATE.match_indices("tr(\"") {
+            let key = UI_HTML_TEMPLATE[at + 4..].split('"').next().unwrap();
+            assert!(en.iter().any(|k| k == key), "missing locale key {key}");
+        }
+    }
+
+    #[test]
+    fn page_makes_no_external_requests() {
+        for needle in ["http://", "https://", "@import", "url("] {
+            assert!(!UI_HTML_TEMPLATE.contains(needle), "found {needle}");
+        }
     }
 
     #[test]
@@ -1980,5 +2470,70 @@ mod tests {
 
         srv.stop_and_join();
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn snapshot_exposes_cancelled_metrics_localized_in_all_builtin_locales_and_honest_token_labels() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-ui-cancelled-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let now = metrics::now_unix_ms();
+        let ev = metrics::MetricEvent {
+            v: 2,
+            ts: now.saturating_sub(500),
+            client: "antigravity".into(),
+            project: "fastsh".into(),
+            tool: "run".into(),
+            ops: vec!["sleep".into()],
+            op_sig: "sig_cancel".into(),
+            jobs: 1,
+            builtin: 1,
+            external: 0,
+            failed: 0,
+            timed_out: 0,
+            cancelled: true,
+            reaped: 0,
+            dag: false,
+            web_hits: 0,
+            web_cached: 0,
+            effective_raw_b: 64,
+            web_raw_b: 0,
+            sent_b: 64,
+            spilled: false,
+            host_spill_risk: false,
+            ms: 15,
+            slowest_ms: 15,
+            slowest_op: Some("sleep".into()),
+            ext: None,
+        };
+        metrics::record_event_to_path(&tmp, &ev);
+
+        let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
+        let port = srv.addr.port();
+        let (code, body) = send_raw_http(
+            srv.addr,
+            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(code, 200);
+        let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["totals"]["cancelled"], 1);
+        assert_eq!(val["totals"]["timed_out_jobs"], 0);
+        assert_eq!(val["recent"][0]["cancelled"], true);
+
+        srv.stop_and_join();
+        let _ = fs::remove_file(&tmp);
+
+        // Localized in all 3 built-in locales (en, ja, zh) and registered in KNOWN_EN_LOCALE_KEYS.
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"trace.detailCancelled\":").count(), 3);
+        assert!(UI_HTML_TEMPLATE.contains("tr(\"trace.detailCancelled\")"));
+        assert!(known_en_locale_keys().contains("trace.detailCancelled"));
+
+        // Every heuristic token figure in ui.html is honestly labeled as estimated, never measured.
+        let lower_html = UI_HTML_TEMPLATE.to_ascii_lowercase();
+        assert!(!lower_html.contains("tok measured"));
+        assert!(!lower_html.contains("tokens (measured)"));
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"hero.basis\": \"<b>").count(), 3);
     }
 }

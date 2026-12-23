@@ -4,6 +4,8 @@ pub enum ArgType {
     Flag,
     /// Required string value (`--opt=val`, `--opt val`, `-oval`, `-o val`, or trailing in cluster `-sf1`).
     Str,
+    /// Two-argument option (`--arg <name> <val>`, `--argjson <name> <val>`). Consumes the next two argv tokens verbatim.
+    Pair,
     /// Optional attached string value (`-i`, `-i.bak`, `--in-place`, `--in-place=.bak`).
     /// Does NOT consume the following argv token (empty string `""` when bare).
     OptStr,
@@ -97,6 +99,16 @@ impl FlagSpec {
             ..self
         }
     }
+
+    pub const fn pair(id: &'static str, short: Option<char>, long: Option<&'static str>) -> Self {
+        Self {
+            id,
+            short,
+            long,
+            long_aliases: &[],
+            arg_type: ArgType::Pair,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,6 +123,7 @@ pub struct ParseOptions {
 pub enum ParsedValue {
     Flag,
     Str(String),
+    Pair(String, String),
     Usize(usize),
     U64(u64),
 }
@@ -256,6 +269,7 @@ fn parse_value(
         ArgType::U64 { min, max } => {
             parse_ascii_u64(cmd_name, flag_label, val, min, max).map(ParsedValue::U64)
         }
+        ArgType::Pair => unreachable!("Pair options are consumed directly in PosixArgParser::parse"),
     }
 }
 
@@ -267,6 +281,16 @@ fn find_long_spec<'a>(specs: &'a [FlagSpec], name: &str) -> Option<&'a FlagSpec>
 
 fn find_short_spec(specs: &[FlagSpec], ch: char) -> Option<&FlagSpec> {
     specs.iter().find(|s| s.short == Some(ch))
+}
+
+/// Whether `text` refers to a regex group: `$1`, `$name` or `${name}`. `$$` is a plain dollar.
+fn names_a_group(text: &str) -> bool {
+    let text = text.replace("$$", "");
+    let mut parts = text.split('$').skip(1);
+    parts.any(|p| {
+        let name = p.strip_prefix('{').map_or(p, |b| b.split_once('}').map_or("", |b| b.0));
+        name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 impl PosixArgParser {
@@ -346,6 +370,21 @@ impl PosixArgParser {
                         let parsed = parse_value(cmd_name, &flag_label, spec.arg_type, val)?;
                         occurrences.push((spec.id, parsed));
                     }
+                    ArgType::Pair => {
+                        if eq_val.is_some() {
+                            return Err(format!(
+                                "{cmd_name}: option '--{name}' takes 2 separate arguments (<name> <value>)"
+                            ));
+                        }
+                        let k = args.get(i + 1).ok_or_else(|| {
+                            format!("{cmd_name}: '--{name}' requires 2 arguments")
+                        })?;
+                        let v = args.get(i + 2).ok_or_else(|| {
+                            format!("{cmd_name}: '--{name}' requires 2 arguments")
+                        })?;
+                        occurrences.push((spec.id, ParsedValue::Pair(k.clone(), v.clone())));
+                        i += 2;
+                    }
                 }
                 i += 1;
                 continue;
@@ -366,6 +405,18 @@ impl PosixArgParser {
                 let next_byte_offset = byte_idx + ch.len_utf8();
                 let flag_label = format!("-{ch}");
                 match spec.arg_type {
+                    // `rg -r` replaces matches, `grep -r` walks folders, and callers mix the two
+                    // up. A value such as `$1` can only be a replacement.
+                    ArgType::Flag
+                        if cmd_name == "rg"
+                            && ch == 'r'
+                            && next_byte_offset == rest.len()
+                            && args.get(i + 1).is_some_and(|v| names_a_group(v)) =>
+                    {
+                        i += 1;
+                        occurrences.push(("replace", ParsedValue::Str(args[i].clone())));
+                        break;
+                    }
                     ArgType::Flag => {
                         occurrences.push((spec.id, ParsedValue::Flag));
                     }
@@ -389,6 +440,25 @@ impl PosixArgParser {
                         };
                         let parsed = parse_value(cmd_name, &flag_label, spec.arg_type, val)?;
                         occurrences.push((spec.id, parsed));
+                        break;
+                    }
+                    ArgType::Pair => {
+                        let (k, v, advance) = if next_byte_offset < rest.len() {
+                            let v = args.get(i + 1).ok_or_else(|| {
+                                format!("{cmd_name}: '-{ch}' requires 2 arguments")
+                            })?;
+                            (rest[next_byte_offset..].to_string(), v.clone(), 1usize)
+                        } else {
+                            let k = args.get(i + 1).ok_or_else(|| {
+                                format!("{cmd_name}: '-{ch}' requires 2 arguments")
+                            })?;
+                            let v = args.get(i + 2).ok_or_else(|| {
+                                format!("{cmd_name}: '-{ch}' requires 2 arguments")
+                            })?;
+                            (k.clone(), v.clone(), 2usize)
+                        };
+                        occurrences.push((spec.id, ParsedValue::Pair(k, v)));
+                        i += advance;
                         break;
                     }
                 }
@@ -444,6 +514,7 @@ impl PosixArgParser {
                 match spec.arg_type {
                     ArgType::Flag => {}
                     ArgType::Str => lhs.push_str(" <val>"),
+                    ArgType::Pair => lhs.push_str(" <name> <val>"),
                     ArgType::OptStr => lhs.push_str("[=<val>]"),
                     ArgType::Usize { .. } | ArgType::U64 { .. } => lhs.push_str(" <n>"),
                 }
@@ -899,5 +970,63 @@ mod tests {
         assert!(usage.contains("  -i, --in-place[=<val>]\n"));
         assert!(usage.contains("  -n, --max-lines <n>\n"));
         assert!(usage.contains("      --help\n"));
+    }
+
+    #[test]
+    fn pair_options_consume_two_tokens_and_render_usage() {
+        let specs = [
+            FlagSpec::flag("null", Some('n'), Some("null-input")),
+            FlagSpec::pair("arg", None, Some("arg")),
+            FlagSpec::pair("argjson", None, Some("argjson")),
+        ];
+        // Multiple pairs, dash-prefixed values (`-5`, `-flag`), plus positional filter and `--`
+        let parsed = PosixArgParser::parse(
+            "jq",
+            &specs,
+            &s(&[
+                "-n",
+                "--arg",
+                "flag",
+                "-flag",
+                "--argjson",
+                "num",
+                "-5",
+                "$num",
+                "--",
+                "--arg",
+            ]),
+            ParseOptions::default(),
+        )
+        .unwrap();
+        let occs: Vec<(&str, &ParsedValue)> = parsed.occurrences().collect();
+        assert_eq!(
+            occs,
+            vec![
+                ("null", &ParsedValue::Flag),
+                ("arg", &ParsedValue::Pair("flag".into(), "-flag".into())),
+                ("argjson", &ParsedValue::Pair("num".into(), "-5".into())),
+            ]
+        );
+        assert_eq!(parsed.positionals(), &["$num", "--arg"]);
+
+        // Missing 1st or 2nd argument errors cleanly
+        let err0 = PosixArgParser::parse("jq", &specs, &s(&["--arg"]), ParseOptions::default())
+            .unwrap_err();
+        assert_eq!(err0, "jq: '--arg' requires 2 arguments");
+        let err1 = PosixArgParser::parse("jq", &specs, &s(&["--arg", "k"]), ParseOptions::default())
+            .unwrap_err();
+        assert_eq!(err1, "jq: '--arg' requires 2 arguments");
+
+        // `--opt=val` is rejected for Pair options
+        let err_eq = PosixArgParser::parse("jq", &specs, &s(&["--arg=x"]), ParseOptions::default())
+            .unwrap_err();
+        assert_eq!(
+            err_eq,
+            "jq: option '--arg' takes 2 separate arguments (<name> <value>)"
+        );
+
+        let usage = PosixArgParser::format_usage("jq", "[OPTIONS]", "", &specs);
+        assert!(usage.contains("      --arg <name> <val>\n"));
+        assert!(usage.contains("      --argjson <name> <val>\n"));
     }
 }

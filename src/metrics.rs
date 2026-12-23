@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 #[cfg(windows)]
@@ -31,6 +31,47 @@ const ROTATE_KEEP_LINES: usize = 2_000;
 const AGY_SPILL_CUTOFF_BYTES: u64 = 10_000;
 const DEFAULT_HOST_SPILL_CUTOFF_BYTES: u64 = crate::output::DEFAULT_RUN_MAX_OUTPUT_BYTES as u64;
 const LOOP_WINDOW_MS: u64 = 5 * 60 * 1_000;
+/// Alerts count the events of this last stretch separately, as `recent`.
+const RECENT_MS: u64 = 60 * 60 * 1_000;
+/// Antigravity abandons an MCP call after 3 minutes. Calls recorded at or past this duration
+/// reached that limit (the second of slack covers clock and shutdown jitter).
+const AGY_CALL_LIMIT_MS: u64 = 179_000;
+/// Calls at least this long are reported as "long" in [`LongCalls`].
+const LONG_CALL_MS: u64 = 30_000;
+const TEN_MINUTES_MS: u64 = 10 * 60 * 1_000;
+const RUSH_MIN_CALLS: u64 = 10;
+const READ_MIN_PAGES: u64 = 5;
+/// Bytes a call must keep out to count as a catch.
+const CATCH_MIN_B: u64 = 10_000;
+const MAX_CATCHES: usize = 10;
+const MAX_LIVE_BARS: usize = 400;
+const TIMELINE_SLOTS: usize = 144;
+/// Shortened results are worth reporting once an agent has this many...
+const OUTPUT_CUT_MIN_CALLS: u64 = 20;
+/// ...and they are at least this share (percent) of its calls.
+const OUTPUT_CUT_MIN_PCT: u64 = 20;
+/// Operation rows kept per ranking (time, failures, shortened output).
+const MAX_OP_ROWS: usize = 25;
+/// `external_drag` fires once this many external invocations with a built-in equivalent were seen…
+const REPLACEABLE_MIN_RUNS: u64 = 10;
+/// …and they make up at least this share (%) of all commands in the alert window.
+const REPLACEABLE_MIN_PCT: u64 = 3;
+/// Share (%) of all commands at which the alert escalates from `info` to `warn`.
+const REPLACEABLE_WARN_PCT: u64 = 10;
+/// Share (%) of replaceable invocations one client / project must reach to be named on the alert.
+const REPLACEABLE_DOMINANT_PCT: u64 = 60;
+/// Minimum gap between two identical built-in tips appended to a command's footer.
+const REPLACEABLE_HINT_INTERVAL_MS: u64 = 10 * 60 * 1_000;
+
+/// True when a call was ended by a time limit instead of finishing: a job hit its own timeout, or
+/// the call ran into Antigravity's 3-minute limit and its reply was lost.
+fn is_stopped_by_limit(e: &MetricEvent) -> bool {
+    e.timed_out > 0 || hit_antigravity_limit(e)
+}
+
+fn hit_antigravity_limit(e: &MetricEvent) -> bool {
+    e.client == "antigravity" && e.tool != "cli" && e.ms >= AGY_CALL_LIMIT_MS
+}
 
 fn is_host_spill_risk(client: &str, sent_b: u64) -> bool {
     let cutoff = if normalize_client(client) == "antigravity" {
@@ -60,6 +101,9 @@ pub struct MetricEvent {
     pub external: u32,
     pub failed: u32,
     pub timed_out: u32,
+    /// MCP request token cancelled before the handler completed (independent of per-job timeouts).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
     pub reaped: u32,
     pub dag: bool,
     pub web_hits: u32,
@@ -73,6 +117,49 @@ pub struct MetricEvent {
     pub slowest_ms: u64,
     #[serde(default)]
     pub slowest_op: Option<String>,
+    /// Record-time classification of the external work. Set on every event with `external > 0`;
+    /// absent on records written before this field existed (those carry no arguments to classify).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext: Option<ExternalSummary>,
+}
+
+impl MetricEvent {
+    /// Marks this event as cancelled by the MCP caller (`ctx.ct.is_cancelled()`).
+    #[allow(dead_code)]
+    pub fn mark_cancelled(&mut self) -> &mut Self {
+        self.cancelled = true;
+        self
+    }
+
+    /// Sets `self.cancelled` from a sampled cancellation flag and returns `self` for chaining.
+    #[allow(dead_code)]
+    pub fn with_cancelled(mut self, cancelled: bool) -> Self {
+        self.cancelled = cancelled;
+        self
+    }
+}
+
+/// External invocations that a fastsh built-in can replace, keyed `"<external verb>:<built-in>"`
+/// (e.g. `"curl:fetch"`). Keys only ever hold allow-listed verbs and built-in names: never
+/// arguments, URLs or paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSummary {
+    #[serde(default, rename = "repl", skip_serializing_if = "BTreeMap::is_empty")]
+    pub replaceable: BTreeMap<String, u32>,
+}
+
+impl ExternalSummary {
+    fn add_cmd(&mut self, cmd: &str) {
+        for key in replaceable_invocations(cmd) {
+            *self.replaceable.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    fn from_cmd(cmd: &str) -> Self {
+        let mut summary = Self::default();
+        summary.add_cmd(cmd);
+        summary
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -317,6 +404,7 @@ pub struct MeasuredTotals {
     pub builtin_pct: f64,
     pub failed_jobs: u64,
     pub timed_out_jobs: u64,
+    pub cancelled: u64,
     pub reaped_helpers: u64,
     pub web_hits: u64,
     pub web_cached: u64,
@@ -352,7 +440,7 @@ pub struct TimeBucket {
 pub struct ClientRow {
     pub id: String,
     pub name: String,
-    /// Rate preset resolved server-side (agent status, else static registry); None = fallback-priced.
+    /// Model family of the agent (agent status, else static registry); None = middle price.
     pub preset_id: Option<&'static str>,
     pub detected: bool,
     pub configured: bool,
@@ -365,6 +453,11 @@ pub struct ClientRow {
     pub shell_trimmed_b: u64,
     pub avg_ms: u64,
     pub failed: u64,
+    pub total_ms: u64,
+    /// Calls ended by a time limit.
+    pub stopped: u64,
+    /// Calls whose output was shortened by fastsh or exceeded the host's inline limit.
+    pub output_cut: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,6 +470,49 @@ pub struct ProjectRow {
     pub sent_b: u64,
     pub fail_pct: f64,
     pub avg_ms: u64,
+    pub total_ms: u64,
+}
+
+/// Calls grouped by the slowest command in each call.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct OpRow {
+    pub op: String,
+    pub calls: u64,
+    pub total_ms: u64,
+    pub median_ms: u64,
+    pub max_ms: u64,
+    pub failed: u64,
+    pub output_cut: u64,
+    pub stopped: u64,
+    /// Agent and project that spent the most time on this operation.
+    pub client: String,
+    pub project: String,
+}
+
+/// How much of the measured tool time the few long calls take.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LongCalls {
+    pub threshold_ms: u64,
+    pub calls: u64,
+    pub total_ms: u64,
+}
+
+/// Per-agent activity on one shared time grid.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ActivityLanes {
+    pub start_ms: u64,
+    pub step_ms: u64,
+    pub count: usize,
+    pub lanes: Vec<ActivityLane>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ActivityLane {
+    pub id: String,
+    pub calls: Vec<u32>,
+    pub failed: Vec<u32>,
+    /// Calls ended by a time limit or belonging to a repeated-failure loop.
+    pub stuck: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -391,190 +527,200 @@ pub struct DiagnosticAlert {
     pub params: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What one model family costs, in US dollars per million tokens, and how much conversation its
+/// agent reads again with every step.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct RatePreset {
+pub struct ModelPrice {
     pub id: &'static str,
-    pub label: &'static str,
-    pub rate: f64,
+    pub input_per_m: f64,
+    pub cached_per_m: f64,
+    pub step_tokens: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct SavingsConfig {
-    pub preset: &'static str,
-    pub rate_per_m: f64,
-    pub spawn_ms: f64,
-    pub turn_s: f64,
-    pub shell_bytes_per_token: f64,
-    pub web_bytes_per_token: f64,
-    pub turn_k_tokens: f64,
-    pub presets: &'static [RatePreset],
-}
+/// The day the makers' public prices behind [`MODEL_PRICES`] were read.
+pub const PRICES_CHECKED: &str = "2026-12-22";
 
-pub const DEFAULT_RATE_PRESETS: &[RatePreset] = &[
-    RatePreset {
+/// The one place for prices. To update: change the numbers and [`PRICES_CHECKED`].
+///
+/// Each price is the maker's public input (and cached input) price, averaged over the models its
+/// agent used by the tokens each of them read. `step_tokens` is the average size of a recorded
+/// conversation. Both averages come from one day of ordinary use and are fixed defaults here:
+/// fastsh never reads conversations.
+pub const MODEL_PRICES: [ModelPrice; 3] = [
+    ModelPrice {
         id: "gemini",
-        label: "Gemini",
-        rate: 1.25,
+        input_per_m: 2.82,
+        cached_per_m: 0.141,
+        step_tokens: 250_000,
     },
-    RatePreset {
+    ModelPrice {
         id: "claude",
-        label: "Claude",
-        rate: 3.00,
+        input_per_m: 3.23,
+        cached_per_m: 0.162,
+        step_tokens: 217_000,
     },
-    RatePreset {
+    ModelPrice {
         id: "chatgpt",
-        label: "ChatGPT",
-        rate: 2.50,
+        input_per_m: 8.00,
+        cached_per_m: 0.40,
+        step_tokens: 114_000,
     },
 ];
 
-pub const DEFAULT_SAVINGS_CONFIG: SavingsConfig = SavingsConfig {
-    preset: "gemini",
-    rate_per_m: 1.25,
-    spawn_ms: 300.0,
-    turn_s: 2.5,
-    // Assumed bytes/token: shell (code/logs/JSON) fragments more than web prose. Editable guesses.
-    shell_bytes_per_token: 3.3,
-    web_bytes_per_token: 4.2,
-    turn_k_tokens: 10.0,
-    presets: DEFAULT_RATE_PRESETS,
-};
+pub const BYTES_PER_TOKEN: u64 = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct SavingsEstimate {
-    pub shell_tokens: u64,
-    pub web_tokens: u64,
-    pub trimmed_tokens: u64,
-    pub turn_tokens: u64,
-    pub total_tokens: u64,
-    pub rate_per_m: f64,
-    pub money_usd: f64,
-    pub time_sec: f64,
-    /// Effective-rate label: a preset label, "Mixed", or "Custom".
-    pub preset_label: &'static str,
-    pub blended: bool,
-    /// Token share priced by a client-specific preset (vs. fallback rate).
-    pub mapped_share: f64,
-    /// Band repricing only the fallback-priced share at min/max preset rates.
-    pub low_usd: f64,
-    pub high_usd: f64,
+/// The middle one of [`MODEL_PRICES`] by input price, for agents whose model is not known.
+fn middle_price() -> ModelPrice {
+    let mut sorted = MODEL_PRICES;
+    sorted.sort_by(|a, b| a.input_per_m.total_cmp(&b.input_per_m));
+    sorted[sorted.len() / 2]
 }
 
-impl SavingsConfig {
-    /// Canonical snapshot estimate: tokens from `totals`, $/M = token-weighted blend of per-client presets.
-    pub fn estimate_for(
-        &self,
-        totals: &MeasuredTotals,
-        agents: &[AgentStatus],
-        by_client: &[ClientRow],
-        rate_override: Option<f64>,
-    ) -> SavingsEstimate {
-        let label_of = |id: &str| {
-            self.presets
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| p.label)
-                .unwrap_or("Gemini")
-        };
-        let shell_f = totals.shell_trimmed_b as f64 / self.shell_bytes_per_token.max(1.0);
-        let web_f = totals.web_trimmed_b as f64 / self.web_bytes_per_token.max(1.0);
-        let turn_f = totals.turns_avoided as f64 * self.turn_k_tokens * 1_000.0;
-        let total_f = shell_f + web_f + turn_f;
-        let time_sec = (totals.turns_avoided as f64) * self.turn_s
-            + (totals.builtin_jobs as f64) * (self.spawn_ms / 1_000.0);
-        let (rate_per_m, preset_label, blended, mapped_share, low_usd, high_usd) =
-            if let Some(rate) = rate_override {
-                let money = (total_f / 1_000_000.0) * rate;
-                (rate, "Custom", false, 0.0, money, money)
-            } else if total_f <= 0.0 {
-                (self.rate_per_m, label_of(self.preset), false, 0.0, 0.0, 0.0)
-            } else {
-                let preset_rate = |c: &ClientRow| -> Option<&'static RatePreset> {
-                    let pid = c
-                        .preset_id
-                        .or_else(|| {
-                            agents
-                                .iter()
-                                .find(|a| a.id == c.id)
-                                .and_then(|a| a.default_preset)
-                        })
-                        .or_else(|| crate::agents::default_preset(&c.id))?;
-                    self.presets.iter().find(|p| p.id == pid)
-                };
-                let (mut min_rate, mut max_rate) = (self.rate_per_m, self.rate_per_m);
-                for p in self.presets {
-                    min_rate = min_rate.min(p.rate);
-                    max_rate = max_rate.max(p.rate);
-                }
-                let (mut denom, mut weighted, mut weighted_low, mut weighted_high, mut mapped_tokens) =
-                    (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                let mut distinct: Vec<&'static str> = Vec::new();
-                for c in by_client {
-                    let tok = (c.shell_trimmed_b as f64) / self.shell_bytes_per_token.max(1.0)
-                        + (c.web_trimmed_b as f64) / self.web_bytes_per_token.max(1.0)
-                        + (c.turns_avoided as f64) * self.turn_k_tokens * 1_000.0;
-                    if tok <= 0.0 {
-                        continue;
-                    }
-                    denom += tok;
-                    match preset_rate(c) {
-                        Some(p) => {
-                            weighted += tok * p.rate;
-                            weighted_low += tok * p.rate;
-                            weighted_high += tok * p.rate;
-                            mapped_tokens += tok;
-                            if !distinct.contains(&p.id) {
-                                distinct.push(p.id);
-                            }
-                        }
-                        None => {
-                            weighted += tok * self.rate_per_m;
-                            weighted_low += tok * min_rate;
-                            weighted_high += tok * max_rate;
-                        }
-                    }
-                }
-                if denom <= 0.0 {
-                    let money = (total_f / 1_000_000.0) * self.rate_per_m;
-                    (self.rate_per_m, label_of(self.preset), false, 0.0, money, money)
-                } else {
-                    let mapped_share = (mapped_tokens / denom).clamp(0.0, 1.0);
-                    let single_mapped = mapped_share >= 1.0 - 1e-9 && distinct.len() == 1;
-                    let label = if single_mapped {
-                        label_of(distinct[0])
-                    } else {
-                        "Mixed"
-                    };
-                    (
-                        weighted / denom,
-                        label,
-                        !single_mapped,
-                        mapped_share,
-                        (total_f / 1_000_000.0) * (weighted_low / denom),
-                        (total_f / 1_000_000.0) * (weighted_high / denom),
-                    )
-                }
-            };
-        let trimmed_tokens = (shell_f + web_f).round() as u64;
-        let turn_tokens = turn_f.round() as u64;
-        let total_tokens = trimmed_tokens + turn_tokens;
-        let money_usd = (total_f / 1_000_000.0) * rate_per_m;
-        SavingsEstimate {
-            shell_tokens: shell_f.round() as u64,
-            web_tokens: web_f.round() as u64,
-            trimmed_tokens,
-            turn_tokens,
-            total_tokens,
-            rate_per_m,
-            money_usd,
-            time_sec,
-            preset_label,
-            blended,
-            mapped_share,
-            low_usd,
-            high_usd,
-        }
+/// One agent's share of the estimate, with every factor needed to check it by hand.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AgentSavings {
+    pub id: String,
+    /// False: the agent's model is not known and it gets the middle price.
+    pub price_known: bool,
+    pub kept_b: u64,
+    pub kept_tokens: u64,
+    pub input_per_m: f64,
+    pub steps_saved: u64,
+    pub step_tokens: u64,
+    pub cached_per_m: f64,
+    pub output_usd: f64,
+    pub steps_usd: f64,
+    pub usd: f64,
+}
+
+/// Estimated dollars, compared with the agents reading the full output, one command at a time.
+/// Amounts are whole cents, so the parts add up to the printed total.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SavingsEstimate {
+    pub usd: f64,
+    pub output_usd: f64,
+    pub steps_usd: f64,
+    pub bytes_per_token: u64,
+    pub prices_checked: &'static str,
+    pub agents: Vec<AgentSavings>,
+}
+
+/// All output kept from an agent is priced once as input. Every command after the first in a call
+/// saves one step, in which the agent would have read its conversation again at the cached price.
+/// Terminal calls stay out: no model reads their output.
+pub fn estimate_savings(by_client: &[ClientRow]) -> SavingsEstimate {
+    let cents = |tokens: f64, per_m: f64| (tokens * per_m / 10_000.0).round() as u64;
+    let usd = |c: u64| c as f64 / 100.0;
+    let (mut output_c, mut steps_c) = (0u64, 0u64);
+    let mut agents: Vec<AgentSavings> = Vec::new();
+    for c in by_client.iter().filter(|c| c.id != "cli" && c.events > 0) {
+        let known = MODEL_PRICES.iter().find(|p| Some(p.id) == c.preset_id);
+        let price = known.copied().unwrap_or_else(middle_price);
+        let tokens = c.bytes_saved as f64 / BYTES_PER_TOKEN as f64;
+        let out = cents(tokens, price.input_per_m);
+        let steps = cents(
+            c.turns_avoided as f64 * price.step_tokens as f64,
+            price.cached_per_m,
+        );
+        output_c += out;
+        steps_c += steps;
+        agents.push(AgentSavings {
+            id: c.id.clone(),
+            price_known: known.is_some(),
+            kept_b: c.bytes_saved,
+            kept_tokens: tokens.round() as u64,
+            input_per_m: price.input_per_m,
+            steps_saved: c.turns_avoided,
+            step_tokens: price.step_tokens,
+            cached_per_m: price.cached_per_m,
+            output_usd: usd(out),
+            steps_usd: usd(steps),
+            usd: usd(out + steps),
+        });
     }
+    agents.sort_by(|a, b| b.usd.total_cmp(&a.usd).then_with(|| a.id.cmp(&b.id)));
+    SavingsEstimate {
+        usd: usd(output_c + steps_c),
+        output_usd: usd(output_c),
+        steps_usd: usd(steps_c),
+        bytes_per_token: BYTES_PER_TOKEN,
+        prices_checked: PRICES_CHECKED,
+        agents,
+    }
+}
+
+/// What the agents did in the period, without Terminal calls (unless only those are shown).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct AgentTotals {
+    pub calls: u64,
+    pub commands: u64,
+    pub produced_b: u64,
+    pub kept_b: u64,
+    pub sent_b: u64,
+    pub builtin: u64,
+    pub web_pages: u64,
+    pub folders: u64,
+}
+
+/// One agent in one folder during the hour of [`LiveRows`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LiveRow {
+    pub client: String,
+    pub project: String,
+    pub last_ts: u64,
+    pub calls: u64,
+    /// The newest call: its commands and how long it took.
+    pub last_ops: Vec<String>,
+    pub last_ms: u64,
+    /// `[ended, length]` in ms, `ended` counted from [`LiveRows::from_ms`]; the newest
+    /// [`MAX_LIVE_BARS`] calls, oldest first.
+    pub bars: Vec<[u64; 2]>,
+}
+
+/// The hour up to now, or up to the last call when the last hour (or the period) has none.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LiveRows {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub ends_now: bool,
+    /// Newest call first.
+    pub rows: Vec<LiveRow>,
+}
+
+/// Something that happened within ten minutes: `from_ms` is the start, `n` the count.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TenMinutes {
+    pub from_ms: u64,
+    pub n: u64,
+}
+
+/// A call whose output was much smaller for the agent than what the commands produced.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Catch {
+    pub ts: u64,
+    pub client: String,
+    pub project: String,
+    pub ops: Vec<String>,
+    pub jobs: u32,
+    pub produced_b: u64,
+    pub sent_b: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Moments {
+    /// The ten minutes with the most calls, from [`RUSH_MIN_CALLS`] on.
+    pub rush: Option<TenMinutes>,
+    /// The ten minutes with the most web pages read, from [`READ_MIN_PAGES`] on.
+    pub big_read: Option<TenMinutes>,
+}
+
+/// Commands and bytes kept out over the period, [`TIMELINE_SLOTS`] equal parts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Timeline {
+    pub start_ms: u64,
+    pub step_ms: u64,
+    pub commands: Vec<u64>,
+    pub kept_b: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -591,14 +737,26 @@ pub struct DashboardSnapshot {
     pub filtered_events: u64,
     pub latest_ts: u64,
     pub available_clients: Vec<String>,
+    /// Agents with at least one recorded call, whatever the period and filters.
+    pub calling_clients: Vec<String>,
     pub available_projects: Vec<String>,
     pub totals: MeasuredTotals,
-    pub savings_config: SavingsConfig,
+    /// Hero numbers of the dashboard: agents only.
+    pub agent_totals: AgentTotals,
     pub savings_estimate: SavingsEstimate,
+    pub live: LiveRows,
+    pub moments: Moments,
+    pub catches: Vec<Catch>,
+    pub timeline: Timeline,
     pub buckets: Vec<TimeBucket>,
     pub agents: Vec<AgentStatus>,
     pub by_client: Vec<ClientRow>,
     pub by_project: Vec<ProjectRow>,
+    pub by_op: Vec<OpRow>,
+    pub long_calls: LongCalls,
+    pub activity: ActivityLanes,
+    /// Oldest record inside the window (0 when empty).
+    pub oldest_ts: u64,
     pub alerts: Vec<DiagnosticAlert>,
     pub recent: Vec<MetricEvent>,
 }
@@ -617,11 +775,28 @@ pub fn metrics_enabled() -> bool {
     }
     #[cfg(not(test))]
     {
-        !crate::install::env_flag_enabled("FASTSH_NO_METRICS")
+        // The environment is fixed for the process lifetime (nothing calls
+        // set_var), so read it once instead of on every recorded event.
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| !crate::install::env_flag_enabled("FASTSH_NO_METRICS"))
     }
 }
 
+/// Ledger path, resolved once per process. Tests resolve it on every call
+/// (no cache), so per-test env overrides keep working.
 pub fn metrics_path() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        static PATH_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        PATH_CACHE.get_or_init(metrics_path_uncached).clone()
+    }
+    #[cfg(test)]
+    {
+        metrics_path_uncached()
+    }
+}
+
+fn metrics_path_uncached() -> PathBuf {
     if let Ok(p) = std::env::var("FASTSH_METRICS_PATH") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
@@ -1083,6 +1258,161 @@ pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
         .collect()
 }
 
+/// Borrowing mirror of `MetricEvent`'s schema: the same fields with the same
+/// scalar types and the same defaults, so it accepts exactly the lines
+/// `MetricEvent` accepts (pinned by a parity test) while borrowing the
+/// unescaped top-level strings instead of allocating owned events. Used to
+/// count and attribute ledger lines that fall outside a snapshot window.
+#[derive(Deserialize)]
+#[allow(dead_code)] // fields exist for schema validation; only ts/client are read
+struct MetricEventShape<'a> {
+    v: u8,
+    ts: u64,
+    #[serde(borrow)]
+    client: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    project: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    tool: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    ops: Vec<String>,
+    #[serde(borrow)]
+    op_sig: std::borrow::Cow<'a, str>,
+    jobs: u32,
+    builtin: u32,
+    external: u32,
+    failed: u32,
+    timed_out: u32,
+    #[serde(default)]
+    cancelled: bool,
+    reaped: u32,
+    dag: bool,
+    web_hits: u32,
+    web_cached: u32,
+    effective_raw_b: u64,
+    web_raw_b: u64,
+    sent_b: u64,
+    spilled: bool,
+    host_spill_risk: bool,
+    ms: u64,
+    slowest_ms: u64,
+    #[serde(default)]
+    slowest_op: Option<String>,
+    #[serde(default)]
+    ext: Option<ExternalSummary>,
+}
+
+/// A windowed ledger read: full-ledger totals plus only the events a
+/// snapshot starting at `min_ts` can include.
+pub struct LedgerWindowRead {
+    pub events: Vec<MetricEvent>,
+    /// Valid events in the whole ledger (what `read_events_from_path().len()` counts).
+    pub total_events: u64,
+    /// Clients seen anywhere in the ledger.
+    pub all_clients: HashSet<String>,
+}
+
+/// Streams the ledger once. Events with `ts >= min_ts` are fully
+/// deserialized; older lines are only validated through `MetricEventShape`
+/// to contribute to the total count and client set. Line acceptance matches
+/// `read_events_from_path` (one exception: a line with invalid UTF-8 is
+/// skipped here, while the whole-file read returns nothing at all).
+pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRead {
+    use std::io::{BufRead, BufReader};
+    let mut out = LedgerWindowRead {
+        events: Vec::new(),
+        total_events: 0,
+        all_clients: HashSet::new(),
+    };
+    if !path.exists() && !ledger_lock_path(path).exists() {
+        return out;
+    }
+    let _lock = acquire_ledger_lock(path, false);
+    let Ok(file) = File::open(path) else {
+        return out;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw: Vec<u8> = Vec::with_capacity(512);
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // Same trim as `read_events_from_path` (`str::lines` + `str::trim`).
+        let Ok(line) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(shape) = serde_json::from_str::<MetricEventShape<'_>>(line) else {
+            continue;
+        };
+        out.total_events += 1;
+        let client: &str = &shape.client;
+        if !out.all_clients.contains(client) {
+            out.all_clients.insert(client.to_owned());
+        }
+        if shape.ts >= min_ts {
+            if let Ok(ev) = serde_json::from_str::<MetricEvent>(line) {
+                out.events.push(ev);
+            }
+        }
+    }
+    out
+}
+
+/// Earliest event timestamp a snapshot for `window` / `date_range` at
+/// `now_ms` can include (mirrors the in-window filter in `aggregate`).
+fn snapshot_min_ts(window: TimeWindow, date_range: DateRange, now_ms: u64) -> u64 {
+    if !date_range.is_empty() {
+        date_range.bounds_ms().0.unwrap_or(0)
+    } else {
+        window_cutoff_ms(window, now_ms)
+    }
+}
+
+fn window_cutoff_ms(window: TimeWindow, now_ms: u64) -> u64 {
+    match window {
+        TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
+        TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
+        TimeWindow::All => 0,
+    }
+}
+
+/// `aggregate_with_date_range` over the ledger at `path`, reading it with a
+/// window so events older than the snapshot can include are counted but
+/// never materialized. Produces the same snapshot as a full read.
+#[allow(clippy::too_many_arguments)]
+pub fn aggregate_ledger_windowed(
+    path: &Path,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
+    let ledger = read_events_from_path_window(path, snapshot_min_ts(window, date_range, now_ms));
+    aggregate_inner(
+        &ledger.events,
+        LedgerTotals {
+            total_events: ledger.total_events,
+            all_clients: Some(&ledger.all_clients),
+        },
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
 #[cfg(test)]
 pub fn reset_metrics_at_path(path: &Path) -> Result<(), String> {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
@@ -1127,8 +1457,15 @@ pub use crate::agents::normalize_client;
 #[cfg(test)]
 pub(crate) use crate::agents::resolve_mcp_client_with_env;
 
+/// MCP client attribution: known clientInfo name > runtime env marker >
+/// parent executable (e.g. `agy.exe`, Issue #97; looked up once per process) >
+/// slug / `other`.
 pub fn resolve_mcp_client(raw: &str) -> String {
-    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars())
+    crate::agents::resolve_mcp_client_with_parent_fallback(
+        raw,
+        std::env::vars(),
+        crate::agents::cached_parent_exe_basename().as_deref(),
+    )
 }
 
 fn client_display_name(id: &str) -> String {
@@ -1243,11 +1580,22 @@ fn sanitize_project_with_home(cwd: Option<&str>, user_home: Option<&str>) -> Str
     }
 }
 
-pub fn sanitize_project(cwd: Option<&str>) -> String {
-    let home = std::env::var("USERPROFILE")
+fn user_home_uncached() -> Option<String> {
+    std::env::var("USERPROFILE")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()));
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+}
+
+pub fn sanitize_project(cwd: Option<&str>) -> String {
+    // Resolved once per process outside tests; tests re-read the env.
+    #[cfg(not(test))]
+    let home: &Option<String> = {
+        static USER_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        USER_HOME.get_or_init(user_home_uncached)
+    };
+    #[cfg(test)]
+    let home: &Option<String> = &user_home_uncached();
     sanitize_project_with_home(cwd, home.as_deref())
 }
 
@@ -1476,6 +1824,7 @@ fn is_known_op_verb(verb: &str) -> bool {
             | "cmd"
             | "dir"
             | "docker"
+            | "findstr"
             | "gcloud"
             | "helm"
             | "kubectl"
@@ -1810,6 +2159,12 @@ fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
 /// `[` / `[[` to `test`, `.` to `source`, and `:` to `:`. Wrapper flag values are skipped
 /// and never recorded.
 fn segment_primary_verb(seg: &str) -> Option<String> {
+    segment_command(seg).map(|(verb, _)| verb)
+}
+
+/// Like [`segment_primary_verb`], but also returns the raw (still quoted) tokens that follow the
+/// verb. A bare wrapper with no command after it (`env FOO=1`) has no arguments.
+fn segment_command(seg: &str) -> Option<(String, Vec<String>)> {
     let mut outer_wrapper: Option<String> = None;
     let mut wrapper: Option<String> = None;
     let mut wrapper_accepts_flags = false;
@@ -1817,7 +2172,8 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
     let mut skip_positional = 0u8;
     let mut in_case_header = 0u8; // 2 = expecting subject word, 1 = expecting `in`
 
-    for tok in split_unquoted_tokens(seg) {
+    let toks = split_unquoted_tokens(seg);
+    for (idx, tok) in toks.iter().enumerate() {
         if skip_value {
             skip_value = false;
             continue;
@@ -1841,7 +2197,7 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
                 in_case_header = 2;
                 continue;
             }
-            if let Some(needs_target) = parse_leading_redirect(&tok) {
+            if let Some(needs_target) = parse_leading_redirect(tok) {
                 skip_value = needs_target;
                 continue;
             }
@@ -1854,7 +2210,7 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
                 continue;
             }
         }
-        if is_segment_skip_tok(&tok) {
+        if is_segment_skip_tok(tok) {
             continue;
         }
         if let Some(w) = wrapper.as_deref() {
@@ -1862,7 +2218,7 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
                 if tok == "--" {
                     wrapper_accepts_flags = false;
                 } else {
-                    skip_value = !tok.contains('=') && wrapper_flag_takes_value(w, &tok);
+                    skip_value = !tok.contains('=') && wrapper_flag_takes_value(w, tok);
                 }
                 continue;
             }
@@ -1877,10 +2233,10 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
             "." => "source".to_string(),
             ":" => ":".to_string(),
             "command" | "exec" | "builtin" => tok.clone(),
-            _ => clean_verb(&tok).unwrap_or_else(|| "cmd".to_string()),
+            _ => clean_verb(tok).unwrap_or_else(|| "cmd".to_string()),
         };
         if !is_command_wrapper(&verb) {
-            return Some(verb);
+            return Some((verb, toks[idx + 1..].to_vec()));
         }
         skip_positional = u8::from(verb == "timeout");
         wrapper_accepts_flags = true;
@@ -1889,7 +2245,605 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
         }
         wrapper = Some(verb);
     }
-    outer_wrapper
+    outer_wrapper.map(|w| (w, Vec::new()))
+}
+
+/// Strips one layer of surrounding shell quotes from a raw token.
+fn unquote_tok(tok: &str) -> &str {
+    let t = tok.trim();
+    for q in ['"', '\''] {
+        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+/// Whether `fetch` can reach `raw` exactly like `curl` / `wget` would: an explicit `http(s)` URL
+/// to a public host or loopback, with no embedded credentials. Mirrors `web.rs` SSRF rules
+/// conservatively: private / reserved IPv4, IPv6 literals, shorthand or hex IPv4 forms (`10.1`,
+/// `0x7f.1`), `metadata.*`, and names that only resolve inside a network (`*.local`, single-label
+/// hosts, ...) never count.
+fn is_fetchable_url(raw: &str) -> bool {
+    let lower = unquote_tok(raw).to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') || authority.starts_with('[') {
+        // `user:pw@host` makes curl send Basic auth; IPv6 literals are excluded conservatively.
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").trim_end_matches('.');
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return false;
+    }
+    let last_label = host.rsplit('.').next().unwrap_or("");
+    let numeric_host = last_label.bytes().all(|b| b.is_ascii_digit()) || last_label.starts_with("0x");
+    if numeric_host {
+        // URL parsers read any host ending in a number as IPv4 (`10.1` -> 10.0.0.1): only accept the
+        // canonical dotted-quad form, and only for public or loopback addresses.
+        let Ok(v4) = host.parse::<std::net::Ipv4Addr>() else {
+            return false;
+        };
+        if v4.is_loopback() {
+            return true;
+        }
+        let oct = v4.octets();
+        let reserved = oct[0] == 0
+            || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
+            || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+            || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
+            || oct[0] >= 224;
+        return !(reserved
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_documentation());
+    }
+    if host == "localhost" {
+        return true;
+    }
+    host.contains('.')
+        && host != "metadata"
+        && !host.starts_with("metadata.")
+        && ![".local", ".internal", ".lan", ".home.arpa", ".localhost"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+}
+
+/// Output targets that only keep the exit status (`-o /dev/null`, `> NUL`): a health check, not a
+/// download `fetch` could stand in for.
+fn is_null_sink(target: &str) -> bool {
+    matches!(
+        unquote_tok(target).to_ascii_lowercase().as_str(),
+        "/dev/null" | "nul" | "nul:" | "$null"
+    )
+}
+
+/// How a `curl` / `wget` option is treated by [`is_plain_download`].
+#[derive(Clone, Copy)]
+enum DownloadFlag {
+    /// Output shaping `fetch` mirrors (`-s`, `-L`, `-q`, ...).
+    Plain,
+    /// Takes a value that does not change the request (`--max-time 10`).
+    Value,
+    /// Takes the output file (`-o FILE`): a null device disqualifies the command.
+    Output,
+}
+
+/// A single plain GET of one fetchable URL whose body is kept: every option is known to
+/// `long_flag` (name without `--`) / `short_flag`, and stdout is not discarded.
+fn is_plain_download(
+    args: &[String],
+    long_flag: impl Fn(&str) -> Option<DownloadFlag>,
+    short_flag: impl Fn(char) -> Option<DownloadFlag>,
+) -> bool {
+    let mut urls = 0usize;
+    let mut pending: Option<DownloadFlag> = None;
+    for raw in args {
+        let a = unquote_tok(raw);
+        if let Some(kind) = pending.take() {
+            if matches!(kind, DownloadFlag::Output) && is_null_sink(a) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(needs_target) = parse_leading_redirect(a) {
+            // Only stdout redirects (`>`, `1>`, `&>`) can drop the body; `2>` and `<` cannot.
+            let drops_stdout = !a.starts_with('2') && a.contains('>');
+            if needs_target {
+                pending = Some(if drops_stdout {
+                    DownloadFlag::Output
+                } else {
+                    DownloadFlag::Value
+                });
+            } else if drops_stdout
+                && is_null_sink(a.trim_start_matches(|c: char| {
+                    c.is_ascii_digit() || matches!(c, '>' | '<' | '&' | '|')
+                }))
+            {
+                return false;
+            }
+            continue;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, inline_value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            match long_flag(name) {
+                None => return false,
+                Some(DownloadFlag::Plain) => {}
+                Some(kind) => match inline_value {
+                    Some(v) => {
+                        if matches!(kind, DownloadFlag::Output) && is_null_sink(v) {
+                            return false;
+                        }
+                    }
+                    None => pending = Some(kind),
+                },
+            }
+        } else if let Some(short) = a.strip_prefix('-').filter(|s| !s.is_empty()) {
+            for (i, ch) in short.char_indices() {
+                match short_flag(ch) {
+                    None => return false,
+                    Some(DownloadFlag::Plain) => {}
+                    Some(kind) => {
+                        // The value is the rest of the cluster (`-ofile`) or the next token (`-o file`).
+                        let inline = &short[i + ch.len_utf8()..];
+                        if inline.is_empty() {
+                            pending = Some(kind);
+                        } else if matches!(kind, DownloadFlag::Output) && is_null_sink(inline) {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if is_fetchable_url(a) {
+            urls += 1;
+        } else {
+            return false;
+        }
+    }
+    // `fetch` takes exactly one URL; a trailing option still waiting for its value is malformed.
+    urls == 1 && pending.is_none()
+}
+
+/// `curl` that only GETs one public URL with output-shaping flags `fetch` can mirror.
+fn curl_is_plain_get(args: &[String]) -> bool {
+    is_plain_download(
+        args,
+        |name| match name {
+            "silent" | "show-error" | "location" | "fail" | "fail-with-body" | "compressed" => {
+                Some(DownloadFlag::Plain)
+            }
+            "max-time" | "connect-timeout" | "retry" => Some(DownloadFlag::Value),
+            "output" => Some(DownloadFlag::Output),
+            _ => None,
+        },
+        |ch| match ch {
+            's' | 'S' | 'L' | 'f' => Some(DownloadFlag::Plain),
+            'm' => Some(DownloadFlag::Value),
+            'o' => Some(DownloadFlag::Output),
+            _ => None,
+        },
+    )
+}
+
+/// `wget` that only downloads one public URL quietly to stdout or a file.
+fn wget_is_plain_get(args: &[String]) -> bool {
+    is_plain_download(
+        args,
+        |name| match name {
+            "quiet" | "no-verbose" => Some(DownloadFlag::Plain),
+            "timeout" => Some(DownloadFlag::Value),
+            "output-document" => Some(DownloadFlag::Output),
+            _ => None,
+        },
+        |ch| match ch {
+            // `n` / `v` cover `-nv`; any other `-n?` letter is unsupported and rejects the command.
+            'q' | 'n' | 'v' => Some(DownloadFlag::Plain),
+            'T' => Some(DownloadFlag::Value),
+            'O' => Some(DownloadFlag::Output),
+            _ => None,
+        },
+    )
+}
+
+/// Built-in replacing a read-only PowerShell one-liner (`powershell -Command "Get-Content a |
+/// Select-String b"`), or `None` for scripts, encoded commands, mutations or unknown cmdlets.
+fn powershell_replacement(args: &[String]) -> Option<&'static str> {
+    let mut script: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let low = unquote_tok(&args[i]).to_ascii_lowercase();
+        match low.as_str() {
+            "-file" | "-f" | "-encodedcommand" | "-enc" | "-e" | "-ec" => return None,
+            "-command" | "-c" => {
+                script = Some(args[i + 1..].join(" "));
+                break;
+            }
+            "-executionpolicy" | "-ep" | "-ex" | "-windowstyle" | "-w" | "-outputformat" | "-of"
+            | "-inputformat" | "-if" | "-version" | "-v" | "-workingdirectory" | "-wd"
+            | "-configurationname" | "-psconsolefile" => i += 2,
+            _ if low.starts_with('-') => i += 1,
+            _ => {
+                script = Some(args[i..].join(" "));
+                break;
+            }
+        }
+    }
+    let script = script?.replace(['"', '\''], " ");
+    // Redirection, script blocks, (sub-)expressions, variables, splatting and escapes can all hide
+    // writes or other commands behind an allowed cmdlet.
+    if script.contains(['>', '{', '}', '(', ')', '$', '@', '`']) {
+        return None;
+    }
+    let (mut search, mut json, mut list, mut read, mut test, mut which, mut fetch) =
+        (false, false, false, false, false, false, false);
+    // `&&` / `||` (PowerShell 7), `&` calls and newlines start new statements just like `|` and `;`.
+    for stage in script.split(['|', ';', '&', '\n', '\r']) {
+        let mut words = stage.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
+        let rest: Vec<&str> = words.collect();
+        if rest.iter().copied().any(is_unsupported_powershell_arg) {
+            return None;
+        }
+        match first.to_ascii_lowercase().as_str() {
+            "select-string" | "sls" => search = true,
+            "convertfrom-json" => json = true,
+            "get-childitem" | "gci" | "ls" | "dir" => list = true,
+            "get-content" | "gc" | "cat" | "type" => read = true,
+            "test-path" => test = true,
+            "get-command" | "gcm" => {
+                if !names_one_program(&rest) {
+                    return None;
+                }
+                which = true;
+            }
+            "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => {
+                if !is_plain_ps_get_args(&rest) {
+                    return None;
+                }
+                fetch = true;
+            }
+            "select-object" | "select" | "where-object" | "where" | "?" | "sort-object" | "sort"
+            | "measure-object" | "measure" | "out-string" | "format-table" | "ft" | "format-list"
+            | "fl" => {}
+            _ => return None,
+        }
+    }
+    if search {
+        Some("rg")
+    } else if json {
+        Some("jq")
+    } else if list {
+        Some("fd")
+    } else if read {
+        Some("cat")
+    } else if test {
+        Some("test")
+    } else if which {
+        Some("which")
+    } else if fetch {
+        Some("fetch")
+    } else {
+        None
+    }
+}
+
+/// Whether `Get-Command` arguments ask for one program, which `which` can find. It also lists
+/// commands and finds cmdlets such as `Get-Item`; those have no counterpart.
+fn names_one_program(args: &[&str]) -> bool {
+    let name = match args {
+        [name] => name,
+        [flag, name] if flag.eq_ignore_ascii_case("-name") => name,
+        [name, flag, _] if ["-erroraction", "-ea"].iter().any(|f| flag.eq_ignore_ascii_case(f)) => name,
+        _ => return false,
+    };
+    !name.contains(['-', '*', '?', '[', ','])
+}
+
+/// Returns true only when `Invoke-WebRequest` / `Invoke-RestMethod` arguments look like a plain
+/// GET of a URL that `fetch` accepts (no `-Method` other than GET, no body, headers, auth, session, or file output).
+fn is_plain_ps_get_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    let mut has_url = false;
+    while i < args.len() {
+        let low = args[i].to_ascii_lowercase();
+        match low.as_str() {
+            "-method" | "-m" => {
+                let Some(m) = args.get(i + 1) else {
+                    return false;
+                };
+                if !m.eq_ignore_ascii_case("get") {
+                    return false;
+                }
+                i += 2;
+            }
+            "-uri" => {
+                let Some(u) = args.get(i + 1) else {
+                    return false;
+                };
+                if !is_fetchable_url(u) {
+                    return false;
+                }
+                has_url = true;
+                i += 2;
+            }
+            "-usebasicparsing" => i += 1,
+            _ if low.starts_with('-') => return false,
+            _ if is_fetchable_url(args[i]) => {
+                has_url = true;
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    has_url
+}
+
+/// PowerShell arguments a file built-in cannot mirror: `-Wait` (any `-W...` abbreviation, follows
+/// the file forever) and non-filesystem provider paths (`HKLM:\...`, `Env:PATH`, `Cert:\...`).
+/// Any colon preceded by two or more letters counts (except `http://` / `https://` URLs), which
+/// also rejects `-Param:value` forms.
+fn is_unsupported_powershell_arg(word: &str) -> bool {
+    if word.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("-w")) {
+        return true;
+    }
+    let low = word.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return false;
+    }
+    let bytes = word.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b':'
+            && bytes[..i]
+                .iter()
+                .rev()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .count()
+                >= 2
+    })
+}
+
+/// `python -m json.tool [FILE]` or a `python -c` one-liner that imports `json` and nothing beyond
+/// `json` / `sys`.
+fn python_is_json_only(args: &[String]) -> bool {
+    let toks: Vec<&str> = args.iter().map(String::as_str).map(unquote_tok).collect();
+    for (i, a) in toks.iter().enumerate() {
+        match *a {
+            "-m" => {
+                return toks.get(i + 1).copied() == Some("json.tool")
+                    && json_tool_reads_only(toks.get(i + 2..).unwrap_or_default());
+            }
+            "-c" => return toks.get(i + 1).copied().is_some_and(python_code_is_json_only),
+            _ if a.starts_with('-') => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `json.tool` options that only shape output, with at most one input file: a second positional
+/// argument is an output file `json.tool` would write.
+fn json_tool_reads_only(args: &[&str]) -> bool {
+    let mut positional = 0usize;
+    let mut skip_value = false;
+    for a in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if let Some(needs_target) = parse_leading_redirect(a) {
+            skip_value = needs_target;
+            continue;
+        }
+        match *a {
+            "--indent" => skip_value = true,
+            "--tab" | "--no-indent" | "--compact" | "--sort-keys" | "--no-ensure-ascii"
+            | "--json-lines" => {}
+            _ if a.starts_with("--indent=") => {}
+            "-" => positional += 1,
+            _ if a.starts_with('-') => return false,
+            _ => positional += 1,
+        }
+    }
+    positional <= 1
+}
+
+fn python_code_is_json_only(code: &str) -> bool {
+    let code = code.replace(['\t', '\r'], " ");
+    // Compare without whitespace so `open ('a', 'w')` cannot slip past the call ban; `__` covers
+    // `__import__`, `__builtins__` and dunder attribute tricks.
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if [
+        "__", "exec(", "eval(", "compile(", "open(", "write(", "dump(", "getattr(", "setattr(",
+        "globals(", "vars(", "breakpoint(", "input(", "sys.modules", "sys.path",
+    ]
+    .iter()
+    .any(|bad| compact.contains(bad))
+    {
+        return false;
+    }
+    let mut imports_json = false;
+    let mut import_stmts = 0usize;
+    for stmt in code.split([';', '\n']).map(str::trim) {
+        let modules: Vec<&str> = if let Some(rest) = stmt.strip_prefix("import ") {
+            rest.split(',')
+                .map(|m| m.split(" as ").next().unwrap_or("").trim())
+                .collect()
+        } else if let Some(rest) = stmt.strip_prefix("from ") {
+            vec![rest.split_whitespace().next().unwrap_or("")]
+        } else {
+            continue;
+        };
+        import_stmts += 1;
+        if !modules.iter().all(|m| matches!(*m, "json" | "sys")) {
+            return false;
+        }
+        imports_json |= modules.contains(&"json");
+    }
+    // Every `import` must be one of the statements checked above: `if x: import os` or
+    // `importlib` would otherwise slip through.
+    imports_json && code.matches("import").count() == import_stmts
+}
+
+/// `where NAME...` -> `which`, `where /R DIR PATTERN...` -> `fd`. Output-shaping (`/T`, `/F`),
+/// `$ENV:pattern` / `path:pattern` searches and wildcards outside `/R` have no built-in match.
+fn where_replacement(args: &[String]) -> Option<&'static str> {
+    let mut recursive = false;
+    let mut expect_dir = false;
+    let mut skip_value = false;
+    let mut saw_pattern = false;
+    for raw in args {
+        let a = unquote_tok(raw);
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if let Some(needs_target) = parse_leading_redirect(a) {
+            skip_value = needs_target;
+            continue;
+        }
+        if a.eq_ignore_ascii_case("/r") {
+            recursive = true;
+            expect_dir = true;
+        } else if a.eq_ignore_ascii_case("/q") {
+            continue;
+        } else if a.starts_with(['/', '-']) {
+            return None;
+        } else if expect_dir {
+            expect_dir = false;
+        } else if a.contains([':', '$', '%']) || (!recursive && a.contains(['*', '?'])) {
+            return None;
+        } else {
+            saw_pattern = true;
+        }
+    }
+    saw_pattern.then_some(if recursive { "fd" } else { "which" })
+}
+
+/// `findstr` searches `rg` covers; file-list (`/F:`, `/G:`), directory-list (`/D:`) and help forms
+/// do not map. Switches may start with `/` or `-`; `/C:string` carries the search string itself.
+fn findstr_is_plain_search(args: &[String]) -> bool {
+    let mut saw_operand = false;
+    for raw in args {
+        let low = unquote_tok(raw).to_ascii_lowercase();
+        match low.strip_prefix(['/', '-']) {
+            Some(switch)
+                if switch == "?"
+                    || switch.starts_with("f:")
+                    || switch.starts_with("g:")
+                    || switch.starts_with("d:") =>
+            {
+                return false;
+            }
+            Some(switch) => saw_operand |= switch.starts_with("c:"),
+            None => saw_operand = true,
+        }
+    }
+    saw_operand
+}
+
+/// `"<external verb>:<built-in>"` when an external invocation has a built-in equivalent.
+/// Deliberately conservative: anything that cannot be mirrored exactly (POSTs, headers, scripts,
+/// nested shells) is left alone.
+fn replaceable_builtin(verb: &str, args: &[String]) -> Option<String> {
+    let builtin = match verb {
+        "curl" => curl_is_plain_get(args).then_some("fetch")?,
+        "wget" => wget_is_plain_get(args).then_some("fetch")?,
+        "where" => where_replacement(args)?,
+        "findstr" => findstr_is_plain_search(args).then_some("rg")?,
+        "powershell" | "pwsh" => powershell_replacement(args)?,
+        "python" | "python3" | "py" => python_is_json_only(args).then_some("jq")?,
+        _ => return None,
+    };
+    Some(format!("{verb}:{builtin}"))
+}
+
+/// `command -v X` / `command -p -V X` only asks whether `X` exists; it never runs it. Every option
+/// between `command` and the first operand (or `--`) is checked.
+fn is_existence_probe(seg: &str) -> bool {
+    let toks = split_unquoted_tokens(seg);
+    toks.iter().enumerate().any(|(i, t)| {
+        t == "command"
+            && toks[i + 1..]
+                .iter()
+                .take_while(|flag| flag.starts_with('-') && flag.as_str() != "--")
+                .any(|flag| flag.contains(['v', 'V']))
+    })
+}
+
+/// Every command segment of `cmd` that has a built-in equivalent, as `"<verb>:<built-in>"` keys.
+pub(crate) fn replaceable_invocations(cmd: &str) -> Vec<String> {
+    split_unquoted_commands(cmd)
+        .iter()
+        .filter(|seg| !is_existence_probe(seg))
+        .filter_map(|seg| {
+            let (verb, args) = segment_command(seg)?;
+            replaceable_builtin(&verb, &args)
+        })
+        .collect()
+}
+
+/// Footer tip for a replaceable invocation `key` (`"curl:fetch"`), at most once per key every
+/// [`REPLACEABLE_HINT_INTERVAL_MS`] (tracked in `last_shown`).
+fn replaceable_tip(key: String, now_ms: u64, last_shown: &mut Vec<(String, u64)>) -> Option<String> {
+    match last_shown.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, ts)) if now_ms.saturating_sub(*ts) < REPLACEABLE_HINT_INTERVAL_MS => return None,
+        Some((_, ts)) => *ts = now_ms,
+        None => last_shown.push((key.clone(), now_ms)),
+    }
+    let (verb, builtin) = key.split_once(':')?;
+    let usage = if builtin == "fetch" {
+        "`fetch <url>` (cached, trimmed)".to_string()
+    } else {
+        format!("`{builtin}`")
+    };
+    Some(format!("tip: built-in {usage} instead of `{verb}`"))
+}
+
+static REPLACEABLE_HINT_LAST: Mutex<Vec<(String, u64)>> = parking_lot::const_mutex(Vec::new());
+
+/// Appends a one-line built-in tip to `out`'s footer when `cmd` ran an external command that a
+/// built-in replaces (rate-limited per process).
+pub fn attach_replaceable_hint(out: &mut RunOutput, cmd: &str) {
+    if !out.used_external {
+        return;
+    }
+    // Classify before taking the lock: most external commands (cargo, git, ...) never need it.
+    let Some(key) = replaceable_invocations(cmd).into_iter().next() else {
+        return;
+    };
+    let Some(tip) = replaceable_tip(key, now_unix_ms(), &mut REPLACEABLE_HINT_LAST.lock()) else {
+        return;
+    };
+    out.hint = Some(match out.hint.take().filter(|h| !h.is_empty()) {
+        Some(existing) => format!("{existing} · {tip}"),
+        None => tip,
+    });
+}
+
+/// [`attach_replaceable_hint`] for every successful job of a batch.
+pub fn attach_replaceable_hints(batch: &mut BatchOutput, jobs: &[BatchJob]) {
+    for (job, res) in jobs.iter().zip(batch.results.iter_mut()) {
+        if let Ok(out) = res {
+            attach_replaceable_hint(out, &job.cmd);
+        }
+    }
 }
 
 pub fn hash_op_sig(project: &str, cmd: &str) -> String {
@@ -1906,9 +2860,86 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
     format!("{h:016x}")
 }
 
-/// Returns the command verb of the final non-empty command segment in `cmd`, looking through
-/// wrappers and skipping comment-only / keyword-only trailing segments (`[` and `[[` report as `test`).
-fn last_command_verb(cmd: &str) -> Option<String> {
+/// Returns true if `cmd` contains any unquoted `&&`, `||`, or `;` list separator (or a second
+/// executable command line after `\n`), meaning short-circuit or multi-command evaluation could
+/// make the final syntactic verb NOT be the command that actually exited 1.
+fn has_unquoted_list_operator(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut saw_cmd_token = false;
+    let mut after_newline = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_sq = true;
+                if after_newline && saw_cmd_token {
+                    return true;
+                }
+                saw_cmd_token = true;
+            }
+            b'"' => {
+                in_dq = true;
+                if after_newline && saw_cmd_token {
+                    return true;
+                }
+                saw_cmd_token = true;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b';' => return true,
+            b'&' if bytes.get(i + 1) == Some(&b'&') => return true,
+            b'|' if bytes.get(i + 1) == Some(&b'|') => return true,
+            b'\n' => {
+                after_newline = true;
+            }
+            b' ' | b'\t' | b'\r' => {}
+            _ => {
+                if after_newline && saw_cmd_token {
+                    return true;
+                }
+                saw_cmd_token = true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns the final pipeline verb ONLY when `cmd` is a single command or single pipeline
+/// (no unquoted `&&`, `||`, `;`, or multi-line command lists).
+fn single_command_verb(cmd: &str) -> Option<String> {
+    if has_unquoted_list_operator(cmd) {
+        return None;
+    }
     split_unquoted_commands(cmd)
         .iter()
         .rev()
@@ -1917,8 +2948,8 @@ fn last_command_verb(cmd: &str) -> Option<String> {
 
 /// Classifies whether a command result is an actual execution failure.
 ///
-/// For POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`), exit code `1`
-/// with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
+/// For unambiguous single POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`),
+/// exit code `1` with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
 pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
     if out.timed_out {
         return true;
@@ -1929,7 +2960,7 @@ pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
     if out.exit_code == 1
         && out.stderr.trim().is_empty()
         && matches!(
-            last_command_verb(cmd).as_deref(),
+            single_command_verb(cmd).as_deref(),
             Some("rg" | "grep" | "diff" | "test" | "[")
         )
     {
@@ -1967,6 +2998,7 @@ pub fn build_run_event(
         external: u32::from(out.used_external),
         failed: u32::from(is_command_failure(cmd, out)),
         timed_out: u32::from(out.timed_out),
+        cancelled: false,
         reaped: out.reaped_helpers as u32,
         dag: false,
         web_hits,
@@ -1979,6 +3011,7 @@ pub fn build_run_event(
         ms: out.elapsed_ms as u64,
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
+        ext: out.used_external.then(|| ExternalSummary::from_cmd(cmd)),
     }
 }
 
@@ -2008,6 +3041,7 @@ pub fn build_batch_event(
     let mut per_job_raw_sum = 0u64;
     let mut slowest_ms = 0u64;
     let mut slowest_op: Option<String> = None;
+    let mut ext: Option<ExternalSummary> = None;
     let mut first_fail_sig_src: Option<(String, &str)> = None;
 
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
@@ -2021,6 +3055,7 @@ pub fn build_batch_event(
             Ok(o) => {
                 if o.used_external {
                     external += 1;
+                    ext.get_or_insert_with(ExternalSummary::default).add_cmd(&job.cmd);
                 } else {
                     builtin += 1;
                 }
@@ -2085,6 +3120,7 @@ pub fn build_batch_event(
         external,
         failed,
         timed_out,
+        cancelled: false,
         reaped,
         dag,
         web_hits,
@@ -2097,6 +3133,7 @@ pub fn build_batch_event(
         ms: batch.total_elapsed_ms as u64,
         slowest_ms,
         slowest_op,
+        ext,
     }
 }
 
@@ -2109,13 +3146,14 @@ pub fn build_session_event(
     failed: bool,
 ) -> MetricEvent {
     let project = sanitize_project(cwd);
-    let act_clean: String = action
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(12)
-        .collect();
+    let act_clean = match action.trim().to_ascii_lowercase().as_str() {
+        "start" => "start",
+        "read" => "read",
+        "write" => "write",
+        "kill" => "kill",
+        "list" => "list",
+        _ => "unknown",
+    };
     let op = format!("session:{act_clean}");
     let op_sig = hash_op_sig(&project, &op);
     MetricEvent {
@@ -2131,6 +3169,7 @@ pub fn build_session_event(
         external: 0,
         failed: u32::from(failed),
         timed_out: 0,
+        cancelled: false,
         reaped: 0,
         dag: false,
         web_hits: 0,
@@ -2143,6 +3182,7 @@ pub fn build_session_event(
         ms: elapsed_ms,
         slowest_ms: elapsed_ms,
         slowest_op: Some(op),
+        ext: None,
     }
 }
 
@@ -2206,11 +3246,43 @@ pub fn aggregate_with_date_range(
     now_ms: u64,
     alerts_since_ms: u64,
 ) -> DashboardSnapshot {
-    let cutoff = match window {
-        TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
-        TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
-        TimeWindow::All => 0,
-    };
+    aggregate_inner(
+        events,
+        LedgerTotals {
+            total_events: events.len() as u64,
+            all_clients: None,
+        },
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
+/// Whole-ledger facts a snapshot reports beyond its window. When `events`
+/// is the full ledger these derive from it; a windowed read supplies them.
+struct LedgerTotals<'a> {
+    total_events: u64,
+    /// `None`: derive the seen-client set from `events`.
+    all_clients: Option<&'a HashSet<String>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_inner(
+    events: &[MetricEvent],
+    ledger: LedgerTotals<'_>,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
+    let cutoff = window_cutoff_ms(window, now_ms);
     let range_bounds = date_range.bounds_ms();
 
     let c_filter = client_filter
@@ -2243,8 +3315,13 @@ pub fn aggregate_with_date_range(
     }
     let mut project_set: HashSet<String> = HashSet::new();
     for e in &in_window {
-        client_set.insert(e.client.clone());
-        project_set.insert(e.project.clone());
+        // `contains` first: only first sightings allocate, not every event.
+        if !client_set.contains(&e.client) {
+            client_set.insert(e.client.clone());
+        }
+        if !project_set.contains(&e.project) {
+            project_set.insert(e.project.clone());
+        }
     }
     let mut available_clients: Vec<String> = client_set.into_iter().collect();
     available_clients.sort();
@@ -2262,6 +3339,11 @@ pub fn aggregate_with_date_range(
     let mut latencies: Vec<u64> = Vec::with_capacity(filtered.len());
     let mut batch_jobs_sum = 0u64;
     let mut latest_ts = 0u64;
+    let mut oldest_ts = u64::MAX;
+    let mut long_calls = LongCalls {
+        threshold_ms: LONG_CALL_MS,
+        ..LongCalls::default()
+    };
 
     for e in &filtered {
         totals.events += 1;
@@ -2280,6 +3362,7 @@ pub fn aggregate_with_date_range(
         totals.external_jobs += e.external as u64;
         totals.failed_jobs += e.failed as u64;
         totals.timed_out_jobs += e.timed_out as u64;
+        totals.cancelled += u64::from(e.cancelled);
         totals.reaped_helpers += e.reaped as u64;
         totals.web_hits += e.web_hits as u64;
         totals.web_cached += e.web_cached as u64;
@@ -2301,6 +3384,11 @@ pub fn aggregate_with_date_range(
         }
         latencies.push(e.ms);
         latest_ts = latest_ts.max(e.ts);
+        oldest_ts = oldest_ts.min(e.ts);
+        if e.ms >= LONG_CALL_MS {
+            long_calls.calls += 1;
+            long_calls.total_ms += e.ms;
+        }
     }
 
     if totals.batches > 0 {
@@ -2315,10 +3403,7 @@ pub fn aggregate_with_date_range(
     } else {
         totals.compression_ratio = 1.0;
     }
-    totals.est_tokens_saved = ((totals.shell_trimmed_b as f64)
-        / DEFAULT_SAVINGS_CONFIG.shell_bytes_per_token.max(1.0)
-        + (totals.web_trimmed_b as f64) / DEFAULT_SAVINGS_CONFIG.web_bytes_per_token.max(1.0))
-    .round() as u64;
+    totals.est_tokens_saved = totals.bytes_saved / BYTES_PER_TOKEN;
 
     if !latencies.is_empty() {
         latencies.sort_unstable();
@@ -2345,10 +3430,17 @@ pub fn aggregate_with_date_range(
         shell_trimmed_b: u64,
         ms_sum: u64,
         failed: u64,
+        stopped: u64,
+        output_cut: u64,
     }
     let mut client_map: HashMap<String, ClientAcc> = HashMap::new();
     for e in &filtered {
-        let ent = client_map.entry(e.client.clone()).or_default();
+        if !client_map.contains_key(&e.client) {
+            client_map.insert(e.client.clone(), ClientAcc::default());
+        }
+        let Some(ent) = client_map.get_mut(&e.client) else {
+            continue;
+        };
         ent.events += 1;
         ent.commands += e.jobs as u64;
         if e.jobs > 1 {
@@ -2360,6 +3452,8 @@ pub fn aggregate_with_date_range(
         ent.shell_trimmed_b += ev_shell_trimmed;
         ent.ms_sum += e.ms;
         ent.failed += e.failed as u64;
+        ent.stopped += u64::from(is_stopped_by_limit(e));
+        ent.output_cut += u64::from(e.spilled || e.host_spill_risk);
         ent.last_seen = Some(ent.last_seen.map_or(e.ts, |prev| prev.max(e.ts)));
     }
     let agent_lookup: HashMap<&str, &AgentStatus> =
@@ -2396,6 +3490,9 @@ pub fn aggregate_with_date_range(
                 shell_trimmed_b: acc.shell_trimmed_b,
                 avg_ms: acc.ms_sum.checked_div(acc.events).unwrap_or(0),
                 failed: acc.failed,
+                total_ms: acc.ms_sum,
+                stopped: acc.stopped,
+                output_cut: acc.output_cut,
             }
         })
         .collect();
@@ -2421,7 +3518,12 @@ pub fn aggregate_with_date_range(
     }
     let mut proj_map: HashMap<String, ProjAcc> = HashMap::new();
     for e in &filtered {
-        let ent = proj_map.entry(e.project.clone()).or_default();
+        if !proj_map.contains_key(&e.project) {
+            proj_map.insert(e.project.clone(), ProjAcc::default());
+        }
+        let Some(ent) = proj_map.get_mut(&e.project) else {
+            continue;
+        };
         ent.events += 1;
         ent.commands += e.jobs as u64;
         ent.bytes_saved += e.effective_raw_b.saturating_sub(e.sent_b);
@@ -2446,6 +3548,7 @@ pub fn aggregate_with_date_range(
                 0.0
             },
             avg_ms: acc.ms_sum.checked_div(acc.events).unwrap_or(0),
+            total_ms: acc.ms_sum,
         })
         .collect();
     by_project.sort_by(|a, b| {
@@ -2474,20 +3577,44 @@ pub fn aggregate_with_date_range(
     };
     let alerts = detect_alerts(
         events,
+        ledger.all_clients,
         &alert_filtered,
         alert_builtin_jobs,
         alert_external_jobs,
         &agents,
         c_filter.is_some() || p_filter.is_some() || !date_range.is_empty(),
         alerts_since_ms > 0,
+        now_ms,
     );
 
-    let mut recent: Vec<MetricEvent> = filtered.iter().copied().cloned().collect();
-    recent.sort_by_key(|a| std::cmp::Reverse(a.ts));
-    recent.truncate(50);
+    let mut calling_clients: Vec<String> = match ledger.all_clients {
+        Some(seen) => seen.iter().cloned().collect(),
+        None => {
+            let seen: HashSet<&str> = events.iter().map(|e| e.client.as_str()).collect();
+            seen.into_iter().map(str::to_string).collect()
+        }
+    };
+    calling_clients.sort();
 
-    let savings_estimate =
-        DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &agents, &by_client, None);
+    let by_op = build_op_rows(&filtered);
+    let loop_sigs = failure_loop_sigs(&alert_filtered);
+    let activity = build_activity_lanes(&filtered, &buckets, &loop_sigs, alerts_since_ms);
+
+    // Sort references (stable, same order as sorting clones) and clone only the 50 kept.
+    let mut recent_refs: Vec<&MetricEvent> = filtered.clone();
+    recent_refs.sort_by_key(|a| std::cmp::Reverse(a.ts));
+    recent_refs.truncate(50);
+    let recent: Vec<MetricEvent> = recent_refs.into_iter().cloned().collect();
+
+    let savings_estimate = estimate_savings(&by_client);
+    let covers_now = range_bounds.1.is_none_or(|end| end >= now_ms);
+    let story = build_story(
+        &filtered,
+        c_filter.as_deref() == Some("cli"),
+        &buckets,
+        covers_now,
+        now_ms,
+    );
 
     DashboardSnapshot {
         window: if date_range.is_empty() {
@@ -2500,20 +3627,171 @@ pub fn aggregate_with_date_range(
         now_ms,
         client_filter: c_filter,
         project_filter: p_filter,
-        total_ledger_events: events.len() as u64,
+        total_ledger_events: ledger.total_events,
         filtered_events: filtered.len() as u64,
         latest_ts,
         available_clients,
+        calling_clients,
         available_projects,
         totals,
-        savings_config: DEFAULT_SAVINGS_CONFIG,
+        agent_totals: story.totals,
         savings_estimate,
+        live: story.live,
+        moments: story.moments,
+        catches: story.catches,
+        timeline: story.timeline,
         buckets,
         agents,
         by_client,
         by_project,
+        by_op,
+        long_calls,
+        activity,
+        oldest_ts: if oldest_ts == u64::MAX { 0 } else { oldest_ts },
         alerts,
         recent,
+    }
+}
+
+struct Story {
+    totals: AgentTotals,
+    live: LiveRows,
+    moments: Moments,
+    catches: Vec<Catch>,
+    timeline: Timeline,
+}
+
+/// Everything the first screen tells about the agents, in one pass over the filtered calls.
+/// Terminal calls count only when they are all that was asked for (`terminal`).
+fn build_story(
+    events: &[&MetricEvent],
+    terminal: bool,
+    buckets: &[TimeBucket],
+    covers_now: bool,
+    now_ms: u64,
+) -> Story {
+    let last_ts = events
+        .iter()
+        .filter(|e| terminal || e.client != "cli")
+        .map(|e| e.ts)
+        .max()
+        .unwrap_or(0);
+    let ends_now = covers_now && last_ts >= now_ms.saturating_sub(RECENT_MS);
+    let live_to = if ends_now { now_ms } else { last_ts };
+    let live_from = live_to.saturating_sub(RECENT_MS);
+    let start_ms = buckets.first().map_or(0, |b| b.start_ms);
+    let end_ms = buckets.last().map_or(0, |b| b.end_ms);
+    let step_ms = end_ms
+        .saturating_sub(start_ms)
+        .div_ceil(TIMELINE_SLOTS as u64)
+        .max(1);
+    let mut timeline = Timeline {
+        start_ms,
+        step_ms,
+        commands: vec![0; TIMELINE_SLOTS],
+        kept_b: vec![0; TIMELINE_SLOTS],
+    };
+    let mut totals = AgentTotals::default();
+    let mut folders: HashSet<&str> = HashSet::new();
+    let mut tens: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    let mut live: HashMap<(&str, &str), Vec<&MetricEvent>> = HashMap::new();
+    let mut best: Vec<(u64, &MetricEvent)> = Vec::new();
+    for e in events
+        .iter()
+        .copied()
+        .filter(|e| terminal || e.client != "cli")
+    {
+        let kept = e.effective_raw_b.saturating_sub(e.sent_b);
+        totals.calls += 1;
+        totals.commands += u64::from(e.jobs);
+        totals.produced_b += e.effective_raw_b;
+        totals.kept_b += kept;
+        totals.sent_b += e.sent_b;
+        totals.builtin += u64::from(e.builtin);
+        totals.web_pages += u64::from(e.web_hits);
+        folders.insert(e.project.as_str());
+        let ten = tens.entry(e.ts / TEN_MINUTES_MS).or_default();
+        ten.0 += 1;
+        ten.1 += u64::from(e.web_hits);
+        if e.ts >= start_ms {
+            let slot = (((e.ts - start_ms) / step_ms) as usize).min(TIMELINE_SLOTS - 1);
+            timeline.commands[slot] += u64::from(e.jobs);
+            timeline.kept_b[slot] += kept;
+        }
+        if e.ts >= live_from {
+            live.entry((e.client.as_str(), e.project.as_str()))
+                .or_default()
+                .push(e);
+        }
+        if kept >= CATCH_MIN_B && (best.len() < MAX_CATCHES || kept > best[best.len() - 1].0) {
+            let at = best.partition_point(|b| b.0 >= kept);
+            best.insert(at, (kept, e));
+            best.truncate(MAX_CATCHES);
+        }
+    }
+    totals.folders = folders.len() as u64;
+
+    let mut rows: Vec<LiveRow> = live
+        .into_iter()
+        .map(|((client, project), mut calls)| {
+            calls.sort_by_key(|e| e.ts);
+            LiveRow {
+                client: client.to_string(),
+                project: project.to_string(),
+                last_ts: calls.last().map_or(0, |e| e.ts),
+                last_ops: calls.last().map_or_else(Vec::new, |e| e.ops.clone()),
+                last_ms: calls.last().map_or(0, |e| e.ms),
+                calls: calls.len() as u64,
+                bars: calls[calls.len().saturating_sub(MAX_LIVE_BARS)..]
+                    .iter()
+                    .map(|e| [e.ts - live_from, e.ms])
+                    .collect(),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.last_ts
+            .cmp(&a.last_ts)
+            .then_with(|| a.client.cmp(&b.client))
+            .then_with(|| a.project.cmp(&b.project))
+    });
+
+    // The earliest of equal ten minutes wins.
+    let top = |count: fn(&(u64, u64)) -> u64, min: u64| {
+        tens.iter()
+            .map(|(slot, c)| TenMinutes {
+                from_ms: slot * TEN_MINUTES_MS,
+                n: count(c),
+            })
+            .rev()
+            .max_by_key(|t| t.n)
+            .filter(|t| t.n >= min)
+    };
+    Story {
+        moments: Moments {
+            rush: top(|c| c.0, RUSH_MIN_CALLS),
+            big_read: top(|c| c.1, READ_MIN_PAGES),
+        },
+        totals,
+        live: LiveRows {
+            from_ms: live_from,
+            to_ms: live_to,
+            ends_now,
+            rows,
+        },
+        catches: best
+            .into_iter()
+            .map(|(_, e)| Catch {
+                ts: e.ts,
+                client: e.client.clone(),
+                project: e.project.clone(),
+                ops: e.ops.clone(),
+                jobs: e.jobs,
+                produced_b: e.effective_raw_b,
+                sent_b: e.sent_b,
+            })
+            .collect(),
+        timeline,
     }
 }
 
@@ -2678,46 +3956,193 @@ fn build_buckets(
     buckets
 }
 
+/// Key with the largest total (ties go to the alphabetically first key).
+fn top_key<'a>(totals: &HashMap<&'a str, u64>) -> &'a str {
+    totals
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .map_or("", |(key, _)| *key)
+}
+
+/// Groups calls by the slowest command in each call. Keeps the top [`MAX_OP_ROWS`] by total time,
+/// by failed calls and by shortened output, so every ranking the dashboard offers is complete.
+fn build_op_rows(events: &[&MetricEvent]) -> Vec<OpRow> {
+    #[derive(Default)]
+    struct Acc<'a> {
+        row: OpRow,
+        durations: Vec<u64>,
+        clients: HashMap<&'a str, u64>,
+        projects: HashMap<&'a str, u64>,
+    }
+    let mut map: HashMap<&str, Acc<'_>> = HashMap::new();
+    for e in events {
+        let op = e
+            .slowest_op
+            .as_deref()
+            .or_else(|| e.ops.first().map(String::as_str))
+            .unwrap_or(e.tool.as_str());
+        let acc = map.entry(op).or_default();
+        acc.row.calls += 1;
+        acc.row.total_ms += e.ms;
+        acc.row.max_ms = acc.row.max_ms.max(e.ms);
+        acc.row.failed += u64::from(e.failed > 0);
+        acc.row.output_cut += u64::from(e.spilled || e.host_spill_risk);
+        acc.row.stopped += u64::from(is_stopped_by_limit(e));
+        acc.durations.push(e.ms);
+        *acc.clients.entry(e.client.as_str()).or_insert(0) += e.ms;
+        *acc.projects.entry(e.project.as_str()).or_insert(0) += e.ms;
+    }
+    let mut rows: Vec<OpRow> = map
+        .into_iter()
+        .map(|(op, mut acc)| {
+            let mid = acc.durations.len() / 2;
+            let (_, median, _) = acc.durations.select_nth_unstable(mid);
+            OpRow {
+                op: op.to_string(),
+                median_ms: *median,
+                client: top_key(&acc.clients).to_string(),
+                project: top_key(&acc.projects).to_string(),
+                ..acc.row
+            }
+        })
+        .collect();
+    let mut keep: HashSet<String> = HashSet::new();
+    let rankings: [fn(&OpRow) -> u64; 3] = [|r| r.failed, |r| r.output_cut, |r| r.total_ms];
+    for rank in rankings {
+        rows.sort_by(|a, b| {
+            rank(b)
+                .cmp(&rank(a))
+                .then_with(|| b.calls.cmp(&a.calls))
+                .then_with(|| a.op.cmp(&b.op))
+        });
+        keep.extend(
+            rows.iter()
+                .take(MAX_OP_ROWS)
+                .filter(|r| rank(r) > 0)
+                .map(|r| r.op.clone()),
+        );
+    }
+    // The last ranking leaves `rows` ordered by total time.
+    rows.retain(|r| keep.contains(&r.op));
+    rows
+}
+
+/// Longest run of failures inside [`LOOP_WINDOW_MS`] in a time-sorted list, with its last event.
+fn best_failure_streak<'a>(list: &[&'a MetricEvent]) -> (usize, &'a MetricEvent) {
+    let mut left = 0usize;
+    let mut best = (0usize, list[0]);
+    for right in 0..list.len() {
+        while list[right].ts.saturating_sub(list[left].ts) > LOOP_WINDOW_MS {
+            left += 1;
+        }
+        let streak = right - left + 1;
+        if streak >= best.0 {
+            best = (streak, list[right]);
+        }
+    }
+    best
+}
+
+/// Failed calls grouped by command signature, each group sorted by time.
+fn failures_by_sig<'a>(events: &[&'a MetricEvent]) -> HashMap<&'a str, Vec<&'a MetricEvent>> {
+    let mut groups: HashMap<&str, Vec<&MetricEvent>> = HashMap::new();
+    for e in events {
+        if e.failed > 0 && !e.op_sig.is_empty() {
+            groups.entry(e.op_sig.as_str()).or_default().push(e);
+        }
+    }
+    for list in groups.values_mut() {
+        list.sort_by_key(|e| e.ts);
+    }
+    groups
+}
+
+fn failure_loop_sigs<'a>(events: &[&'a MetricEvent]) -> HashSet<&'a str> {
+    failures_by_sig(events)
+        .into_iter()
+        .filter(|(_, list)| list.len() >= 3 && best_failure_streak(list).0 >= 3)
+        .map(|(sig, _)| sig)
+        .collect()
+}
+
+fn build_activity_lanes(
+    events: &[&MetricEvent],
+    buckets: &[TimeBucket],
+    loop_sigs: &HashSet<&str>,
+    alerts_since_ms: u64,
+) -> ActivityLanes {
+    let (Some(first), Some(last)) = (buckets.first(), buckets.last()) else {
+        return ActivityLanes::default();
+    };
+    // Two bars per hour for a day; a comparable bar count for longer spans.
+    let count = if buckets.len() == 24 { 48usize } else { 56 };
+    let start_ms = first.start_ms;
+    let span = last.end_ms.saturating_sub(start_ms).max(1);
+    let step_ms = span.div_ceil(count as u64).max(1);
+    let mut map: HashMap<&str, ActivityLane> = HashMap::new();
+    for e in events {
+        if e.ts < start_ms {
+            continue;
+        }
+        let idx = (((e.ts - start_ms) / step_ms) as usize).min(count - 1);
+        let lane = map
+            .entry(e.client.as_str())
+            .or_insert_with(|| ActivityLane {
+                id: e.client.clone(),
+                calls: vec![0; count],
+                failed: vec![0; count],
+                stuck: vec![0; count],
+            });
+        lane.calls[idx] += 1;
+        lane.failed[idx] += u32::from(e.failed > 0);
+        let in_loop = e.failed > 0 && loop_sigs.contains(e.op_sig.as_str());
+        lane.stuck[idx] += u32::from(e.ts > alerts_since_ms && (in_loop || is_stopped_by_limit(e)));
+    }
+    let mut lanes: Vec<ActivityLane> = map.into_values().collect();
+    lanes.sort_by(|a, b| a.id.cmp(&b.id));
+    ActivityLanes {
+        start_ms,
+        step_ms,
+        count,
+        lanes,
+    }
+}
+
+/// The key holding at least [`REPLACEABLE_DOMINANT_PCT`]% of `total`, if any (ties go to the
+/// alphabetically first key).
+fn dominant_key(counts: &HashMap<&str, u64>, total: u64) -> Option<String> {
+    counts
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .filter(|entry| *entry.1 * 100 >= total * REPLACEABLE_DOMINANT_PCT)
+        .map(|(key, _)| (*key).to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn detect_alerts(
     all_events: &[MetricEvent],
+    all_clients: Option<&HashSet<String>>,
     filtered: &[&MetricEvent],
     builtin_jobs: u64,
     external_jobs: u64,
     agents: &[AgentStatus],
     has_active_filter: bool,
     alerts_cleared: bool,
+    now_ms: u64,
 ) -> Vec<DiagnosticAlert> {
     let mut alerts = Vec::new();
 
     // 1. Failing command retry loops (>= 3 identical failing op_sig within 5 minutes),
     //    sorted most-recent first and capped so historical retries never drown out other alerts.
     const MAX_FAILURE_LOOP_ALERTS: usize = 5;
-    let mut fail_groups: HashMap<&str, Vec<&MetricEvent>> = HashMap::new();
-    for e in filtered {
-        if e.failed > 0 && !e.op_sig.is_empty() {
-            fail_groups.entry(&e.op_sig).or_default().push(e);
-        }
-    }
+    let fail_groups = failures_by_sig(filtered);
     let mut loop_candidates: Vec<(u64, usize, usize, String, DiagnosticAlert)> = Vec::new();
     let mut seen_loop_sigs: HashSet<String> = HashSet::new();
-    for (sig, mut list) in fail_groups {
+    for (sig, list) in fail_groups {
         if list.len() < 3 {
             continue;
         }
-        list.sort_by_key(|e| e.ts);
-        let mut left = 0usize;
-        let mut best_streak = 0usize;
-        let mut best_sample = list[0];
-        for right in 0..list.len() {
-            while list[right].ts.saturating_sub(list[left].ts) > LOOP_WINDOW_MS {
-                left += 1;
-            }
-            let streak = right - left + 1;
-            if streak >= best_streak {
-                best_streak = streak;
-                best_sample = list[right];
-            }
-        }
+        let (best_streak, best_sample) = best_failure_streak(&list);
         if best_streak >= 3 && seen_loop_sigs.insert(sig.to_string()) {
             let latest_ts = list.last().map(|e| e.ts).unwrap_or(best_sample.ts);
             let total = list.len();
@@ -2744,6 +4169,7 @@ fn detect_alerts(
             params.insert("client".to_string(), serde_json::json!(best_sample.client));
             params.insert("project".to_string(), serde_json::json!(best_sample.project));
             params.insert("sig".to_string(), serde_json::json!(sig_short));
+            params.insert("last_ts".to_string(), serde_json::json!(latest_ts));
             let client_disp = client_display_name(&best_sample.client);
             let detail = if total > best_streak {
                 format!(
@@ -2779,9 +4205,16 @@ fn detect_alerts(
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    for (_, _, _, _, alert) in loop_candidates.into_iter().take(MAX_FAILURE_LOOP_ALERTS) {
+    let loops_total = loop_candidates.len();
+    for (_, _, _, _, mut alert) in loop_candidates.into_iter().take(MAX_FAILURE_LOOP_ALERTS) {
+        alert
+            .params
+            .insert("loops_total".to_string(), serde_json::json!(loops_total));
         alerts.push(alert);
     }
+
+    // 1b. Calls ended by a time limit, one alert per agent and kind of limit.
+    alerts.extend(build_time_limit_alerts(filtered, now_ms));
 
     // 2. Host inline spill risks (>10,000 B for Antigravity; >16,384 B run cap for other hosts)
     let agy_risks: Vec<&MetricEvent> = filtered
@@ -2790,7 +4223,15 @@ fn detect_alerts(
         .filter(|e| e.host_spill_risk && e.client == "antigravity")
         .collect();
     if !agy_risks.is_empty() {
-        alerts.push(build_host_spill_alert(&agy_risks, true));
+        let mut alert = build_host_spill_alert(&agy_risks, true, now_ms);
+        let shortened = filtered
+            .iter()
+            .filter(|e| e.client == "antigravity" && e.spilled && !e.host_spill_risk)
+            .count();
+        alert
+            .params
+            .insert("shortened".to_string(), serde_json::json!(shortened));
+        alerts.push(alert);
     }
 
     let other_risks: Vec<&MetricEvent> = filtered
@@ -2799,57 +4240,107 @@ fn detect_alerts(
         .filter(|e| e.host_spill_risk && e.client != "antigravity")
         .collect();
     if !other_risks.is_empty() {
-        alerts.push(build_host_spill_alert(&other_risks, false));
+        alerts.push(build_host_spill_alert(&other_risks, false, now_ms));
     }
 
-    // 3. External fallback drag (>35% external spawns with >= 10 commands)
-    let total_mode = builtin_jobs + external_jobs;
-    if total_mode >= 10 && external_jobs * 100 / total_mode > 35 {
-        let mut ext_ops: HashMap<&str, u64> = HashMap::new();
-        for e in filtered {
-            if e.external > 0 {
-                let op = match e.slowest_op.as_deref() {
-                    Some(op) if !is_shell_preamble_op(op) && !is_in_process_builtin_op(op) => {
-                        Some(op)
-                    }
-                    // A batch's `ops` merge every job, so re-picking from them would charge the
-                    // slowest (in-process) job's time to a different job: leave it uncounted.
-                    _ if e.jobs > 1 => None,
-                    // Single command (incl. legacy records whose slowest_op is a preamble verb).
-                    slowest => select_primary_op_ref(&e.ops, true).or(slowest),
-                };
-                if let Some(op) = op {
-                    *ext_ops.entry(op).or_insert(0) += e.slowest_ms.max(1);
-                }
-            }
+    // 2b. Agents that often get a shortened result (Antigravity's is part of its alert above).
+    alerts.extend(build_output_cut_alerts(
+        filtered,
+        !agy_risks.is_empty(),
+        now_ms,
+    ));
+
+    // 3. External commands with a built-in equivalent (`curl` GET -> `fetch`, `where` -> `which`, ...).
+    //    Only record-time `ext.repl` counts matter: toolchains (cargo, git, python scripts, ...) never
+    //    fire it, and records written before `ext` existed carry no arguments to classify.
+    let total_jobs = builtin_jobs + external_jobs;
+    let mut repl_counts: HashMap<&str, u64> = HashMap::new();
+    let mut repl_clients: HashMap<&str, u64> = HashMap::new();
+    let mut repl_projects: HashMap<&str, u64> = HashMap::new();
+    let mut replaceable_total = 0u64;
+    for e in filtered {
+        let Some(ext) = e.ext.as_ref() else {
+            continue;
+        };
+        let event_total: u64 = ext.replaceable.values().map(|&n| u64::from(n)).sum();
+        if event_total == 0 {
+            continue;
         }
-        let top_ext = ext_ops
+        for (key, &n) in &ext.replaceable {
+            *repl_counts.entry(key.as_str()).or_insert(0) += u64::from(n);
+        }
+        *repl_clients.entry(e.client.as_str()).or_insert(0) += event_total;
+        *repl_projects.entry(e.project.as_str()).or_insert(0) += event_total;
+        replaceable_total += event_total;
+    }
+    if replaceable_total >= REPLACEABLE_MIN_RUNS
+        && replaceable_total * 100 >= total_jobs * REPLACEABLE_MIN_PCT
+    {
+        let mut ranked: Vec<(&str, &str, u64)> = repl_counts
             .into_iter()
-            .max_by_key(|(_, ms)| *ms)
-            .map(|(op, _)| op.to_string())
-            .unwrap_or_else(|| "external tools".to_string());
-        let ext_pct = (external_jobs * 100) / total_mode;
+            .map(|(key, n)| {
+                let (op, with) = key.split_once(':').unwrap_or((key, ""));
+                (op, with, n)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.0.cmp(b.0))
+                .then_with(|| a.1.cmp(b.1))
+        });
+        ranked.truncate(5);
+        let items_fmt = ranked
+            .iter()
+            .take(3)
+            .map(|(op, with, n)| format!("`{op}` ×{n} → `{with}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let items: Vec<serde_json::Value> = ranked
+            .iter()
+            .map(|(op, with, n)| serde_json::json!({ "op": op, "with": with, "n": n }))
+            .collect();
+        let (top_op, top_with) = ranked
+            .first()
+            .map(|(op, with, _)| (*op, *with))
+            .unwrap_or(("", ""));
+        // One command can chain several replaceable segments, so cap the share at 100%.
+        let repl_pct = (replaceable_total * 100)
+            .checked_div(total_jobs)
+            .unwrap_or(100)
+            .min(100);
+        let ext_pct = (external_jobs * 100).checked_div(total_jobs).unwrap_or(0);
         let mut params = serde_json::Map::new();
         params.insert("pct".to_string(), serde_json::json!(ext_pct));
         params.insert("external".to_string(), serde_json::json!(external_jobs));
-        params.insert("top_op".to_string(), serde_json::json!(top_ext));
+        params.insert("top_op".to_string(), serde_json::json!(top_op));
+        params.insert("top_with".to_string(), serde_json::json!(top_with));
+        params.insert("replaceable".to_string(), serde_json::json!(replaceable_total));
+        params.insert("replaceable_pct".to_string(), serde_json::json!(repl_pct));
+        params.insert("items".to_string(), serde_json::json!(items));
+        params.insert("items_fmt".to_string(), serde_json::json!(items_fmt));
         alerts.push(DiagnosticAlert {
-            severity: "warn",
+            severity: if replaceable_total * 100 >= total_jobs * REPLACEABLE_WARN_PCT {
+                "warn"
+            } else {
+                "info"
+            },
             kind: "external_drag",
-            title: format!("High external process ratio ({ext_pct}%)"),
+            title: format!("{replaceable_total} external runs have built-in equivalents"),
             detail: format!(
-                "{} external spawns (heaviest: `{top_ext}`). Swap simple searches/reads to built-ins (`rg`, `fd`, `awk`, `jq`, `slice`) where possible.",
-                external_jobs
+                "{items_fmt}. Steer the agent to the built-ins to skip these process spawns ({repl_pct}% of all commands)."
             ),
-            client: None,
-            project: None,
+            client: dominant_key(&repl_clients, replaceable_total),
+            project: dominant_key(&repl_projects, replaceable_total),
             params,
         });
     }
 
     // 4. Configured-but-idle agents (never observed in history, unless user cleared alerts)
     if !has_active_filter && !alerts_cleared {
-        let seen_clients: HashSet<&str> = all_events.iter().map(|e| e.client.as_str()).collect();
+        let seen_clients: HashSet<&str> = match all_clients {
+            Some(set) => set.iter().map(String::as_str).collect(),
+            None => all_events.iter().map(|e| e.client.as_str()).collect(),
+        };
         for a in agents {
             if a.configured && !seen_clients.contains(a.id) {
                 let mut params = serde_json::Map::new();
@@ -2870,19 +4361,160 @@ fn detect_alerts(
     alerts
 }
 
+/// Decimal units, as on the dashboard.
 pub fn fmt_bytes(b: u64) -> String {
-    if b < 1_024 {
+    let v = b as f64;
+    if b < 1_000 {
         format!("{b} B")
-    } else if b < 1_024 * 1_024 {
-        format!("{:.1} KB", b as f64 / 1_024.0)
-    } else if b < 1_024 * 1_024 * 1_024 {
-        format!("{:.2} MB", b as f64 / (1_024.0 * 1_024.0))
+    } else if b < 1_000_000 {
+        format!("{:.1} KB", v / 1e3)
+    } else if b < 1_000_000_000 {
+        format!("{:.1} MB", v / 1e6)
     } else {
-        format!("{:.2} GB", b as f64 / (1_024.0 * 1_024.0 * 1_024.0))
+        format!("{:.2} GB", v / 1e9)
     }
 }
 
-fn build_host_spill_alert(risks: &[&MetricEvent], is_antigravity: bool) -> DiagnosticAlert {
+fn is_recent(e: &MetricEvent, now_ms: u64) -> bool {
+    now_ms.saturating_sub(e.ts) < RECENT_MS
+}
+
+fn build_time_limit_alerts(filtered: &[&MetricEvent], now_ms: u64) -> Vec<DiagnosticAlert> {
+    #[derive(Default)]
+    struct Acc<'a> {
+        count: u64,
+        recent: u64,
+        total_ms: u64,
+        max_ms: u64,
+        last_ts: u64,
+        projects: HashMap<&'a str, u64>,
+        ops: HashMap<&'a str, u64>,
+    }
+    let mut groups: BTreeMap<(&str, bool), Acc<'_>> = BTreeMap::new();
+    for e in filtered.iter().filter(|e| is_stopped_by_limit(e)) {
+        let acc = groups
+            .entry((e.client.as_str(), hit_antigravity_limit(e)))
+            .or_default();
+        acc.count += 1;
+        acc.recent += u64::from(is_recent(e, now_ms));
+        acc.total_ms += e.ms;
+        acc.max_ms = acc.max_ms.max(e.ms);
+        acc.last_ts = acc.last_ts.max(e.ts);
+        *acc.projects.entry(e.project.as_str()).or_insert(0) += 1;
+        let op = e.slowest_op.as_deref().unwrap_or(e.tool.as_str());
+        *acc.ops.entry(op).or_insert(0) += 1;
+    }
+    groups
+        .into_iter()
+        .map(|((client, host_limit), acc)| {
+            let name = client_display_name(client);
+            let (project, op) = (top_key(&acc.projects), top_key(&acc.ops));
+            let mut params = serde_json::Map::new();
+            params.insert("count".to_string(), serde_json::json!(acc.count));
+            params.insert("recent".to_string(), serde_json::json!(acc.recent));
+            params.insert("host_limit".to_string(), serde_json::json!(host_limit));
+            params.insert("client".to_string(), serde_json::json!(client));
+            params.insert("project".to_string(), serde_json::json!(project));
+            params.insert("projects".to_string(), serde_json::json!(acc.projects.len()));
+            params.insert("top_op".to_string(), serde_json::json!(op));
+            params.insert("max_ms".to_string(), serde_json::json!(acc.max_ms));
+            params.insert("total_ms".to_string(), serde_json::json!(acc.total_ms));
+            params.insert("last_ts".to_string(), serde_json::json!(acc.last_ts));
+            let (title, detail) = if host_limit {
+                (
+                    format!("Antigravity 3-minute limit reached ({}x)", acc.count),
+                    format!(
+                        "Antigravity stops waiting after 3 minutes and the result is lost (mostly `{op}` in {project}). Start long work with `session` and read it later."
+                    ),
+                )
+            } else {
+                (
+                    format!("{name} calls stopped by a timeout ({}x)", acc.count),
+                    format!(
+                        "Mostly `{op}` in {project}. Pass a longer `timeout_ms`, or start long work with `session` and read it later."
+                    ),
+                )
+            };
+            DiagnosticAlert {
+                severity: "error",
+                kind: "time_limit",
+                title,
+                detail,
+                client: Some(client.to_string()),
+                project: Some(project.to_string()),
+                params,
+            }
+        })
+        .collect()
+}
+
+fn build_output_cut_alerts(
+    filtered: &[&MetricEvent],
+    skip_antigravity: bool,
+    now_ms: u64,
+) -> Vec<DiagnosticAlert> {
+    #[derive(Default)]
+    struct Acc<'a> {
+        calls: u64,
+        cut: u64,
+        recent: u64,
+        last_ts: u64,
+        projects: HashMap<&'a str, u64>,
+        ops: HashMap<&'a str, u64>,
+    }
+    let mut groups: BTreeMap<&str, Acc<'_>> = BTreeMap::new();
+    for e in filtered {
+        if skip_antigravity && e.client == "antigravity" {
+            continue;
+        }
+        let acc = groups.entry(e.client.as_str()).or_default();
+        acc.calls += 1;
+        if e.spilled {
+            acc.cut += 1;
+            acc.recent += u64::from(is_recent(e, now_ms));
+            acc.last_ts = acc.last_ts.max(e.ts);
+            *acc.projects.entry(e.project.as_str()).or_insert(0) += 1;
+            let op = e.slowest_op.as_deref().unwrap_or(e.tool.as_str());
+            *acc.ops.entry(op).or_insert(0) += 1;
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, acc)| {
+            acc.cut >= OUTPUT_CUT_MIN_CALLS && acc.cut * 100 >= acc.calls * OUTPUT_CUT_MIN_PCT
+        })
+        .map(|(client, acc)| {
+            let name = client_display_name(client);
+            let (project, op) = (top_key(&acc.projects), top_key(&acc.ops));
+            let pct = acc.cut * 100 / acc.calls.max(1);
+            let mut params = serde_json::Map::new();
+            params.insert("count".to_string(), serde_json::json!(acc.cut));
+            params.insert("recent".to_string(), serde_json::json!(acc.recent));
+            params.insert("pct".to_string(), serde_json::json!(pct));
+            params.insert("client".to_string(), serde_json::json!(client));
+            params.insert("project".to_string(), serde_json::json!(project));
+            params.insert("top_op".to_string(), serde_json::json!(op));
+            params.insert("last_ts".to_string(), serde_json::json!(acc.last_ts));
+            DiagnosticAlert {
+                severity: "warn",
+                kind: "output_cut",
+                title: format!("{name} got trimmed output in {pct}% of calls ({}x)", acc.cut),
+                detail: format!(
+                    "Mostly `{op}` in {project}. The full text is in a file named in each result. Narrow it with `rg`, `slice` or `outline`."
+                ),
+                client: Some(client.to_string()),
+                project: Some(project.to_string()),
+                params,
+            }
+        })
+        .collect()
+}
+
+fn build_host_spill_alert(
+    risks: &[&MetricEvent],
+    is_antigravity: bool,
+    now_ms: u64,
+) -> DiagnosticAlert {
     let sample = risks.iter().copied().max_by_key(|e| e.sent_b).unwrap();
     let count = risks.len();
     let mut op_stats: HashMap<&str, (u64, u64)> = HashMap::new();
@@ -2954,8 +4586,12 @@ fn build_host_spill_alert(risks: &[&MetricEvent], is_antigravity: bool) -> Diagn
 
     let mut params = serde_json::Map::new();
     params.insert("count".to_string(), serde_json::json!(count));
+    let recent = risks.iter().filter(|e| is_recent(e, now_ms)).count();
+    params.insert("recent".to_string(), serde_json::json!(recent));
     params.insert("max_bytes".to_string(), serde_json::json!(sample.sent_b));
     params.insert("max_fmt".to_string(), serde_json::json!(max_fmt));
+    let last_ts = risks.iter().map(|e| e.ts).max().unwrap_or(0);
+    params.insert("last_ts".to_string(), serde_json::json!(last_ts));
     params.insert("cutoff_bytes".to_string(), serde_json::json!(cutoff_bytes));
     params.insert("antigravity".to_string(), serde_json::json!(is_antigravity));
     params.insert("project".to_string(), serde_json::json!(sample.project));
@@ -3024,7 +4660,7 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
     } else {
         let t = &snap.totals;
         out.push_str(&format!(
-            "Context Trimmed [MEASURED]:  {} -> {} ({:.1}x smaller; {} saved, ~{} tok)\n",
+            "Context Trimmed [MEASURED]:  {} -> {} ({:.1}x smaller; {} saved, ~{} est. tok)\n",
             fmt_bytes(t.effective_raw_b),
             fmt_bytes(t.sent_b),
             t.compression_ratio,
@@ -3045,27 +4681,26 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
             t.web_hits,
             t.web_cached
         ));
-        if t.reaped_helpers > 0 || t.spills > 0 || t.host_spill_risks > 0 || t.failed_jobs > 0 {
+        if t.reaped_helpers > 0
+            || t.spills > 0
+            || t.host_spill_risks > 0
+            || t.failed_jobs > 0
+            || t.cancelled > 0
+        {
             out.push_str(&format!(
-                "Safety & Health [MEASURED]:  {} failed · {} reaped orphans · {} fastsh spills · {} oversized payloads\n",
-                t.failed_jobs, t.reaped_helpers, t.spills, t.host_spill_risks
+                "Safety & Health [MEASURED]:  {} failed · {} cancelled · {} reaped orphans · {} fastsh spills · {} oversized payloads\n",
+                t.failed_jobs, t.cancelled, t.reaped_helpers, t.spills, t.host_spill_risks
             ));
         }
 
-        // Honest ESTIMATE line from the snapshot's canonical savings_estimate (matches `fastsh ui`)
-        let cfg = &snap.savings_config;
+        // The same dollars as the `fastsh ui` first screen.
         let est = &snap.savings_estimate;
-        let est_mins = est.time_sec / 60.0;
-        let blended_suffix = if est.blended { " blended" } else { "" };
-        let range_suffix = if est.high_usd > est.low_usd {
-            format!(", range ${:.2}-${:.2}", est.low_usd, est.high_usd)
-        } else {
-            String::new()
-        };
-        out.push_str(&format!(
-            "Savings         [ESTIMATED]: ~{:.1}m agent wait saved · ~${:.2} input-token spend ({} @ ${:.2}/M{}, {:.0}ms/spawn, {:.1}s/turn, {:.0}K tok/turn{})\n",
-            est_mins, est.money_usd, est.preset_label, est.rate_per_m, blended_suffix, cfg.spawn_ms, cfg.turn_s, cfg.turn_k_tokens, range_suffix
-        ));
+        if est.usd > 0.0 {
+            out.push_str(&format!(
+                "Saved           [ESTIMATED]: about ${:.2} (${:.2} output not read + ${:.2} steps joined), compared with the agents reading the full output, one command at a time · prices of {}\n",
+                est.usd, est.output_usd, est.steps_usd, est.prices_checked
+            ));
+        }
     }
 
     if !snap.by_client.is_empty() {
@@ -3245,8 +4880,8 @@ mod tests {
 
         // Fail twice inside different batches + once in `run` with the exact same failing sub-command!
         let batch_jobs_1 = vec![
-            BatchJob { id: None, cmd: "echo ok".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![] },
-            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![] },
+            BatchJob { id: None, cmd: "echo ok".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let mut e1 = build_batch_event(
             "antigravity",
@@ -3258,8 +4893,8 @@ mod tests {
         e1.ts = base_ts;
 
         let batch_jobs_2 = vec![
-            BatchJob { id: None, cmd: "git status".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![] },
-            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![] },
+            BatchJob { id: None, cmd: "git status".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let mut e2 = build_batch_event(
             "antigravity",
@@ -3586,8 +5221,8 @@ mod tests {
 
         // Mixed batch where sent_b > web_raw_b still attributes proportional web_trimmed_b
         let mixed_jobs = vec![
-            BatchJob { id: None, cmd: "fetch https://example.com".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![] },
-            BatchJob { id: None, cmd: "rg foo".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![] },
+            BatchJob { id: None, cmd: "fetch https://example.com".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "rg foo".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let mixed_web_out = mk_run_out(&"w".repeat(1_000), false, 0, 10_000, 0);
         let mixed_rg_out = mk_run_out(&"s".repeat(10_000), false, 0, 0, 0);
@@ -3657,7 +5292,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_savings_config_and_structured_alert_params_work_across_cli_and_ui() {
+    fn savings_and_structured_alert_params_work_across_cli_and_ui() {
         let now = 2_000_000_000_000u64;
         let out = mk_run_out("ok\n", false, 0, 0, 0);
         let fmt = FormattedOutput {
@@ -3678,72 +5313,192 @@ mod tests {
             default_preset: Some("chatgpt"),
         };
         let snap = aggregate(&[ev1], TimeWindow::H24, None, None, vec![idle_agent], now);
-        assert_eq!(snap.savings_config, DEFAULT_SAVINGS_CONFIG);
-        assert_eq!(snap.totals.est_tokens_saved, 1_152); // 3800 shell bytes / 3.3
+        assert_eq!(snap.totals.est_tokens_saved, 950); // 3,800 bytes / 4
+        // 950 tokens at $3.23 per million are less than half a cent.
+        // 2 steps x 217,000 tokens x $0.162 per million = $0.0703.
         let est = &snap.savings_estimate;
-        assert_eq!(est.preset_label, "Claude");
-        assert!((est.rate_per_m - 3.0).abs() < 1e-9);
-        assert!(!est.blended);
-        assert_eq!(est.trimmed_tokens, 1_152);
-        assert_eq!(est.turn_tokens, 20_000);
-        assert_eq!(est.total_tokens, 21_152);
-        assert!((est.time_sec - 5.3).abs() < 1e-9); // 2 * 2.5 + 1 * 0.3
+        assert_eq!((est.output_usd, est.steps_usd, est.usd), (0.0, 0.07, 0.07));
 
         let cli = format_stats_cli(&snap);
-        assert!(cli.contains("Claude @ $3.00/M, 300ms/spawn, 2.5s/turn, 10K tok/turn"), "cli:\n{cli}");
-        assert!(cli.contains("~$0.06"), "cli:\n{cli}");
+        assert!(
+            cli.contains("about $0.07 ($0.00 output not read + $0.07 steps joined)"),
+            "cli:\n{cli}"
+        );
+        assert!(cli.contains(PRICES_CHECKED), "cli:\n{cli}");
 
         let idle_alert = snap.alerts.iter().find(|a| a.kind == "configured_idle").unwrap();
         assert_eq!(idle_alert.params.get("name").and_then(|v| v.as_str()), Some("Codex CLI"));
     }
 
     #[test]
-    fn blended_estimate_weights_client_rates_and_brackets_unmapped_tokens() {
-        let cfg = DEFAULT_SAVINGS_CONFIG;
-        let totals = MeasuredTotals {
-            shell_trimmed_b: 9_900,
-            web_trimmed_b: 4_200,
-            turns_avoided: 1,
-            builtin_jobs: 1,
-            ..Default::default()
-        };
-        let row = |id: &str, shell: u64, web: u64, turns: u64| ClientRow {
+    fn savings_price_every_agent_once_and_add_up() {
+        let row = |id: &str, preset_id, kept: u64, steps: u64| ClientRow {
             id: id.into(),
-            preset_id: match id {
-                "claude-code" => Some("claude"),
-                "antigravity" => Some("gemini"),
-                _ => None,
-            },
-            shell_trimmed_b: shell,
-            web_trimmed_b: web,
-            turns_avoided: turns,
+            preset_id,
+            events: 1,
+            bytes_saved: kept,
+            turns_avoided: steps,
             ..Default::default()
         };
-        let clients = vec![
-            row("claude-code", 3_300, 4_200, 0), // 2000 tok @ $3.00
-            row("antigravity", 3_300, 0, 1),     // 11000 tok @ $1.25
-            row("cursor", 3_300, 0, 0),          // 1000 tok @ $1.25 fallback
-        ];
-        let est = cfg.estimate_for(&totals, &[], &clients, None);
+        let est = estimate_savings(&[
+            row("claude-code", Some("claude"), 4_000_000, 2),
+            row("antigravity", Some("gemini"), 2_000_000, 10),
+            row("codex", Some("chatgpt"), 1_000_000, 1),
+            row("cursor", None, 400_000, 0),
+            row("cli", None, 8_000_000, 50),
+        ]);
+        let got: Vec<_> = est
+            .agents
+            .iter()
+            .map(|a| (a.id.as_str(), a.kept_tokens, a.output_usd, a.steps_usd, a.usd))
+            .collect();
         assert_eq!(
-            (est.shell_tokens, est.web_tokens, est.trimmed_tokens, est.turn_tokens, est.total_tokens),
-            (3_000, 1_000, 4_000, 10_000, 14_000)
+            got,
+            [
+                // 1,000,000 x $3.23/M; 2 x 217,000 x $0.162/M = 0.0703
+                ("claude-code", 1_000_000, 3.23, 0.07, 3.30),
+                // 250,000 x $8/M; 1 x 114,000 x $0.40/M = 0.0456
+                ("codex", 250_000, 2.00, 0.05, 2.05),
+                // 500,000 x $2.82/M; 10 x 250,000 x $0.141/M = 0.3525
+                ("antigravity", 500_000, 1.41, 0.35, 1.76),
+                // Model not known: 100,000 at the middle price of $3.23/M = 0.323
+                ("cursor", 100_000, 0.32, 0.0, 0.32),
+            ]
         );
-        assert!((est.rate_per_m - 1.5).abs() < 1e-9);
-        assert!((est.money_usd - 0.021).abs() < 1e-9);
-        assert_eq!(est.preset_label, "Mixed");
-        assert!(est.blended);
-        assert!((est.mapped_share - (13.0 / 14.0)).abs() < 1e-9);
-        assert!((est.low_usd - 0.021).abs() < 1e-9);
-        assert!((est.high_usd - 0.02275).abs() < 1e-9);
-        assert!((est.time_sec - 2.8).abs() < 1e-9);
+        assert_eq!((est.output_usd, est.steps_usd, est.usd), (6.96, 0.47, 7.43));
+        let known: Vec<bool> = est.agents.iter().map(|a| a.price_known).collect();
+        assert_eq!(known, [true, true, true, false]);
 
-        let zero = cfg.estimate_for(&MeasuredTotals::default(), &[], &[], None);
-        assert_eq!((zero.total_tokens, zero.preset_label, zero.blended), (0, "Gemini", false));
-        let custom = cfg.estimate_for(&MeasuredTotals { shell_trimmed_b: 3_300, ..Default::default() }, &[], &[], Some(2.0));
-        assert_eq!((custom.preset_label, custom.blended), ("Custom", false));
-        assert!((custom.money_usd - 0.002).abs() < 1e-9);
-        assert!((custom.low_usd - custom.high_usd).abs() < 1e-9);
+        let none = estimate_savings(&[]);
+        assert_eq!((none.usd, none.agents.len()), (0.0, 0));
+    }
+
+    #[test]
+    fn first_screen_numbers_count_agents_only_and_follow_the_filters() {
+        let hour = 3_600_000u64;
+        let now = 500_000 * hour; // a full hour, so ten-minute slots are easy to count
+        let call = |client: &str, project: &str, ago: u64, raw: u64, sent: u64| {
+            let mut ev = make_dated_event(now - ago, client, project);
+            ev.jobs = 2;
+            ev.builtin = 2;
+            ev.effective_raw_b = raw;
+            ev.web_raw_b = 0;
+            ev.sent_b = sent;
+            ev.web_hits = 0;
+            ev.ms = 700;
+            ev
+        };
+        let mut events = vec![
+            call("codex", "alpha", 5 * hour, 500_000, 10_000),
+            call("codex", "alpha", 2 * hour, 9_999, 0), // one byte short of a catch
+            call("cli", "alpha", 2 * hour, 9_000_000, 0),
+            call("codex", "beta", hour, 100, 300), // sent more than produced: nothing kept
+            call("cursor", "beta", hour + 1, 100, 100), // just outside the last hour
+        ];
+        events[0].web_hits = 5;
+        for i in 0..10 {
+            events.push(call("cursor", "beta", 600_000 - i * 1_000, 100, 100));
+        }
+        let snap = aggregate(&events, TimeWindow::H24, None, None, vec![], now);
+        assert_eq!(
+            snap.agent_totals,
+            AgentTotals {
+                calls: 14,
+                commands: 28,
+                produced_b: 511_199,
+                kept_b: 499_999,
+                sent_b: 11_400,
+                builtin: 28,
+                web_pages: 5,
+                folders: 2,
+            }
+        );
+        assert_eq!(snap.catches.len(), 1);
+        assert_eq!(
+            (snap.catches[0].produced_b, snap.catches[0].sent_b),
+            (500_000, 10_000)
+        );
+        let rows: Vec<_> = snap
+            .live
+            .rows
+            .iter()
+            .map(|r| (r.client.as_str(), r.project.as_str(), r.calls, r.bars[0]))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("cursor", "beta", 10, [hour - 600_000, 700]),
+                ("codex", "beta", 1, [0, 700]),
+            ]
+        );
+        assert_eq!(
+            snap.moments.rush,
+            Some(TenMinutes {
+                from_ms: now - 600_000,
+                n: 10
+            })
+        );
+        assert_eq!(
+            snap.moments.big_read,
+            Some(TenMinutes {
+                from_ms: now - 5 * hour,
+                n: 5
+            })
+        );
+        assert_eq!(snap.timeline.step_ms, 600_000);
+        assert_eq!(snap.timeline.commands.iter().sum::<u64>(), 28);
+        assert_eq!(snap.timeline.kept_b.iter().sum::<u64>(), 499_999);
+
+        let codex = aggregate(&events, TimeWindow::H24, Some("codex"), Some("alpha"), vec![], now);
+        assert_eq!(codex.agent_totals.calls, 2);
+        assert!(codex.moments.rush.is_none());
+        // Nothing in the last hour: the hour up to its last call, two hours ago.
+        assert!(!codex.live.ends_now);
+        assert_eq!(codex.live.to_ms, now - 2 * hour);
+        assert_eq!(codex.live.rows.len(), 1);
+        assert_eq!(codex.live.rows[0].bars, [[hour, 700]]);
+        assert_eq!(codex.live.rows[0].last_ms, 700);
+        assert_eq!(codex.savings_estimate.agents.len(), 1);
+        // Terminal calls show their own numbers when asked for, and never dollars.
+        let terminal = aggregate(&events, TimeWindow::H24, Some("cli"), None, vec![], now);
+        assert_eq!(terminal.agent_totals.kept_b, 9_000_000);
+        assert_eq!(terminal.savings_estimate.usd, 0.0);
+        // Nobody at all.
+        let past = aggregate_with_date_range(
+            &events,
+            TimeWindow::H24,
+            DateRange::new(None, Some(NaiveDate::parse("2020-01-01").unwrap())).unwrap(),
+            None,
+            None,
+            vec![],
+            now,
+            0,
+        );
+        assert!(!past.live.ends_now && past.live.rows.is_empty());
+    }
+
+    #[test]
+    fn aggregate_splits_web_and_shell_per_client_and_computes_snapshot_estimate() {
+        let now = 2_000_000_000_000u64;
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 4_200,
+            sent_bytes: 0,
+            spilled: false,
+        };
+        let mut ev = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
+        ev.ts = now - 10_000;
+        ev.web_raw_b = 4_200;
+        ev.effective_raw_b = 4_200;
+        let snap = aggregate(&[ev], TimeWindow::H24, None, None, vec![], now);
+        let row = snap.by_client.iter().find(|c| c.id == "claude-code").unwrap();
+        assert_eq!(row.web_trimmed_b, 4_200);
+        assert_eq!(row.shell_trimmed_b, 0);
+        assert_eq!(row.preset_id, Some("claude"));
+        // Web text is priced like any other output: 4,200 bytes / 4.
+        assert_eq!(snap.savings_estimate.agents[0].kept_tokens, 1_050);
+        assert_eq!(snap.savings_estimate.agents[0].input_per_m, 3.23);
     }
 
     #[test]
@@ -4185,9 +5940,16 @@ mod tests {
             spilled: false,
         };
         let mut events = Vec::new();
-        // 10 external failing/large events before clear -> triggers failure_loop, host_spill_risk, external_drag
+        // 10 external failing/large replaceable events before clear -> triggers failure_loop, host_spill_risk, external_drag
         for i in 0..10u64 {
-            let mut ev = build_run_event("antigravity", "run", "cargo check", Some("F:\\r\\alpha"), &fail_out, &big_fmt);
+            let mut ev = build_run_event(
+                "antigravity",
+                "run",
+                "curl -s https://example.com/status",
+                Some("F:\\r\\alpha"),
+                &fail_out,
+                &big_fmt,
+            );
             ev.ts = now - 60_000 + i * 1_000;
             events.push(ev);
         }
@@ -4249,6 +6011,8 @@ mod tests {
         assert!(after_new.alerts.iter().any(|a| a.kind == "failure_loop"));
         assert!(after_new.alerts.iter().any(|a| a.kind == "host_spill_risk"));
         assert!(!after_new.alerts.iter().any(|a| a.kind == "configured_idle"));
+        // Toolchain runs after the clear never re-arm the built-in replacement alert.
+        assert!(!after_new.alerts.iter().any(|a| a.kind == "external_drag"));
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(&marker);
@@ -4338,6 +6102,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: None,
@@ -4346,6 +6111,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let batch_ev = build_batch_event(
@@ -4400,18 +6166,12 @@ mod tests {
 
         let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
 
-        let ext_alert = snap
-            .alerts
-            .iter()
-            .find(|a| a.kind == "external_drag")
-            .expect("expected external_drag alert");
-        assert_eq!(
-            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
-            Some("cargo"),
-            "detail: {}",
-            ext_alert.detail
+        // 100% external toolchain work (cargo) has no built-in equivalent: no external_drag alert.
+        assert!(
+            !snap.alerts.iter().any(|a| a.kind == "external_drag"),
+            "alerts: {:?}",
+            snap.alerts
         );
-        assert!(!ext_alert.detail.contains("`export`"), "detail: {}", ext_alert.detail);
 
         let spill_alert = snap
             .alerts
@@ -4572,7 +6332,7 @@ mod tests {
     }
 
     #[test]
-    fn external_drag_does_not_charge_batch_in_process_time_to_another_job() {
+    fn external_drag_counts_replaceable_batch_jobs_individually() {
         let now = 1_700_000_300_000u64;
         let fmt = FormattedOutput {
             text: "ok".into(),
@@ -4587,55 +6347,390 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         };
-
-        let mut events = Vec::new();
-        for i in 0..10u64 {
-            let mut slow_builtin = mk_run_out("hit", false, 0, 0, 0);
-            slow_builtin.elapsed_ms = 900;
-            let mut fast_external = mk_run_out("clean", true, 0, 0, 0);
-            fast_external.elapsed_ms = 10;
+        let mk_batch = |ts: u64| {
             let mut ev = build_batch_event(
                 "antigravity",
                 "batch",
-                &[job("rg needle src"), job("git status")],
+                &[
+                    job("curl -s https://example.com/a"),
+                    job("curl -fsSL https://example.com/b -o b.json"),
+                    job("rg needle src"),
+                ],
                 &BatchOutput {
-                    results: vec![Ok(slow_builtin), Ok(fast_external)],
-                    total_elapsed_ms: 900,
+                    results: vec![
+                        Ok(mk_run_out("a", true, 0, 0, 0)),
+                        Ok(mk_run_out("b", true, 0, 0, 0)),
+                        Ok(mk_run_out("hit", false, 0, 0, 0)),
+                    ],
+                    total_elapsed_ms: 40,
                 },
                 &fmt,
             );
-            ev.ts = now - 60_000 + i * 1_000;
-            assert_eq!(ev.slowest_op.as_deref(), Some("rg"));
-            events.push(ev);
-        }
-        for i in 0..2u64 {
-            let mut out = mk_run_out("ok", true, 0, 0, 0);
-            out.elapsed_ms = 50;
-            let mut ev = build_run_event(
-                "antigravity",
-                "run",
-                "export CI=1 && cargo test",
-                Some("F:\\r\\alpha"),
-                &out,
-                &fmt,
-            );
-            ev.ts = now - 5_000 + i * 1_000;
-            events.push(ev);
-        }
+            ev.ts = ts;
+            ev
+        };
 
+        let first = mk_batch(now - 60_000);
+        assert_eq!(
+            first.ext.as_ref().and_then(|x| x.replaceable.get("curl:fetch")),
+            Some(&2)
+        );
+
+        // 4 batches = 8 replaceable runs: below the 10-run floor.
+        let mut events: Vec<MetricEvent> = (0..4u64).map(|i| mk_batch(now - 60_000 + i * 1_000)).collect();
+        let quiet = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
+        assert!(!quiet.alerts.iter().any(|a| a.kind == "external_drag"));
+
+        // A 5th batch reaches 10 of 15 jobs (66%) -> warn, named after the dominant client.
+        events.push(mk_batch(now - 1_000));
         let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
-        let ext_alert = snap
+        let alert = snap
             .alerts
             .iter()
             .find(|a| a.kind == "external_drag")
             .expect("expected external_drag alert");
-        assert_eq!(
-            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
-            Some("cargo"),
-            "detail: {}",
-            ext_alert.detail
+        assert_eq!(alert.severity, "warn");
+        assert_eq!(alert.client.as_deref(), Some("antigravity"));
+        assert!(alert.project.is_some());
+        assert_eq!(alert.params["replaceable"].as_u64(), Some(10));
+        assert_eq!(alert.params["replaceable_pct"].as_u64(), Some(66));
+        assert_eq!(alert.params["external"].as_u64(), Some(10));
+        assert_eq!(alert.params["top_op"].as_str(), Some("curl"));
+        assert_eq!(alert.params["top_with"].as_str(), Some("fetch"));
+        assert_eq!(alert.params["items_fmt"].as_str(), Some("`curl` ×10 → `fetch`"));
+        assert_eq!(alert.params["items"][0]["n"].as_u64(), Some(10));
+        assert_eq!(alert.title, "10 external runs have built-in equivalents");
+        assert!(alert.detail.starts_with("`curl` ×10 → `fetch`."), "{}", alert.detail);
+    }
+
+    #[test]
+    fn replaceable_invocations_map_only_exact_builtin_equivalents() {
+        let repl = replaceable_invocations;
+        let one = |cmd: &str, key: &str| {
+            assert_eq!(repl(cmd), vec![key.to_string()], "cmd: {cmd}");
+        };
+        // curl / wget plain GETs -> fetch
+        one("curl -fsSL https://example.com/install.txt", "curl:fetch");
+        one("powershell -Command \"Get-Command git\"", "powershell:which");
+        one("pwsh -NoProfile -Command \"gcm python\"", "pwsh:which");
+        one("pwsh -Command \"gcm -Name node.exe | Select-Object Source\"", "pwsh:which");
+        one("pwsh -Command \"Get-Command git -ErrorAction SilentlyContinue\"", "pwsh:which");
+        one("powershell -Command \"Invoke-WebRequest https://example.com\"", "powershell:fetch");
+        one("powershell -Command \"iwr -Uri https://example.com -UseBasicParsing\"", "powershell:fetch");
+        one("pwsh -Command \"irm -Method GET https://api.example.com/data\"", "pwsh:fetch");
+        one("curl -s -o out.json https://api.example.com/v1/items", "curl:fetch");
+        one("curl --max-time 10 --retry=2 https://example.com", "curl:fetch");
+        one("curl -s https://example.com/data.json | jq .name", "curl:fetch");
+        one("curl http://127.0.0.1:3000/health", "curl:fetch");
+        one("curl http://localhost:8080/ 2>/dev/null", "curl:fetch");
+        one("timeout 30 curl -s https://example.com", "curl:fetch");
+        one("C:/tools/curl.exe -s https://example.com", "curl:fetch");
+        one("wget -qO- https://example.com/a.txt", "wget:fetch");
+        one("wget -q -O page.html https://example.com", "wget:fetch");
+        // where / findstr
+        one("where cargo", "where:which");
+        one("where /R . *.rs", "where:fd");
+        one("where /Q cargo", "where:which");
+        one("command -v cargo && where cargo", "where:which");
+        one("findstr /S /I todo *.rs", "findstr:rg");
+        one("echo hi | findstr /C:\"hello world\"", "findstr:rg");
+        one("findstr -i todo notes.txt", "findstr:rg");
+        one("curl -s https://example.com </dev/null", "curl:fetch");
+        one("command -p cargo build && where cargo", "where:which");
+        // read-only PowerShell one-liners
+        one("powershell -NoProfile -Command \"Get-Content a.txt | Select-String foo\"", "powershell:rg");
+        one("pwsh -c \"Get-Content a.json | ConvertFrom-Json\"", "pwsh:jq");
+        one("powershell -ExecutionPolicy Bypass -Command \"Get-ChildItem -Recurse\"", "powershell:fd");
+        one("powershell \"Get-Content a.txt\"", "powershell:cat");
+        // python json one-liners
+        one("python -m json.tool a.json", "python:jq");
+        one("python -m json.tool --indent 2 --sort-keys a.json", "python:jq");
+        one("python -c \"from json import loads; print(loads('{}'))\"", "python:jq");
+        one(
+            "python -c \"import json,sys; print(json.load(sys.stdin)['a'])\" < a.json",
+            "python:jq",
         );
+
+        for cmd in [
+            "curl -X POST https://example.com/api",
+            "curl -d a=1 https://example.com/api",
+            "curl -H 'Authorization: Bearer x' https://example.com/api",
+            "curl -u user:pw https://example.com",
+            "curl -F f=@a.txt https://example.com/up",
+            "curl --json '{}' https://example.com/api",
+            "curl -I https://example.com",
+            "curl -k https://example.com",
+            "curl -w '%{http_code}' https://example.com",
+            "curl http://192.168.1.2/status",
+            "curl http://10.0.0.5:9000/",
+            "curl http://[::1]:3000/",
+            "curl http://nas.local/",
+            "curl http://intranet/",
+            "curl ftp://example.com/a.txt",
+            "curl -s \"$URL\"",
+            // Credentials, IPv4 shorthand / hex forms, metadata hosts, bare hosts.
+            "curl -s https://user:pw@example.com/a",
+            "curl http://10.1/",
+            "curl http://192.168.1/",
+            "curl http://0x7f.1/",
+            "curl http://metadata.nic.google/",
+            "curl example.com",
+            // fetch takes one URL; discarded bodies are health checks, not downloads.
+            "curl -s https://a.example https://b.example",
+            "curl -sf -o /dev/null https://example.com",
+            "curl -s -oNUL https://example.com",
+            "curl --output=/dev/null https://example.com",
+            "curl -s https://example.com > /dev/null",
+            "curl -s https://example.com >NUL",
+            "curl -s https://example.com &>/dev/null",
+            "wget -q -O /dev/null https://example.com",
+            "wget -q -nc https://example.com",
+            // Existence probes never run the tool.
+            "command -v findstr && cargo test",
+            "command -v where",
+            "command -p -v where cargo",
+            "command -p -V findstr foo",
+            // where / findstr forms without a built-in match.
+            "where /T cargo",
+            "where /F cargo",
+            "where *.dll",
+            "where src:*.rs",
+            "where",
+            "findstr /?",
+            "findstr /G:patterns.txt notes.txt",
+            "findstr /S /F:files.txt todo",
+            "findstr -?",
+            "findstr -g:patterns.txt notes.txt",
+            "findstr -f:files.txt todo",
+            "findstr -d:src;tests todo",
+            "findstr /I",
+            "curl -s https://example.com -o",
+            "curl",
+            "wget --post-data a=1 https://example.com",
+            "powershell -File build.ps1",
+            "powershell -EncodedCommand AAAA",
+            "powershell -Command \"Get-Content a | Out-File b\"",
+            "powershell -Command \"Get-Content a > b\"",
+            "powershell -Command \"Get-ChildItem | ForEach-Object { $_.Name }\"",
+            "powershell -Command \"Remove-Item a\"",
+            "pwsh -Command \"Get-Content a.txt && Remove-Item a.txt\"",
+            "pwsh -Command \"Test-Path foo || New-Item foo\"",
+            "pwsh -Command \"Get-Content a.txt\nSet-Content b.txt x\"",
+            "powershell -Command \"Get-ChildItem | Where-Object { Remove-Item $_.FullName }\"",
+            "powershell -Command \"Test-Path $(New-Item foo)\"",
+            "powershell -Command \"Test-Path (New-Item foo)\"",
+            "powershell -Command \"Get-ChildItem HKLM:\\SOFTWARE\"",
+            "powershell -Command \"Get-Content Env:PATH\"",
+            "powershell -Command \"Get-Content a.log -Wait\"",
+            "powershell -Command \"Get-Content a.log -Wa\"",
+            "powershell -Command \"Get-Command\"",
+            "powershell -Command \"Get-Command Get-ChildItem\"",
+            "powershell -Command \"Get-Command -Module Storage\"",
+            "powershell -Command \"Get-Command git*\"",
+            "powershell -Command \"Invoke-WebRequest -Method POST https://example.com\"",
+            "powershell -Command \"iwr https://example.com -OutFile out.html\"",
+            "powershell -Command \"irm https://example.com -Headers foo\"",
+            "powershell -Command \"iwr file:///C:/secret.txt\"",
+            "powershell -Command \"iwr http://192.168.1.5/status\"",
+            "powershell -Command \"irm -Uri http://intranet/api\"",
+            "python script.py",
+            "python -c \"import requests; print(requests.get('x'))\"",
+            "python -c \"import json; json.dump({}, open('a','w'))\"",
+            "python -m http.server",
+            "python -c \"print('package.json')\"",
+            "python -c \"import json; import\tos\"",
+            "python -c \"import json; f = open ('a', 'w')\"",
+            "python -c \"import json\nif True: import os\"",
+            "python -c \"import json; import importlib\"",
+            "python -m json.tool in.json out.json",
+            "python -m json.tool --bogus a.json",
+            "cargo build",
+            "git status",
+            "bash -c 'curl -s https://example.com'",
+        ] {
+            assert!(repl(cmd).is_empty(), "expected no replacement for `{cmd}`: {:?}", repl(cmd));
+        }
+
+        // Each segment counts on its own.
+        assert_eq!(
+            repl("where cargo && curl -s https://example.com && cargo build"),
+            vec!["where:which".to_string(), "curl:fetch".to_string()]
+        );
+    }
+
+    #[test]
+    fn replaceable_classification_never_records_arguments_or_urls() {
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let out = mk_run_out("ok", true, 0, 0, 0);
+        for (cmd, expected_ext) in [
+            (
+                "curl -s https://secret-host.example/p?token=SECRET_TOKEN_XYZ",
+                "\"ext\":{\"repl\":{\"curl:fetch\":1}}",
+            ),
+            // Embedded credentials make curl send Basic auth: not replaceable, still not recorded.
+            (
+                "curl -s https://alice:hunter2@secret-host.example/p?token=SECRET_TOKEN_XYZ",
+                "\"ext\":{}",
+            ),
+        ] {
+            let ev = build_run_event("antigravity", "run", cmd, Some("F:\\r\\alpha"), &out, &fmt);
+            let line = serde_json::to_string(&ev).unwrap();
+            assert!(line.contains(expected_ext), "{line}");
+            for leaked in ["alice", "hunter2", "secret-host", "SECRET_TOKEN_XYZ"] {
+                assert!(!line.contains(leaked), "leaked `{leaked}`: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn ext_field_is_optional_and_only_written_for_external_work() {
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let builtin = build_run_event(
+            "cli",
+            "run",
+            "rg needle src",
+            Some("F:\\r\\alpha"),
+            &mk_run_out("hit", false, 0, 0, 0),
+            &fmt,
+        );
+        assert!(builtin.ext.is_none());
+        assert!(!serde_json::to_string(&builtin).unwrap().contains("\"ext\""));
+
+        let toolchain = build_run_event(
+            "cli",
+            "run",
+            "cargo build",
+            Some("F:\\r\\alpha"),
+            &mk_run_out("ok", true, 0, 0, 0),
+            &fmt,
+        );
+        assert_eq!(toolchain.ext, Some(ExternalSummary::default()));
+        assert!(serde_json::to_string(&toolchain).unwrap().contains("\"ext\":{}"));
+
+        // Records written before `ext` existed still parse, as unclassified.
+        let mut legacy = serde_json::to_value(&toolchain).unwrap();
+        legacy.as_object_mut().unwrap().remove("ext");
+        let parsed: MetricEvent = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.ext.is_none());
+    }
+
+    #[test]
+    fn external_drag_ignores_toolchains_legacy_records_and_small_shares() {
+        let now = 1_700_000_400_000u64;
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let run = |cmd: &str, external: bool, ts: u64| {
+            let mut ev = build_run_event(
+                "antigravity",
+                "run",
+                cmd,
+                Some("F:\\r\\alpha"),
+                &mk_run_out("ok", external, 0, 0, 0),
+                &fmt,
+            );
+            ev.ts = ts;
+            ev
+        };
+        let has_alert = |events: &[MetricEvent]| {
+            aggregate(events, TimeWindow::H24, None, None, Vec::new(), now)
+                .alerts
+                .into_iter()
+                .find(|a| a.kind == "external_drag")
+        };
+
+        // 100% external toolchain work: no alert.
+        let toolchain: Vec<MetricEvent> = (0..40u64)
+            .map(|i| run(if i % 2 == 0 { "cargo test" } else { "git status" }, true, now - 50_000 + i))
+            .collect();
+        assert!(has_alert(&toolchain).is_none());
+
+        // 12 curl GETs among 400 built-in runs = 2% (< 3%): no alert.
+        let mut diluted: Vec<MetricEvent> = (0..400u64).map(|i| run("rg x src", false, now - 50_000 + i)).collect();
+        diluted.extend((0..12u64).map(|i| run("curl -s https://example.com", true, now - 40_000 + i)));
+        assert!(has_alert(&diluted).is_none());
+
+        // 12 curl GETs among 100 built-in runs = 10% -> warn; split clients name nobody.
+        let mut mixed: Vec<MetricEvent> = (0..100u64).map(|i| run("rg x src", false, now - 50_000 + i)).collect();
+        for i in 0..12u64 {
+            let mut ev = run("curl -s https://example.com", true, now - 40_000 + i);
+            ev.client = if i % 2 == 0 { "antigravity".into() } else { "cursor".into() };
+            mixed.push(ev);
+        }
+        let alert = has_alert(&mixed).expect("expected external_drag alert");
+        assert_eq!(alert.severity, "warn");
+        assert_eq!(alert.client, None);
+        assert_eq!(alert.params["replaceable_pct"].as_u64(), Some(10));
+
+        // 12 curl GETs among 300 built-in runs = 3% -> info.
+        let mut low: Vec<MetricEvent> = (0..300u64).map(|i| run("rg x src", false, now - 50_000 + i)).collect();
+        low.extend((0..12u64).map(|i| run("curl -s https://example.com", true, now - 40_000 + i)));
+        assert_eq!(has_alert(&low).expect("expected info alert").severity, "info");
+
+        // Legacy records (no `ext`) never count, even for replaceable verbs.
+        let legacy: Vec<MetricEvent> = (0..20u64)
+            .map(|i| {
+                let mut ev = run("curl -s https://example.com", true, now - 30_000 + i);
+                ev.ext = None;
+                ev
+            })
+            .collect();
+        assert!(has_alert(&legacy).is_none());
+    }
+
+    #[test]
+    fn replaceable_hint_is_rate_limited_per_key() {
+        let mut last = Vec::new();
+        let t0 = 1_700_000_000_000u64;
+        let replaceable_hint_at = |cmd: &str, now: u64, last: &mut Vec<(String, u64)>| {
+            let key = replaceable_invocations(cmd).into_iter().next()?;
+            replaceable_tip(key, now, last)
+        };
+        assert_eq!(
+            replaceable_hint_at("curl -s https://example.com", t0, &mut last).as_deref(),
+            Some("tip: built-in `fetch <url>` (cached, trimmed) instead of `curl`")
+        );
+        assert_eq!(replaceable_hint_at("curl -s https://example.com/b", t0 + 1_000, &mut last), None);
+        assert_eq!(
+            replaceable_hint_at("where cargo", t0 + 1_000, &mut last).as_deref(),
+            Some("tip: built-in `which` instead of `where`")
+        );
+        assert!(replaceable_hint_at("cargo build", t0 + 2_000, &mut last).is_none());
+        assert!(replaceable_hint_at(
+            "curl -s https://example.com",
+            t0 + REPLACEABLE_HINT_INTERVAL_MS,
+            &mut last
+        )
+        .is_some());
+
+        // Appends to an existing footer hint and skips built-in-only runs.
+        let mut out = mk_run_out("ok", true, 0, 0, 0);
+        out.hint = Some("2 hidden/ignored skipped".into());
+        attach_replaceable_hint(&mut out, "findstr /S todo *.rs");
+        let hint = out.hint.clone().unwrap_or_default();
+        assert!(
+            hint == "2 hidden/ignored skipped"
+                || hint == "2 hidden/ignored skipped · tip: built-in `rg` instead of `findstr`",
+            "{hint}"
+        );
+        let mut builtin_out = mk_run_out("ok", false, 0, 0, 0);
+        attach_replaceable_hint(&mut builtin_out, "findstr /S todo *.rs");
+        assert!(builtin_out.hint.is_none());
     }
 
     fn make_dated_event(ts: u64, client: &str, project: &str) -> MetricEvent {
@@ -4652,6 +6747,7 @@ mod tests {
             external: 0,
             failed: 0,
             timed_out: 0,
+            cancelled: false,
             reaped: 0,
             dag: false,
             web_hits: 0,
@@ -4664,6 +6760,7 @@ mod tests {
             ms: 10,
             slowest_ms: 10,
             slowest_op: None,
+            ext: None,
         }
     }
 
@@ -4787,5 +6884,451 @@ mod tests {
         assert!(!snap_to.buckets.is_empty());
         assert!(snap_to.buckets.last().unwrap().end_ms <= hist_to.local_end_ms() + 86_400_000);
         assert!(snap_to.buckets.first().unwrap().start_ms < hist_to.local_end_ms());
+    }
+
+    #[test]
+    fn event_shape_accepts_exactly_the_lines_metric_event_accepts() {
+        let base = serde_json::to_value(make_dated_event(5, "codex", "p")).unwrap();
+        let variant = |f: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut v = base.clone();
+            f(v.as_object_mut().unwrap());
+            v.to_string()
+        };
+        let lines = [
+            base.to_string(),
+            variant(&|m| {
+                m.remove("ops");
+            }),
+            variant(&|m| {
+                m.remove("op_sig");
+            }),
+            variant(&|m| {
+                m.remove("ts");
+            }),
+            variant(&|m| {
+                m.insert("v".into(), serde_json::json!(300));
+            }),
+            variant(&|m| {
+                m.insert("ts".into(), serde_json::json!(-1));
+            }),
+            variant(&|m| {
+                m.insert("ts".into(), serde_json::json!("5"));
+            }),
+            variant(&|m| {
+                m.insert("client".into(), serde_json::json!("esc\"aped\\name"));
+            }),
+            variant(&|m| {
+                m.insert("client".into(), serde_json::json!(7));
+            }),
+            variant(&|m| {
+                m.insert("ops".into(), serde_json::json!([1, 2]));
+            }),
+            variant(&|m| {
+                m.insert("ext".into(), serde_json::json!({ "repl": { "curl:fetch": 2 } }));
+            }),
+            variant(&|m| {
+                m.insert("ext".into(), serde_json::json!("bogus"));
+            }),
+            variant(&|m| {
+                m.insert("slowest_op".into(), serde_json::json!(null));
+            }),
+            variant(&|m| {
+                m.insert("cancelled".into(), serde_json::json!(true));
+            }),
+            variant(&|m| {
+                m.insert("cancelled".into(), serde_json::json!("bogus"));
+            }),
+            variant(&|m| {
+                m.insert("unknown_future_field".into(), serde_json::json!({ "x": 1 }));
+            }),
+            "{\"v\":1,\"broken_torn_write\":".to_string(),
+            "not json".to_string(),
+        ];
+        for line in &lines {
+            let full = serde_json::from_str::<MetricEvent>(line).is_ok();
+            let shape = serde_json::from_str::<MetricEventShape<'_>>(line).is_ok();
+            assert_eq!(full, shape, "acceptance differs for line: {line}");
+        }
+        let escaped = serde_json::from_str::<MetricEventShape<'_>>(&lines[7]).unwrap();
+        assert_eq!(escaped.client, "esc\"aped\\name");
+    }
+
+    #[test]
+    fn windowed_ledger_snapshot_equals_full_read_snapshot() {
+        let path = std::env::temp_dir().join(format!(
+            "fastsh-windowed-ledger-{}-{}.jsonl",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_file(&path);
+        let hour = 3_600_000u64;
+        let now = 2_000_000_000_000u64;
+
+        let mut missing = serde_json::to_value(make_dated_event(now - hour, "ghost", "p")).unwrap();
+        missing.as_object_mut().unwrap().remove("op_sig");
+        let mut lines: Vec<String> = vec![
+            // Old history: only these lines prove "codex" was ever used.
+            serde_json::to_string(&make_dated_event(now - 30 * 24 * hour, "codex", "old")).unwrap(),
+            serde_json::to_string(&make_dated_event(now - 3 * 24 * hour, "esc\"aped", "old")).unwrap(),
+            // Lines both readers must skip, before and inside the window.
+            "{\"v\":1,\"broken_torn_write\":".to_string(),
+            String::new(),
+            missing.to_string(),
+        ];
+        // In-window events, one with CRLF and surrounding whitespace.
+        for i in 0..5u64 {
+            let mut ev = make_dated_event(now - (i + 1) * hour, "claude-code", "alpha");
+            ev.failed = u32::from(i % 2 == 0);
+            lines.push(serde_json::to_string(&ev).unwrap());
+        }
+        lines.push(format!(
+            "  {}  \r",
+            serde_json::to_string(&make_dated_event(now - 2 * 24 * hour, "antigravity", "beta")).unwrap()
+        ));
+        fs::write(&path, lines.join("\n")).unwrap();
+
+        let agents = || {
+            vec![
+                AgentStatus {
+                    id: "codex",
+                    name: "Codex CLI",
+                    detected: true,
+                    configured: true,
+                    default_preset: Some("chatgpt"),
+                },
+                AgentStatus {
+                    id: "cursor",
+                    name: "Cursor",
+                    detected: true,
+                    configured: true,
+                    default_preset: None,
+                },
+            ]
+        };
+        let full_events = read_events_from_path(&path);
+        assert_eq!(full_events.len(), 8);
+
+        let windowed = read_events_from_path_window(&path, now - 24 * hour);
+        assert_eq!(windowed.total_events, 8);
+        assert_eq!(windowed.events.len(), 5, "only in-window events are materialized");
+        assert!(windowed.all_clients.contains("codex"));
+        assert!(windowed.all_clients.contains("esc\"aped"));
+        assert!(!windowed.all_clients.contains("ghost"), "rejected lines must not attribute clients");
+
+        let from = NaiveDate::parse("2033-05-16").unwrap();
+        let ranges = [
+            DateRange::default(),
+            DateRange::new(Some(from), None).unwrap(),
+            DateRange::new(None, Some(from)).unwrap(),
+        ];
+        for window in [TimeWindow::H24, TimeWindow::D7, TimeWindow::All] {
+            for range in ranges {
+                for alerts_since in [0, now - 2 * hour] {
+                    let full = aggregate_with_date_range(
+                        &full_events,
+                        window,
+                        range,
+                        None,
+                        None,
+                        agents(),
+                        now,
+                        alerts_since,
+                    );
+                    let win = aggregate_ledger_windowed(
+                        &path,
+                        window,
+                        range,
+                        None,
+                        None,
+                        agents(),
+                        now,
+                        alerts_since,
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&full).unwrap(),
+                        serde_json::to_value(&win).unwrap(),
+                        "window={window:?} range={range:?} alerts_since={alerts_since}"
+                    );
+                }
+            }
+        }
+
+        // The idle-agent alert sees history outside the window: codex is not idle, cursor is.
+        let snap = aggregate_ledger_windowed(
+            &path,
+            TimeWindow::H24,
+            DateRange::default(),
+            None,
+            None,
+            agents(),
+            now,
+            0,
+        );
+        assert_eq!(snap.total_ledger_events, 8);
+        let idle: Vec<Option<String>> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "configured_idle")
+            .map(|a| a.client.clone())
+            .collect();
+        assert_eq!(idle, vec![Some("cursor".to_string())]);
+
+        let missing_path = path.with_extension("missing.jsonl");
+        let _ = fs::remove_file(&missing_path);
+        let empty = read_events_from_path_window(&missing_path, 0);
+        assert_eq!(empty.total_events, 0);
+        assert!(empty.events.is_empty());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(ledger_lock_path(&path));
+    }
+
+    #[test]
+    fn recent_list_is_newest_first_and_capped_at_fifty() {
+        let now = 2_000_000_000_000u64;
+        let events: Vec<MetricEvent> = (0..80u64)
+            .map(|i| make_dated_event(now - 1_000 * ((i * 37) % 80 + 1), "codex", "p"))
+            .collect();
+        let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
+        assert_eq!(snap.recent.len(), 50);
+        assert!(snap.recent.windows(2).all(|w| w[0].ts >= w[1].ts));
+        assert_eq!(snap.recent[0].ts, now - 1_000);
+    }
+
+    #[test]
+    fn cancelled_events_serialize_compactly_aggregate_into_totals_and_label_tokens_estimated() {
+        let now = 2_000_000_000_000u64;
+        let normal = make_dated_event(now - 2_000, "antigravity", "demo");
+        let normal_json = serde_json::to_string(&normal).unwrap();
+        assert!(
+            !normal_json.contains("cancelled"),
+            "false `cancelled` must be omitted on disk: {normal_json}"
+        );
+
+        let mut cancelled_ev = make_dated_event(now - 1_000, "antigravity", "demo");
+        cancelled_ev.mark_cancelled();
+        assert!(cancelled_ev.cancelled);
+        let cancelled_json = serde_json::to_string(&cancelled_ev).unwrap();
+        assert!(cancelled_json.contains("\"cancelled\":true"), "{cancelled_json}");
+        let roundtrip: MetricEvent = serde_json::from_str(&cancelled_json).unwrap();
+        assert!(roundtrip.cancelled);
+
+        let chained = make_dated_event(now - 500, "antigravity", "demo").with_cancelled(true);
+        assert!(chained.cancelled);
+
+        let mut timeout_ev = make_dated_event(now - 300, "antigravity", "demo");
+        timeout_ev.timed_out = 1;
+        timeout_ev.failed = 1;
+
+        let snap = aggregate(
+            &[normal, cancelled_ev, chained, timeout_ev],
+            TimeWindow::H24,
+            None,
+            None,
+            Vec::new(),
+            now,
+        );
+        assert_eq!(snap.totals.cancelled, 2);
+        assert_eq!(snap.totals.timed_out_jobs, 1);
+        assert_eq!(snap.totals.failed_jobs, 1);
+
+        let cli = format_stats_cli(&snap);
+        assert!(cli.contains("2 cancelled"), "missing cancelled in CLI stats:\n{cli}");
+        assert!(cli.contains("est. tok"), "missing est. tok label in CLI stats:\n{cli}");
+        assert!(
+            !cli.to_ascii_lowercase().contains("tokens trimmed  [measured]"),
+            "heuristic token counts must never be labeled measured:\n{cli}"
+        );
+    }
+
+    fn timed_event(client: &str, op: &str, ts: u64, ms: u64) -> MetricEvent {
+        let mut ev = make_dated_event(ts, client, "proj");
+        ev.ms = ms;
+        ev.slowest_ms = ms;
+        ev.slowest_op = Some(op.to_string());
+        ev.failed = 0;
+        ev.timed_out = 0;
+        ev.op_sig = format!("{client}-{op}-{ts}");
+        ev
+    }
+
+    fn snapshot_of(events: &[MetricEvent], now: u64, since: u64) -> DashboardSnapshot {
+        aggregate_with_date_range(
+            events,
+            TimeWindow::H24,
+            DateRange::default(),
+            None,
+            None,
+            vec![],
+            now,
+            since,
+        )
+    }
+
+    #[test]
+    fn time_limit_alert_separates_antigravity_limit_from_ordinary_timeouts() {
+        let now = 1_800_000_000_000u64;
+        let mut own_timeout = timed_event("codex", "cargo", now - 4_000, 20_000);
+        own_timeout.timed_out = 1;
+        let events = vec![
+            timed_event("antigravity", "python", now - 9_000, 180_001),
+            timed_event("antigravity", "python", now - 8_000, 178_000), // finished in time
+            timed_event("claude-code", "python", now - 7_000, 400_000), // no such limit there
+            own_timeout,
+        ];
+        let snap = snapshot_of(&events, now, 0);
+        let limits: Vec<_> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "time_limit")
+            .collect();
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].client.as_deref(), Some("antigravity"));
+        assert_eq!(limits[0].params["host_limit"], true);
+        assert_eq!(limits[0].params["count"], 1);
+        assert_eq!(limits[0].params["recent"], 1);
+        assert_eq!(limits[0].params["last_ts"], now - 9_000);
+        assert_eq!(limits[1].client.as_deref(), Some("codex"));
+        assert_eq!(limits[1].params["host_limit"], false);
+        let stopped: u64 = snap.by_client.iter().map(|c| c.stopped).sum();
+        assert_eq!(stopped, 2);
+        // Dismissing hides them from the list and from the timeline, not from the totals.
+        let cleared = snapshot_of(&events, now, now);
+        assert!(cleared.alerts.iter().all(|a| a.kind != "time_limit"));
+        assert!(cleared
+            .activity
+            .lanes
+            .iter()
+            .all(|l| l.stuck.iter().all(|&n| n == 0)));
+        assert_eq!(cleared.by_client.iter().map(|c| c.stopped).sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn alerts_count_the_last_hour_apart_and_filters_keep_calling_agents() {
+        let now = 1_800_000_000_000u64;
+        let ages = [1_000, RECENT_MS - 1, RECENT_MS, 5 * RECENT_MS];
+        let mut events = Vec::new();
+        for age in ages {
+            events.push(timed_event("antigravity", "python", now - age, 180_001));
+            let mut large = timed_event("codex", "cat", now - age, 5);
+            large.host_spill_risk = true;
+            events.push(large);
+        }
+        for i in 0..20u64 {
+            let mut cut = timed_event("cursor", "rg", now - 1_000 - i * RECENT_MS / 10, 5);
+            cut.spilled = true;
+            events.push(cut);
+        }
+        events.sort_by_key(|e| e.ts);
+        let snap = snapshot_of(&events, now, 0);
+        let counts = |kind: &str| {
+            let a = snap.alerts.iter().find(|a| a.kind == kind).unwrap();
+            (a.params["recent"].clone(), a.params["count"].clone())
+        };
+        assert_eq!(counts("time_limit"), (2.into(), 4.into()));
+        assert_eq!(counts("host_spill_risk"), (2.into(), 4.into()));
+        assert_eq!(counts("output_cut"), (10.into(), 20.into()));
+        assert_eq!(snap.calling_clients, ["antigravity", "codex", "cursor"]);
+        let filtered = aggregate_with_date_range(
+            &events,
+            TimeWindow::H24,
+            DateRange::default(),
+            Some("codex"),
+            None,
+            vec![],
+            now,
+            0,
+        );
+        assert_eq!(filtered.calling_clients, snap.calling_clients);
+    }
+
+    #[test]
+    fn output_cut_alert_needs_both_count_and_share() {
+        let now = 1_800_000_000_000u64;
+        let mut events = Vec::new();
+        for i in 0..100u64 {
+            let mut heavy = timed_event("codex", "rg", now - 1_000 - i, 5);
+            heavy.spilled = i < 20;
+            events.push(heavy);
+            let mut light = timed_event("claude-code", "rg", now - 1_000 - i, 5);
+            light.spilled = i < 19;
+            events.push(light);
+        }
+        let snap = snapshot_of(&events, now, 0);
+        let cut: Vec<_> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "output_cut")
+            .collect();
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].client.as_deref(), Some("codex"));
+        assert_eq!(cut[0].params["count"], 20);
+        assert_eq!(cut[0].params["pct"], 20);
+    }
+
+    #[test]
+    fn operations_long_calls_and_lanes_account_for_every_call() {
+        let now = 1_800_000_000_000u64;
+        let hour = 3_600_000u64;
+        let mut events = vec![
+            timed_event("codex", "python", now - 23 * hour, 40_000),
+            timed_event("codex", "python", now - 2 * hour, 10),
+            timed_event("cursor", "python", now - hour, 30),
+            timed_event("cursor", "rg", now, 5),
+        ];
+        // A record written without `slowest_op` falls back to its first operation.
+        events[3].slowest_op = None;
+        events[3].ops = vec!["fd".into()];
+        for i in 0..3u64 {
+            let mut fail = timed_event("codex", "node", now - 60_000 + i, 1);
+            fail.failed = 1;
+            fail.op_sig = "same".into();
+            events.push(fail);
+        }
+        let snap = snapshot_of(&events, now, 0);
+        assert_eq!(snap.by_op[0].op, "python");
+        assert_eq!(snap.by_op[0].calls, 3);
+        assert_eq!(snap.by_op[0].total_ms, 40_040);
+        assert_eq!(snap.by_op[0].median_ms, 30);
+        assert_eq!(snap.by_op[0].max_ms, 40_000);
+        assert_eq!(snap.by_op[0].client, "codex");
+        assert!(snap.by_op.iter().any(|r| r.op == "fd"));
+        assert_eq!(
+            snap.by_op.iter().map(|r| r.calls).sum::<u64>(),
+            snap.totals.events
+        );
+        assert_eq!(
+            snap.by_op.iter().map(|r| r.total_ms).sum::<u64>(),
+            snap.totals.total_exec_ms
+        );
+        assert_eq!(
+            (snap.long_calls.calls, snap.long_calls.total_ms),
+            (1, 40_000)
+        );
+        assert_eq!(snap.oldest_ts, now - 23 * hour);
+
+        let lanes = &snap.activity;
+        assert_eq!(lanes.count, 48);
+        assert_eq!(lanes.step_ms, hour / 2);
+        let sum = |f: fn(&ActivityLane) -> &Vec<u32>| -> u64 {
+            lanes
+                .lanes
+                .iter()
+                .flat_map(|l| f(l).iter())
+                .map(|&n| u64::from(n))
+                .sum()
+        };
+        assert_eq!(sum(|l| &l.calls), snap.totals.events);
+        assert_eq!(sum(|l| &l.failed), 3);
+        assert_eq!(
+            sum(|l| &l.stuck),
+            3,
+            "the repeated failure is marked on the timeline"
+        );
+
+        let empty = snapshot_of(&[], now, 0);
+        assert!(empty.by_op.is_empty());
+        assert_eq!(empty.oldest_ts, 0);
+        assert!(empty.activity.lanes.is_empty());
     }
 }

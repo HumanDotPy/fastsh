@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::builtins_code;
@@ -77,7 +78,7 @@ pub(crate) fn truncate_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
 // 2. Unified Single-Pass Document Structure Classifier & Chunk Index
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocKind {
     Json,
     Table,
@@ -88,7 +89,7 @@ pub enum DocKind {
     Flat,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chunk {
     pub start_line: usize,
     pub end_line: usize,
@@ -100,6 +101,103 @@ pub struct Chunk {
     pub has_code: bool,
     pub byte_start: usize,
     pub byte_end: usize,
+}
+
+/// Bump whenever the meaning of any serialized `CachedStructure` field
+/// changes: sidecars with another version are dropped at load and the
+/// caller takes the fresh-analyze path instead.
+pub(crate) const CACHED_STRUCTURE_VERSION: u32 = 1;
+
+/// Structural map of one cached web display body, computed once at cache
+/// write so warm `--query` / `--find` / `--section` calls skip the per-line
+/// classification, chunk parse, and BM25 sub-chunk split.
+///
+/// Every consumer re-checks `applies_to(text)` (exact byte length +
+/// in-bounds, ordered, char-boundary ranges) before slicing, so a stale or
+/// corrupted sidecar degrades to the fresh path instead of panicking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CachedStructure {
+    #[serde(default)]
+    pub version: u32,
+    /// Byte length of the text this structure was built from.
+    #[serde(default)]
+    pub text_len: usize,
+    /// `DocProfile::analyze(text, Some("md"), true)` kind / chunks: exactly
+    /// what the web `--query` path and the Markdown digest compute fresh.
+    pub kind: DocKind,
+    pub chunks: Vec<Chunk>,
+    pub sub_chunks: Vec<Chunk>,
+    /// `parse_chunks(text, classify_doc(text, None))`: the no-hint map that
+    /// fresh `--find` breadcrumbs use (code-kind selection is hint-gated, so
+    /// it can differ from `chunks`).
+    #[serde(default)]
+    pub find_chunks: Option<Vec<Chunk>>,
+}
+
+impl CachedStructure {
+    pub(crate) fn build_for_cache(text: &str) -> Self {
+        let profile = DocProfile::analyze(text, Some("md"), true);
+        let sub_chunks = split_for_bm25(text, &profile.chunks);
+        let find_chunks = parse_chunks(text, classify_doc(text, None));
+        Self {
+            version: CACHED_STRUCTURE_VERSION,
+            text_len: text.len(),
+            kind: profile.kind,
+            chunks: profile.chunks,
+            sub_chunks,
+            find_chunks: Some(find_chunks),
+        }
+    }
+
+    /// True only when this structure was built for `text`'s exact length and
+    /// every stored range is in bounds, start <= end, non-decreasing, and on
+    /// char boundaries. A same-length corruption of a persisted sidecar (still
+    /// valid JSON) fails here instead of panicking a later slice.
+    pub(crate) fn applies_to(&self, text: &str) -> bool {
+        fn ranges_ok(chunks: &[Chunk], text: &str) -> bool {
+            let (mut prev_start, mut prev_end) = (0usize, 0usize);
+            for c in chunks {
+                if c.byte_start > c.byte_end
+                    || c.byte_end > text.len()
+                    || c.byte_start < prev_start
+                    || c.byte_end < prev_end
+                    || !text.is_char_boundary(c.byte_start)
+                    || !text.is_char_boundary(c.byte_end)
+                {
+                    return false;
+                }
+                prev_start = c.byte_start;
+                prev_end = c.byte_end;
+            }
+            true
+        }
+        self.version == CACHED_STRUCTURE_VERSION
+            && self.text_len == text.len()
+            && ranges_ok(&self.chunks, text)
+            && ranges_ok(&self.sub_chunks, text)
+            && self
+                .find_chunks
+                .as_deref()
+                .is_none_or(|f| ranges_ok(f, text))
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.chunks
+            .iter()
+            .chain(self.sub_chunks.iter())
+            .chain(self.find_chunks.iter().flatten())
+            .map(|c| c.heading.len() + c.breadcrumb.len() + c.preview.len() + 112)
+            .sum()
+    }
+}
+
+/// Cached Markdown-hint structure usable for `text` under `kind_hint`.
+fn md_structure_for<'s>(
+    structure: Option<&'s CachedStructure>,
+    text: &str,
+    kind_hint: Option<&str>,
+) -> Option<&'s CachedStructure> {
+    structure.filter(|s| kind_hint == Some("md") && s.applies_to(text))
 }
 
 fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
@@ -281,7 +379,6 @@ impl<'a> DocProfile<'a> {
         let mut chatter_or_pass = 0usize;
         let mut hard_err_cnt = 0usize;
         let mut warn_cnt = 0usize;
-        let mut structured_err_cnt = 0usize;
         let mut heading_cnt = 0usize;
         let mut h2_plus_cnt = 0usize;
         let mut code_sym_cnt = 0usize;
@@ -315,7 +412,8 @@ impl<'a> DocProfile<'a> {
                 has_shebang = true;
             }
 
-            let skip_log_signals = kind_hint != Some("log") && is_source_comment_line(tr);
+            let skip_log_signals =
+                !matches!(kind_hint, Some("log" | "failed")) && is_source_comment_line(tr);
             if skip_log_signals {
                 line_signals.push(SIG_UNCOMPUTED);
             } else {
@@ -327,9 +425,6 @@ impl<'a> DocProfile<'a> {
                     match sig.level {
                         output::SignalLevel::Error => {
                             hard_err_cnt += 1;
-                            if sig.is_structured_error {
-                                structured_err_cnt += 1;
-                            }
                         }
                         output::SignalLevel::Warning => warn_cnt += 1,
                         output::SignalLevel::None => {}
@@ -392,6 +487,10 @@ impl<'a> DocProfile<'a> {
                         && (hard_err_cnt >= 1 || warn_cnt >= 2 || chatter_or_pass >= 1))
                 {
                     DocKind::BuildLog
+                } else if kind_hint == Some("failed") && crit_cnt >= 1 {
+                    // Not a known build tool and no progress lines: a line that mentions an error
+                    // does not make other text a log. `Flat` shows start, end and the error lines.
+                    DocKind::Flat
                 } else {
                     let sample_non_empty = non_empty_cnt.min(200);
                     let max_csv = csv_cols.values().copied().max().unwrap_or(0);
@@ -417,8 +516,6 @@ impl<'a> DocProfile<'a> {
                         }
                     } else if heading_cnt >= 2 {
                         DocKind::Markdown
-                    } else if kind_hint.is_none() && structured_err_cnt >= 2 {
-                        DocKind::BuildLog
                     } else {
                         DocKind::Flat
                     }
@@ -1017,7 +1114,7 @@ pub(crate) fn split_for_bm25(text: &str, chunks: &[Chunk]) -> Vec<Chunk> {
             let sub_len = i.saturating_sub(sub_start) + 1;
             let is_blank = !in_fence && line.trim().is_empty();
             let at_eof = i + 1 == segs.len();
-            if (is_blank && sub_len >= 16) || sub_len >= 35 || at_eof {
+            if !in_fence && ((is_blank && sub_len >= 16) || sub_len >= 35) || at_eof {
                 let end_i = i + 1;
                 let bs = offsets[sub_start];
                 let be = offsets[end_i];
@@ -1205,10 +1302,239 @@ fn find_chunk_breadcrumb(chunks: &[Chunk], line_1based: usize) -> Option<&str> {
     }
 }
 
+/// Extra bytes a query window may spend (within remaining hard budget) to finish a fenced code
+/// sample instead of cutting inside an open fence.
+const FENCE_CLOSE_SLACK: usize = 1_500;
+
+fn line_span_bytes(lines: &[&str], lo: usize, hi: usize) -> usize {
+    if lines.is_empty() || hi < lo || lo >= lines.len() {
+        return 0;
+    }
+    let end = hi.min(lines.len() - 1);
+    lines[lo..=end].iter().map(|l| l.len() + 1).sum()
+}
+
+fn fence_is_closed(text: &str) -> bool {
+    let mut ft = FenceTracker::default();
+    for line in text.lines() {
+        ft.feed_line(line);
+    }
+    ft.closing_fence().is_none()
+}
+
+/// Ensures `lo..=hi` neither starts nor ends inside an open fenced code block:
+/// - If `lo` lies inside a fence opened earlier at `open_lo < lo`, snaps `lo` back to `open_lo`.
+/// - If `hi` lies inside an open fence, extends `hi` through the closing fence when the span fits
+///   within `min(target_bytes + FENCE_CLOSE_SLACK, hard_cap_bytes)`; otherwise backs `hi` up to
+///   the line before the fence opener (`open_i - 1`), or returns `None` when the window is
+///   entirely inside an unclosable fence.
+fn settle_fence_bounds(
+    lines: &[&str],
+    mut lo: usize,
+    mut hi: usize,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> Option<(usize, usize)> {
+    if lines.is_empty() || hi < lo || lo >= lines.len() || hard_cap_bytes == 0 {
+        return None;
+    }
+    hi = hi.min(lines.len() - 1);
+    let room = target_bytes
+        .saturating_add(FENCE_CLOSE_SLACK)
+        .min(hard_cap_bytes);
+
+    let mut ft = FenceTracker::default();
+    let mut open_at: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate().take(hi + 1) {
+        let was_open = ft.closing_fence().is_some();
+        ft.feed_line(line);
+        let is_open = ft.closing_fence().is_some();
+        if !was_open && is_open {
+            open_at = Some(i);
+        } else if was_open && !is_open {
+            open_at = None;
+        }
+        if i + 1 == lo {
+            lo = open_at.unwrap_or(lo);
+        }
+    }
+
+    if ft.closing_fence().is_none() {
+        while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
+            // Do not step `hi` backward into a closed fence.
+            hi -= 1;
+            let sub: String = lines[lo..=hi].join("\n");
+            if !fence_is_closed(&sub) {
+                // Step back to before that fence's opener.
+                let mut f2 = FenceTracker::default();
+                let mut inner_open = None;
+                for (k, &l) in lines[lo..=hi].iter().enumerate() {
+                    let w = f2.closing_fence().is_some();
+                    f2.feed_line(l);
+                    let cur = f2.closing_fence().is_some();
+                    if !w && cur {
+                        inner_open = Some(lo + k);
+                    } else if w && !cur {
+                        inner_open = None;
+                    }
+                }
+                match inner_open {
+                    Some(op) if op > lo => hi = op - 1,
+                    _ => return None,
+                }
+            }
+        }
+        return (line_span_bytes(lines, lo, hi) <= hard_cap_bytes).then_some((lo, hi));
+    }
+
+    let open_i = open_at?;
+    if open_i < lo {
+        lo = open_i;
+    }
+    let mut scan = ft;
+    let mut close_at = None;
+    for (j, line) in lines.iter().enumerate().skip(hi + 1) {
+        scan.feed_line(line);
+        if scan.closing_fence().is_none() {
+            close_at = Some(j);
+            break;
+        }
+        if line_span_bytes(lines, lo, j) > room {
+            break;
+        }
+    }
+    if close_at.is_some_and(|end| line_span_bytes(lines, lo, end) <= room) {
+        return close_at.map(|end| (lo, end));
+    }
+    if open_i <= lo {
+        return None;
+    }
+    hi = open_i - 1;
+    while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
+        hi -= 1;
+    }
+    if hi < lo || line_span_bytes(lines, lo, hi) > hard_cap_bytes {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
+/// Paragraph-aware window centered on the best matching line of `raw`, guaranteed UTF-8 and
+/// code-fence safe without ever cutting inside an open fenced code block.
+fn centered_snippet_with_bounds(
+    raw: &str,
+    terms: &[String],
+    q_low: &str,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> (String, usize, usize) {
+    let max_bytes = target_bytes.min(hard_cap_bytes);
+    if max_bytes == 0 {
+        return (String::new(), 0, 0);
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.is_empty() {
+        return (String::new(), 0, 0);
+    }
+    if raw.len() <= max_bytes && fence_is_closed(raw) {
+        return (raw.to_string(), 0, lines.len().saturating_sub(1));
+    }
+    let lowers: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+    let mut base = vec![0i64; lines.len()];
+    for (i, low) in lowers.iter().enumerate() {
+        let mut score = 0i64;
+        for t in terms {
+            if low.contains(t.as_str()) {
+                score += 3;
+            }
+        }
+        if q_low.len() >= 3 && low.contains(q_low) {
+            score += 5;
+        }
+        base[i] = score;
+    }
+    let any_match = base.iter().any(|&s| s > 0);
+    let mut best = 0usize;
+    let mut best_score = i64::MIN;
+    for i in 0..lines.len() {
+        if any_match && base[i] == 0 {
+            continue;
+        }
+        let lo = i.saturating_sub(3);
+        let hi = (i + 3).min(lines.len() - 1);
+        let score: i64 = base[lo..=hi].iter().sum();
+        if score > best_score {
+            best_score = score;
+            best = i;
+        }
+    }
+    let mut lo = best;
+    let mut hi = best;
+    while lo > 0 && !lines[lo - 1].trim().is_empty() {
+        lo -= 1;
+    }
+    while hi + 1 < lines.len() && !lines[hi + 1].trim().is_empty() {
+        hi += 1;
+    }
+    let mut size: usize = lines[lo..=hi].iter().map(|l| l.len() + 1).sum();
+    let mut expand_before = lo > 0;
+    while size < max_bytes {
+        if expand_before && lo > 0 {
+            lo -= 1;
+            size += lines[lo].len() + 1;
+        } else if hi + 1 < lines.len() {
+            hi += 1;
+            size += lines[hi].len() + 1;
+        } else if lo > 0 {
+            lo -= 1;
+            size += lines[lo].len() + 1;
+        } else {
+            break;
+        }
+        expand_before = !expand_before;
+    }
+    while size > max_bytes && (hi > best || lo < best) {
+        if hi.saturating_sub(best) >= best.saturating_sub(lo) && hi > best {
+            size = size.saturating_sub(lines[hi].len() + 1);
+            hi -= 1;
+        } else if lo < best {
+            size = size.saturating_sub(lines[lo].len() + 1);
+            lo += 1;
+        } else {
+            size = size.saturating_sub(lines[hi].len() + 1);
+            hi -= 1;
+        }
+    }
+    let Some((lo, hi)) = settle_fence_bounds(&lines, lo, hi, max_bytes, hard_cap_bytes) else {
+        return (String::new(), 0, 0);
+    };
+    let window = lines[lo..=hi].join("\n");
+    debug_assert!(fence_is_closed(&window));
+    (window, lo, hi)
+}
+
+#[cfg(test)]
+fn centered_snippet(
+    raw: &str,
+    terms: &[String],
+    q_low: &str,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> String {
+    centered_snippet_with_bounds(raw, terms, q_low, target_bytes, hard_cap_bytes).0
+}
+
 #[derive(Debug, Clone)]
 pub enum JumpHint {
     Web { url: String, compact_only: bool },
-    SpillFile { path: String, is_batch: bool },
+    SpillFile {
+        path: String,
+        is_batch: bool,
+        handle: Option<u64>,
+        bytes: usize,
+        lines: usize,
+    },
     None,
 }
 
@@ -1223,6 +1549,7 @@ fn format_jump_line(
     match hint {
         JumpHint::None => String::new(),
         JumpHint::Web { url, compact_only } => {
+            let url = crate::web::hide_logins(url);
             if *compact_only || budget_bytes < 1_500 {
                 if is_json {
                     "[re-run with --query \"...\" | --find \"...\"]".to_string()
@@ -1239,13 +1566,21 @@ fn format_jump_line(
                 format!("[jump: `fetch \"{url}\" --lines {s}-{e}` | `--query \"...\"`]")
             }
         }
-        JumpHint::SpillFile { path, is_batch } => {
+        JumpHint::SpillFile {
+            path,
+            is_batch,
+            handle,
+            bytes,
+            lines,
+        } => {
             if *is_batch {
                 if budget_bytes < 1_500 {
                     format!("[see batch spill L{s}-{e}]")
                 } else {
                     format!("[see full batch file below (L{s}-{e})]")
                 }
+            } else if let Some(id) = handle {
+                crate::ledger::format_spill_footer(*id, *bytes, *lines, s, path)
             } else if is_json {
                 format!("[full output saved to: {path} — inspect with `jq` / `rg`]")
             } else {
@@ -1298,10 +1633,39 @@ pub(crate) fn extract_query_chunks(
     line_offset: usize,
     jump_hint: &JumpHint,
 ) -> String {
-    let profile = DocProfile::analyze(text, kind_hint, true);
-    let kind = profile.kind;
-    let base_chunks = profile.chunks;
-    let sub_chunks = split_for_bm25(text, &base_chunks);
+    extract_query_chunks_with_structure(
+        text,
+        query,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        None,
+    )
+}
+
+/// `extract_query_chunks` reusing a cached structure built for exactly `text`
+/// with the `md` hint; any mismatch falls back to a fresh analyze.
+pub(crate) fn extract_query_chunks_with_structure(
+    text: &str,
+    query: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    structure: Option<&CachedStructure>,
+) -> String {
+    let structure = md_structure_for(structure, text, kind_hint);
+    let owned_profile;
+    let owned_sub_chunks;
+    let (kind, base_chunks, sub_chunks): (DocKind, &[Chunk], &[Chunk]) = match structure {
+        Some(s) => (s.kind, &s.chunks, &s.sub_chunks),
+        None => {
+            owned_profile = DocProfile::analyze(text, kind_hint, true);
+            owned_sub_chunks = split_for_bm25(text, &owned_profile.chunks);
+            (owned_profile.kind, &owned_profile.chunks, &owned_sub_chunks)
+        }
+    };
     let terms = query_terms(query);
 
     if sub_chunks.is_empty() || terms.is_empty() {
@@ -1309,12 +1673,13 @@ pub(crate) fn extract_query_chunks(
         if budget_bytes > 0 {
             let rem = budget_bytes.saturating_sub(res.len());
             if rem > 0 {
-                res.push_str(&smart_digest(
+                res.push_str(&smart_digest_with_structure(
                     text,
                     rem,
                     kind_hint,
                     line_offset,
                     jump_hint,
+                    structure,
                 ));
             }
             return truncate_utf8_fence_safe(&res, budget_bytes);
@@ -1337,7 +1702,7 @@ pub(crate) fn extract_query_chunks(
     let mut touched: Vec<usize> = Vec::new();
     let mut total_len = 0usize;
 
-    for c in &sub_chunks {
+    for c in sub_chunks {
         let mut body_count = 0usize;
         for_each_bm25_token(&text[c.byte_start..c.byte_end], |tok| {
             body_count += 1;
@@ -1405,7 +1770,7 @@ pub(crate) fn extract_query_chunks(
 
     if scored.is_empty() {
         let header = format!("[no matches for query '{query}' — showing document map]\n");
-        let digest = smart_digest(
+        let digest = smart_digest_with_structure(
             text,
             if budget_bytes == 0 {
                 4096
@@ -1415,6 +1780,7 @@ pub(crate) fn extract_query_chunks(
             kind_hint,
             line_offset,
             jump_hint,
+            structure,
         );
         let out = format!("{header}{digest}");
         return if budget_bytes > 0 {
@@ -1459,39 +1825,73 @@ pub(crate) fn extract_query_chunks(
     let mut excluded = HashSet::new();
     let mut out = String::new();
     let per_hit_fallback_cap = body_budget.max(180);
+    let mut emitted_hits = 0usize;
 
-    for (pos, &idx) in chosen_indices.iter().enumerate() {
-        if pos > 0 {
-            out.push_str("\n---\n");
-        }
+    for &idx in &chosen_indices {
+        let sep = if emitted_hits > 0 { "\n---\n" } else { "" };
         let c = &sub_chunks[idx];
-        excluded.insert(c.start_line);
-        let s = c.start_line + line_offset;
-        let e = c.end_line + line_offset;
+        let raw_slice_full = &text[c.byte_start..c.byte_end];
+        let trimmed_lead_lines = raw_slice_full
+            .len()
+            .saturating_sub(raw_slice_full.trim_start().len());
+        let leading_newlines = raw_slice_full[..trimmed_lead_lines]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let raw_slice = raw_slice_full.trim();
+        let est_s = c.start_line + line_offset;
+        let est_e = c.end_line + line_offset;
+        let est_tag_len = if c.breadcrumb.is_empty() {
+            format!("[in: L{est_s}-{est_e}]\n").len() + 4
+        } else {
+            format!("[in: {} (L{est_s}-{est_e})]\n", c.breadcrumb).len() + 4
+        };
+        let overhead = out.len() + sep.len() + est_tag_len;
+        let avail = eff_budget
+            .saturating_sub(overhead + jump_str.len() + 32)
+            .min(per_hit_fallback_cap);
+        let hard_cap = eff_budget.saturating_sub(overhead + 1);
+        if avail == 0 || hard_cap == 0 {
+            break;
+        }
+        let (snippet, rel_lo, rel_hi) =
+            centered_snippet_with_bounds(raw_slice, &terms, &q_low, avail, hard_cap);
+        if snippet.trim().is_empty() {
+            continue;
+        }
+        let s = c.start_line + leading_newlines + rel_lo + line_offset;
+        let e = c.start_line + leading_newlines + rel_hi + line_offset;
         let tag = if c.breadcrumb.is_empty() {
             format!("[in: L{s}-{e}]\n")
         } else {
             format!("[in: {} (L{s}-{e})]\n", c.breadcrumb)
         };
-        let raw_slice = text[c.byte_start..c.byte_end].trim();
-        let avail = eff_budget
-            .saturating_sub(out.len() + tag.len() + jump_str.len() + 32)
-            .min(per_hit_fallback_cap);
-        if avail == 0 {
-            break;
-        }
+        excluded.insert(c.start_line);
+        out.push_str(sep);
         out.push_str(&tag);
-        let snippet = if raw_slice.len() <= avail {
-            output::fit_utf8_fence_safe(raw_slice, avail, output::CutMode::Head)
-        } else {
-            truncate_utf8_fence_safe(raw_slice, avail)
-        };
-        out.push_str(&snippet);
+        out.push_str(snippet.trim_end_matches('\n'));
         out.push('\n');
+        emitted_hits += 1;
+    }
+
+    if emitted_hits == 0 {
+        let digest = smart_digest_with_structure(
+            text,
+            eff_budget,
+            kind_hint,
+            line_offset,
+            jump_hint,
+            structure,
+        );
+        return if budget_bytes > 0 && digest.len() > budget_bytes {
+            truncate_utf8_fence_safe(&digest, budget_bytes)
+        } else {
+            digest
+        };
     }
 
     let rem_space = eff_budget.saturating_sub(out.len() + jump_str.len() + 8);
-    let index_line = format_section_index(&base_chunks, &excluded, line_offset, rem_space);
+    let index_line = format_section_index(base_chunks, &excluded, line_offset, rem_space);
     if !index_line.is_empty() {
         out.push('\n');
         out.push_str(&index_line);
@@ -1508,18 +1908,39 @@ pub(crate) fn extract_query_chunks(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn extract_find_with_breadcrumbs(
     text: &str,
     pattern: &str,
     line_offset: usize,
+) -> Result<String, (i32, String)> {
+    extract_find_with_breadcrumbs_cached(text, pattern, line_offset, None)
+}
+
+/// `--find` with breadcrumbs, reusing the cached no-hint find map when it was
+/// built for exactly `text`; otherwise builds it fresh as before caching.
+pub(crate) fn extract_find_with_breadcrumbs_cached(
+    text: &str,
+    pattern: &str,
+    line_offset: usize,
+    structure: Option<&CachedStructure>,
 ) -> Result<String, (i32, String)> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(true)
         .build(pattern)
         .map_err(|e| (2, format!("fetch --find: invalid regex '{pattern}': {e}")))?;
 
-    let kind = classify_doc(text, None);
-    let chunks = parse_chunks(text, kind);
+    let owned_chunks;
+    let chunks: &[Chunk] = match structure
+        .filter(|s| s.applies_to(text))
+        .and_then(|s| s.find_chunks.as_deref())
+    {
+        Some(f) => f,
+        None => {
+            owned_chunks = parse_chunks(text, classify_doc(text, None));
+            &owned_chunks
+        }
+    };
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
         return Ok(format!("[no matches for '{pattern}']"));
@@ -1551,7 +1972,7 @@ pub(crate) fn extract_find_with_breadcrumbs(
         }
         let s = lo + 1 + line_offset;
         let e = hi + 1 + line_offset;
-        if let Some(bc) = find_chunk_breadcrumb(&chunks, lo + 1) {
+        if let Some(bc) = find_chunk_breadcrumb(chunks, lo + 1) {
             out.push_str(&format!("[in: {bc} (L{s}-{e})]\n"));
         } else {
             out.push_str(&format!("[in: L{s}-{e}]\n"));
@@ -2589,7 +3010,15 @@ fn digest_flat_thread_with_profile(
     };
     let avail = budget_bytes.saturating_sub(jump.len() + 48);
     let (lead_budget, tail_budget) = if !error_blocks.is_empty() {
-        ((avail * 24) / 100, (avail * 24) / 100)
+        // Start and end share what the error lines do not need, at least 24 % each.
+        let need: usize = error_blocks
+            .iter()
+            .flat_map(|b| &all_lines[b.start_idx..=b.end_idx.min(all_lines.len() - 1)])
+            .map(|l| l.len().min(400) + 8)
+            .sum::<usize>()
+            + 160;
+        let ends = avail.saturating_sub(need).max(avail * 48 / 100);
+        (ends / 2, ends / 2)
     } else {
         ((avail * 36) / 100, (avail * 32) / 100)
     };
@@ -2856,6 +3285,18 @@ fn pick_jump_target(
     (Some((start + line_offset, end + line_offset)), None)
 }
 
+/// Returns how far `lead` covers `text` in source bytes (stopping before any synthetic fence closer).
+fn lead_covered_end(text: &str, lead: &str) -> usize {
+    let start = text.len() - text.trim_start().len();
+    let source = text.as_bytes().get(start..).unwrap_or(&[]);
+    let lead_bytes = lead.as_bytes();
+    let mut i = 0usize;
+    while i < source.len() && i < lead_bytes.len() && source[i] == lead_bytes[i] {
+        i += 1;
+    }
+    start + i
+}
+
 /// Content-aware budget-adaptive digest (Zoom 0..3) strictly bounded by `budget_bytes`.
 pub fn smart_digest(
     text: &str,
@@ -2871,7 +3312,7 @@ pub fn smart_digest(
         line_offset,
         jump_hint,
         BuildLogPolicy {
-            exit_failed: kind_hint == Some("log"),
+            exit_failed: matches!(kind_hint, Some("log" | "failed")),
             preserve_warnings: false,
             force_fold_warnings: false,
         },
@@ -2886,11 +3327,74 @@ pub(crate) fn smart_digest_with_policy(
     jump_hint: &JumpHint,
     log_policy: BuildLogPolicy,
 ) -> String {
+    smart_digest_with_policy_and_structure(
+        text,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        log_policy,
+        None,
+    )
+}
+
+/// `smart_digest` reusing a cached Markdown structure instead of
+/// re-analyzing. For `DocKind::Markdown` every zoom level reads only
+/// `kind`, `chunks`, and `total_lines` from the profile (line signals and
+/// JSON fields are consulted only for BuildLog/Flat/Json), so the synthetic
+/// profile below is exact. Any other kind, hint, or a structure built for
+/// different text falls back to the full analyze.
+pub(crate) fn smart_digest_with_structure(
+    text: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    structure: Option<&CachedStructure>,
+) -> String {
+    smart_digest_with_policy_and_structure(
+        text,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        BuildLogPolicy {
+            exit_failed: matches!(kind_hint, Some("log" | "failed")),
+            preserve_warnings: false,
+            force_fold_warnings: false,
+        },
+        structure,
+    )
+}
+
+fn smart_digest_with_policy_and_structure(
+    text: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    log_policy: BuildLogPolicy,
+    structure: Option<&CachedStructure>,
+) -> String {
     if budget_bytes == 0 || text.len() <= budget_bytes {
         return text.to_string();
     }
 
-    let profile = DocProfile::analyze(text, kind_hint, true);
+    let profile = match md_structure_for(structure, text, kind_hint) {
+        Some(s) if s.kind == DocKind::Markdown => {
+            let segments = collect_segments(text).0;
+            DocProfile {
+                kind: DocKind::Markdown,
+                total_lines: segments.len().max(1),
+                parsed_json: None,
+                json_parse_attempted: false,
+                line_signals: vec![SIG_UNCOMPUTED; segments.len()],
+                chunks: s.chunks.clone(),
+                segments,
+            }
+        }
+        _ => DocProfile::analyze(text, kind_hint, true),
+    };
     let kind = profile.kind;
     let chunks = &profile.chunks;
     let total_lines = profile.total_lines.max(1);
@@ -3031,15 +3535,20 @@ pub(crate) fn smart_digest_with_policy(
             log_policy,
         ),
         DocKind::Markdown | DocKind::Code | DocKind::Diff => {
-            let lead_budget = ((budget_bytes * 36) / 100).min(5_500);
-            let mut lead_source_end = text.len();
-            let mut map_start_idx = 0usize;
-            if let Some(second) = chunks.get(1) {
-                lead_source_end = second.byte_start;
-                map_start_idx = 1;
+            // 70% of an 8,800 B budget reaches the 5,500 B ceiling from byte 0 so a short badge
+            // block before the second heading cannot hide the opening code sample.
+            let lead_budget = ((budget_bytes * 70) / 100).min(5_500);
+            let lead = truncate_utf8_fence_safe(text.trim_start(), lead_budget);
+            let lead_source_end = lead_covered_end(text, &lead);
+            let mut map_start_idx = chunks
+                .iter()
+                .position(|c| c.byte_end > lead_source_end)
+                .unwrap_or(chunks.len());
+            if map_start_idx < chunks.len() && chunks[map_start_idx].is_boilerplate {
+                while map_start_idx > 0 && chunks[map_start_idx - 1].is_boilerplate {
+                    map_start_idx -= 1;
+                }
             }
-            let lead_raw = text[..lead_source_end].trim();
-            let lead = truncate_utf8_fence_safe(lead_raw, lead_budget);
             let lead_end_line = lead.lines().count().max(1);
             let (z1_range, z1_sec) =
                 pick_jump_target(chunks, map_start_idx, lead_end_line, total_lines, line_offset);
@@ -3081,6 +3590,152 @@ pub(crate) fn smart_digest_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Notes, printed source or a status page that mention an error are not a build log: a failed
+    /// command that printed 23 KB of them once got 463 bytes back although 8,800 were allowed.
+    #[test]
+    fn text_that_mentions_an_error_is_not_cut_down_like_a_build_log() {
+        let notes = |marks: &[usize]| -> String {
+            (1..=300)
+                .map(|i| {
+                    if marks.contains(&i) {
+                        format!("n{i:03} next: check worker.log for error lines and Traceback, then stop\n")
+                    } else {
+                        format!("n{i:03} plain words about the plan, the budget and the people who read it\n")
+                    }
+                })
+                .collect()
+        };
+        for marks in [&[23usize][..], &[299], &[23, 90, 200, 280]] {
+            let text = notes(marks);
+            for hint in [None, Some("failed")] {
+                let d = smart_digest(&text, 8_800, hint, 0, &JumpHint::None);
+                assert!(!d.contains("[build/test log:"), "{marks:?} {hint:?}: {d}");
+                assert!(d.len() > 6_000 && d.len() <= 8_800, "{marks:?} {hint:?}: {} bytes", d.len());
+                assert!(d.contains("n001 ") && d.contains("n300 "), "{marks:?} {hint:?}: {d}");
+                for m in marks {
+                    assert!(d.contains(&format!("n{m:03} next")), "{marks:?} {hint:?} {m}: {d}");
+                }
+            }
+        }
+        // A real build log stays short and leads with its error, also from an unknown wrapper.
+        let mut log: String = (0..300).map(|i| format!("   Compiling crate_{i} v1.0.{i}\n")).collect();
+        log.push_str("error[E0308]: mismatched types\n  --> src/main.rs:4:5\n");
+        log.extend((0..200).map(|i| format!("   Compiling other_{i} v1.0.{i}\n")));
+        for hint in [None, Some("failed"), Some("log")] {
+            let d = smart_digest(&log, 8_800, hint, 0, &JumpHint::None);
+            assert!(d.contains("E0308") && d.len() < 1_500, "{hint:?}: {} {d}", d.len());
+        }
+    }
+
+    #[test]
+    fn cached_structure_matches_fresh_query_find_and_digest() {
+        let mut doc = String::from("# Title\n\nIntro about widgets.\n\n");
+        for i in 0..12 {
+            doc.push_str(&format!(
+                "## Section {i}\nWidgets and gizmos in part {i}, with keywordbravo{i} details and filler prose to grow the body.\n\n"
+            ));
+        }
+        let structure = CachedStructure::build_for_cache(&doc);
+        assert!(structure.applies_to(&doc));
+        assert_eq!(structure.kind, DocKind::Markdown);
+
+        let fresh = extract_query_chunks(&doc, "gizmos keywordbravo7", 1200, Some("md"), 0, &JumpHint::None);
+        let cached = extract_query_chunks_with_structure(
+            &doc,
+            "gizmos keywordbravo7",
+            1200,
+            Some("md"),
+            0,
+            &JumpHint::None,
+            Some(&structure),
+        );
+        assert_eq!(cached, fresh);
+
+        let fresh_miss = extract_query_chunks(&doc, "zzznomatch", 900, Some("md"), 0, &JumpHint::None);
+        let cached_miss = extract_query_chunks_with_structure(
+            &doc,
+            "zzznomatch",
+            900,
+            Some("md"),
+            0,
+            &JumpHint::None,
+            Some(&structure),
+        );
+        assert_eq!(cached_miss, fresh_miss);
+
+        let fresh_find = extract_find_with_breadcrumbs(&doc, "gizmos", 0).unwrap();
+        let cached_find = extract_find_with_breadcrumbs_cached(&doc, "gizmos", 0, Some(&structure)).unwrap();
+        assert_eq!(cached_find, fresh_find);
+
+        for budget in [200usize, 700, 1500] {
+            let fresh_digest = smart_digest(&doc, budget, Some("md"), 0, &JumpHint::None);
+            let cached_digest =
+                smart_digest_with_structure(&doc, budget, Some("md"), 0, &JumpHint::None, Some(&structure));
+            assert_eq!(cached_digest, fresh_digest, "budget {budget}");
+        }
+
+        // Serde round-trip (the on-disk sidecar format) keeps it applicable.
+        let json = serde_json::to_string(&structure).unwrap();
+        let back: CachedStructure = serde_json::from_str(&json).unwrap();
+        assert!(back.applies_to(&doc));
+        assert_eq!(back.chunks.len(), structure.chunks.len());
+        assert_eq!(back.sub_chunks.len(), structure.sub_chunks.len());
+    }
+
+    #[test]
+    fn cached_find_uses_no_hint_classification_like_fresh_find() {
+        // Fresh --find classifies with no hint (Code here), while the cached
+        // md-hint analyze lands on another kind: the separate find map must
+        // reproduce the fresh breadcrumbs exactly.
+        let doc = "# Title\n\nIntro alpha_marker prose.\nfn alpha() {\nfn beta() {\nfn gamma() {\nMore alpha_marker prose.\n";
+        let structure = CachedStructure::build_for_cache(doc);
+        let fresh = extract_find_with_breadcrumbs(doc, "alpha_marker", 0).unwrap();
+        let cached = extract_find_with_breadcrumbs_cached(doc, "alpha_marker", 0, Some(&structure)).unwrap();
+        assert_eq!(cached, fresh);
+    }
+
+    #[test]
+    fn cached_structure_rejects_other_text_versions_and_bad_ranges() {
+        let doc = "# A\n\nalpha text\n\n## B\nbeta gizmo text\n\n## C\ngamma\n";
+        let structure = CachedStructure::build_for_cache(doc);
+        assert!(structure.applies_to(doc));
+
+        // Different text (e.g. a --section substring): never applied.
+        assert!(!structure.applies_to(&doc[..doc.len() - 3]));
+        let other = doc.replace("gamma", "GAMMA!");
+        assert!(!structure.applies_to(&other));
+
+        let mut wrong_version = structure.clone();
+        wrong_version.version = CACHED_STRUCTURE_VERSION + 1;
+        assert!(!wrong_version.applies_to(doc));
+
+        let mut out_of_bounds = structure.clone();
+        out_of_bounds.sub_chunks.last_mut().unwrap().byte_end = doc.len() + 5;
+        assert!(!out_of_bounds.applies_to(doc));
+        // Consumers fall back to the fresh path instead of slicing past the end.
+        let fresh = extract_query_chunks(doc, "gizmo", 600, Some("md"), 0, &JumpHint::None);
+        let guarded = extract_query_chunks_with_structure(
+            doc,
+            "gizmo",
+            600,
+            Some("md"),
+            0,
+            &JumpHint::None,
+            Some(&out_of_bounds),
+        );
+        assert_eq!(guarded, fresh);
+
+        let multibyte = "# Ünïcödé\n\n## Ä\nätext\n\n## Ö\nötext\n";
+        let mut split_char = CachedStructure::build_for_cache(multibyte);
+        split_char.chunks[0].byte_end = 3; // inside 'Ü'
+        assert!(!split_char.applies_to(multibyte));
+
+        // Non-md hint never uses the md-hint structure.
+        let plain = smart_digest(doc, 40, None, 0, &JumpHint::None);
+        let with_struct = smart_digest_with_structure(doc, 40, None, 0, &JumpHint::None, Some(&structure));
+        assert_eq!(with_struct, plain);
+    }
 
     #[test]
     fn fence_tracker_ignores_hashes_inside_code_and_closes_cut_fences() {
@@ -3349,7 +4004,11 @@ mod tests {
         let jump_part = out.split("[jump:").nth(1).expect("expected [jump: line");
         assert!(!jump_part.contains("--lines 1-"), "jump should not target L1 title: {jump_part}");
         assert!(!jump_part.contains("--section \"Struct String\""), "jump should not target top title: {jump_part}");
-        assert!(jump_part.contains("--section \"Implementations\""), "expected body jump target: {jump_part}");
+        assert!(
+            jump_part.contains("--section \"Examples\"")
+                || jump_part.contains("--section \"Implementations\""),
+            "expected a body section after the lead: {jump_part}"
+        );
 
         // Check BM25 breadcrumbs on deep headings with links
         let q = extract_query_chunks(&doc, "panics method_050", 2_000, Some("md"), 0, &JumpHint::None);
@@ -3610,5 +4269,70 @@ mod tests {
             out.contains("Target Section") && out.contains("needle_alpha_token"),
             "sparse BM25 missed target chunk: {out}"
         );
+    }
+
+    #[test]
+    fn digest_lead_includes_code_past_the_second_heading() {
+        let mut doc = String::from(
+            "# Title\n\nbadge badges badges\n\n## Overview\n\nShort overview before the sample.\n\n",
+        );
+        while doc.len() < 3_800 {
+            doc.push_str("padding keeps the sample past the old 36 percent lead.\n");
+        }
+        doc.push_str("```rust\nfn echo() { TcpListener::bind(\"127.0.0.1:8080\"); }\n```\n\n");
+        while doc.len() < 9_200 {
+            doc.push_str(
+                "## Later section\n\nThis section is only a map entry after the lead.\n\n",
+            );
+        }
+        let out = smart_digest(&doc, 8_800, Some("md"), 0, &JumpHint::None);
+        let sample = out
+            .find("TcpListener::bind")
+            .unwrap_or_else(|| panic!("missing opening sample:\n{out}"));
+        let map_at = out.find("--- map").unwrap_or(out.len());
+        assert!(
+            sample < map_at,
+            "sample landed in the map instead of the lead:\n{out}"
+        );
+        assert!(out.contains("Later section"), "{out}");
+    }
+
+    #[test]
+    fn centered_snippet_and_query_chunks_never_cut_inside_open_fences() {
+        let mut raw =
+            String::from("intro paragraph without the keyword.\n\n```rust\nfn main() {\n");
+        raw.push_str("    let listener = TcpListener::bind(\"127.0.0.1:8080\");\n");
+        for i in 0..24 {
+            raw.push_str(&format!("    let step_{i} = {i};\n"));
+        }
+        raw.push_str("    socket.write_all(&buf);\n}\n```\n");
+        let terms = vec!["tcplistener".to_string()];
+        let out = centered_snippet(&raw, &terms, "tcplistener", 180, 1_500);
+        assert!(fence_is_closed(&out), "{out}");
+        assert!(out.contains("```rust"), "lost fence opener:\n{out}");
+        assert!(
+            out.contains("write_all"),
+            "fence should extend through the closer:\n{out}"
+        );
+
+        let mut huge =
+            String::from("intro paragraph with tcplistener mention.\n\n```rust\nfn main() {\n");
+        huge.push_str("    let listener = TcpListener::bind(\"127.0.0.1:8080\");\n");
+        for i in 0..200 {
+            huge.push_str(&format!("    let padding_{i} = {i};\n"));
+        }
+        huge.push_str("    socket.write_all(&buf);\n}\n```\n");
+        let dropped = centered_snippet(&huge, &terms, "tcplistener", 180, 600);
+        assert!(fence_is_closed(&dropped), "{dropped}");
+        assert!(
+            !dropped.contains("fn main()"),
+            "unclosable fence should be dropped before opener rather than cut mid-block:\n{dropped}"
+        );
+
+        // End-to-end query extraction under a tight total budget must never cut mid-fence.
+        let full_doc = format!("# Networking\n\n## Server\n{huge}\n## Notes\nPlain tcplistener note.\n");
+        let q_out = extract_query_chunks(&full_doc, "tcplistener", 500, Some("md"), 0, &JumpHint::None);
+        assert!(q_out.len() <= 500, "{}", q_out.len());
+        assert!(fence_is_closed(&q_out), "unclosed fence in query output:\n{q_out}");
     }
 }
