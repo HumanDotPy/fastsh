@@ -341,18 +341,18 @@ fn parse_checksum_line(line: &str, algo: HashAlgo) -> Option<(&str, String)> {
         Some(r) => (true, r),
         None => (false, trimmed),
     };
+    // Shortest valid form is `<hex>\t<1-byte name>`.
     if rest.len() < expected_hex_len + 2 {
         return None;
     }
     let bytes = rest.as_bytes();
-    if !bytes[..expected_hex_len]
-        .iter()
-        .all(|b| b.is_ascii_hexdigit())
-    {
+    // Validate raw ASCII hex bytes BEFORE slicing `rest`, so a multi-byte UTF-8
+    // char straddling `expected_hex_len` can never hit a char-boundary panic.
+    if !bytes[..expected_hex_len].iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let hex_part = &rest[..expected_hex_len];
-    // Standard GNU has two spaces or space + '*', and tolerate single tab separator
+    // Standard GNU has two spaces or space + '*', and tolerate a single tab separator
     // followed by a non-empty filename.
     let file_part = if bytes.len() > expected_hex_len + 2
         && bytes[expected_hex_len] == b' '
@@ -821,16 +821,28 @@ mod tests {
 
     #[test]
     fn parse_checksum_line_utf8_boundary_and_short_tab_filename() {
-        // Multi-byte UTF-8 char straddling offset 32 must not panic.
+        // Multi-byte UTF-8 char straddling the hex boundary must not panic.
         let mut bad = "a".repeat(31);
-        bad.push_str("é  file.txt");
+        bad.push_str("\u{e9}  file.txt");
         assert!(parse_checksum_line(&bad, HashAlgo::Md5).is_none());
+        let mut bad2 = "a".repeat(32);
+        bad2.push_str("\u{e9}file.txt");
+        assert!(parse_checksum_line(&bad2, HashAlgo::Md5).is_none());
 
-        // 1-byte filename with tab separator must be accepted.
+        // 1-byte filename with tab separator is accepted.
         let hex = "d41d8cd98f00b204e9800998ecf8427e";
-        let line = format!("{hex}\ta");
-        let parsed = parse_checksum_line(&line, HashAlgo::Md5).expect("tab + 1-byte filename");
+        let tab_line = format!("{hex}\ta");
+        let parsed = parse_checksum_line(&tab_line, HashAlgo::Md5)
+            .expect("tab + 1-byte filename");
         assert_eq!(parsed.0, hex);
         assert_eq!(parsed.1, "a");
+
+        // 1-byte filename with GNU two-space / binary separators.
+        assert_eq!(parse_checksum_line(&format!("{hex}  a"), HashAlgo::Md5).unwrap().1, "a");
+        assert_eq!(parse_checksum_line(&format!("{hex} *a"), HashAlgo::Md5).unwrap().1, "a");
+
+        // Empty filenames are rejected.
+        assert!(parse_checksum_line(&format!("{hex}  "), HashAlgo::Md5).is_none());
+        assert!(parse_checksum_line(&format!("{hex}\t"), HashAlgo::Md5).is_none());
     }
 }

@@ -1,0 +1,929 @@
+//! Bounded persistent pool of authoritative read-only `git cat-file` workers.
+//!
+//! Accelerates repeated pure read-only Git queries (`git rev-parse <rev>`,
+//! `git show <rev>:<path>` for blobs, and `git cat-file -p/-t/-s/-e <obj>`) from
+//! ~40-80 ms per Windows process spawn down to ~1 ms per query without re-implementing
+//! Git internals or touching mutable operations.
+//!
+//! Safety & correctness guarantees:
+//! - Always delegates to the real resolved `git.exe` binary.
+//! - Keyed by `(canonical_git_exe, canonical_git_dir, WorkerKind)` so separate repos
+//!   and linked worktrees (each with its own `.git/worktrees/<name>` gitdir) never share state.
+//! - Evicts workers when `objects/pack` mtime changes, on idle TTL (45s), on LRU cap (6),
+//!   or immediately before mutating Git commands (`gc`, `repack`, `prune`, `worktree`, etc.)
+//!   so Windows packfiles/worktrees are never held open.
+//! - Every worker process is attached to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object
+//!   so no orphan `git.exe` can survive `fastsh` termination.
+//! - Falls back transparently to normal `ManagedChild::spawn` on any unrecognized flag,
+//!   non-blob object (e.g. `git show HEAD:dir`), missing/ambiguous ref, custom Git env var,
+//!   or I/O error so exit codes and stderr stay 100% identical to Git.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use parking_lot::Mutex;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+use windows_sys::Win32::System::Threading::{WaitForSingleObject, DETACHED_PROCESS};
+
+use crate::runner_win::{create_kill_on_close_job_pub, ExternalResult, OwnedHandle};
+use crate::session::Stream;
+use crate::shell::OutputTap;
+
+const MAX_POOLED_WORKERS: usize = 6;
+const WORKER_IDLE_TTL: Duration = Duration::from_secs(45);
+const MAX_DRAIN_BLOB_BYTES: usize = 32 * 1024 * 1024;
+const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WorkerKind {
+    BatchCheck,
+    Batch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    git_exe: PathBuf,
+    git_dir: PathBuf,
+    kind: WorkerKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadOnlyGitQuery {
+    RevParse { rev: String },
+    ShowBlob { spec: String },
+    CatFilePretty { obj: String },
+    CatFileType { obj: String },
+    CatFileSize { obj: String },
+    CatFileExists { obj: String },
+}
+
+struct PooledWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    pack_dir: PathBuf,
+    pack_mtime: Option<SystemTime>,
+    last_used: Instant,
+}
+
+impl PooledWorker {
+    fn spawn(
+        git_exe: &Path,
+        git_dir: &Path,
+        common_git_dir: &Path,
+        kind: WorkerKind,
+    ) -> Result<Self, String> {
+        let flag = match kind {
+            WorkerKind::BatchCheck => "--batch-check",
+            WorkerKind::Batch => "--batch",
+        };
+        let pack_dir = common_git_dir.join("objects").join("pack");
+        let pack_mtime = dir_mtime(&pack_dir);
+        let git_dir_arg = strip_verbatim_prefix(git_dir);
+
+        let mut cmd = Command::new(git_exe);
+        cmd.arg("--git-dir")
+            .arg(&git_dir_arg)
+            .arg("cat-file")
+            .arg(flag)
+            .current_dir(std::env::temp_dir())
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_PAGER", "cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("git_pool spawn failed: {e}"))?;
+
+        if let Some(job) = pool_job_object() {
+            let raw = child.as_raw_handle() as HANDLE;
+            let ok = unsafe { AssignProcessToJobObject(job.raw(), raw) };
+            if ok == 0 {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("git_pool AssignProcessToJobObject failed".to_string());
+            }
+        }
+
+        let stdin = child.stdin.take().ok_or("git_pool missing stdin")?;
+        let stdout = child.stdout.take().ok_or("git_pool missing stdout")?;
+
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::with_capacity(64 * 1024, stdout),
+            pack_dir,
+            pack_mtime,
+            last_used: Instant::now(),
+        })
+    }
+
+    fn is_healthy_and_fresh(&self) -> bool {
+        if self.last_used.elapsed() > WORKER_IDLE_TTL {
+            return false;
+        }
+        let raw = self.child.as_raw_handle() as HANDLE;
+        let wait = unsafe { WaitForSingleObject(raw, 0) };
+        if wait != WAIT_TIMEOUT_WIN32 {
+            return false;
+        }
+        dir_mtime(&self.pack_dir) == self.pack_mtime
+    }
+
+    fn query_check(&mut self, spec: &str) -> Result<Option<(String, String, usize)>, String> {
+        self.stdin
+            .write_all(spec.as_bytes())
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("git_pool write failed: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("git_pool read failed: {e}"))?;
+        if n == 0 {
+            return Err("git_pool EOF".to_string());
+        }
+        self.last_used = Instant::now();
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() == 3 && parts[0].len() == 40 && parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let size = parts[2]
+                .parse::<usize>()
+                .map_err(|_| format!("git_pool bad size: {trimmed}"))?;
+            Ok(Some((parts[0].to_string(), parts[1].to_string(), size)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn query_blob(
+        &mut self,
+        spec: &str,
+        max_pipe_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, usize)>, String> {
+        self.stdin
+            .write_all(spec.as_bytes())
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("git_pool write failed: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("git_pool read failed: {e}"))?;
+        if n == 0 {
+            return Err("git_pool EOF".to_string());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() != 3
+            || parts[0].len() != 40
+            || !parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            self.last_used = Instant::now();
+            return Ok(None);
+        }
+        let obj_type = parts[1];
+        let size = parts[2]
+            .parse::<usize>()
+            .map_err(|_| format!("git_pool bad blob size: {trimmed}"))?;
+
+        if size > MAX_DRAIN_BLOB_BYTES {
+            // Too large to drain cleanly over persistent pipe; caller will discard worker & fallback.
+            return Err("git_pool blob exceeds drain cap".to_string());
+        }
+
+        let keep = if obj_type == "blob" {
+            size.min(max_pipe_bytes)
+        } else {
+            0
+        };
+        let mut out = vec![0u8; keep];
+        if keep > 0 {
+            self.stdout
+                .read_exact(&mut out)
+                .map_err(|e| format!("git_pool read body failed: {e}"))?;
+        }
+        let mut rem = size - keep;
+        let mut discard = [0u8; 8192];
+        while rem > 0 {
+            let chunk = rem.min(discard.len());
+            self.stdout
+                .read_exact(&mut discard[..chunk])
+                .map_err(|e| format!("git_pool drain body failed: {e}"))?;
+            rem -= chunk;
+        }
+        // Consume trailing LF written by `git cat-file --batch`.
+        let mut lf = [0u8; 1];
+        self.stdout
+            .read_exact(&mut lf)
+            .map_err(|e| format!("git_pool trailing lf failed: {e}"))?;
+
+        self.last_used = Instant::now();
+        if obj_type != "blob" {
+            return Ok(None);
+        }
+        Ok(Some((out, size.saturating_sub(keep))))
+    }
+}
+
+impl Drop for PooledWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct PoolEntry {
+    worker: Arc<Mutex<Option<PooledWorker>>>,
+    common_git_dir: PathBuf,
+    last_touched: Instant,
+}
+
+struct GitWorkerPool {
+    entries: Mutex<HashMap<PoolKey, PoolEntry>>,
+}
+
+impl GitWorkerPool {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_or_create_slot(
+        &self,
+        key: PoolKey,
+        common_git_dir: PathBuf,
+    ) -> Arc<Mutex<Option<PooledWorker>>> {
+        let mut guard = self.entries.lock();
+        let now = Instant::now();
+        // Opportunistically evict expired entries.
+        guard.retain(|_, e| now.duration_since(e.last_touched) <= WORKER_IDLE_TTL);
+        if let Some(entry) = guard.get_mut(&key) {
+            entry.last_touched = now;
+            return entry.worker.clone();
+        }
+        if guard.len() >= MAX_POOLED_WORKERS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, e)| e.last_touched)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        let slot = Arc::new(Mutex::new(None));
+        guard.insert(
+            key,
+            PoolEntry {
+                worker: slot.clone(),
+                common_git_dir,
+                last_touched: now,
+            },
+        );
+        slot
+    }
+
+    fn evict_repo(&self, git_dir: &Path, common_git_dir: &Path) {
+        let mut guard = self.entries.lock();
+        guard.retain(|k, e| k.git_dir != git_dir && e.common_git_dir != common_git_dir);
+    }
+
+    #[cfg(test)]
+    fn clear_all(&self) {
+        self.entries.lock().clear();
+    }
+}
+
+fn global_pool() -> &'static GitWorkerPool {
+    static POOL: OnceLock<GitWorkerPool> = OnceLock::new();
+    POOL.get_or_init(GitWorkerPool::new)
+}
+
+fn pool_job_object() -> Option<&'static OwnedHandle> {
+    static JOB: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+    JOB.get_or_init(|| create_kill_on_close_job_pub().ok())
+        .as_ref()
+}
+
+fn dir_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Checks whether `env` sets any Git repository-override variable that alters repo/object lookup.
+fn has_custom_git_env(env: &HashMap<OsString, OsString>) -> bool {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+    ];
+    env.keys().any(|k| {
+        let s = k.to_string_lossy();
+        SENSITIVE_KEYS
+            .iter()
+            .any(|sk| s.eq_ignore_ascii_case(sk))
+    })
+}
+
+fn is_pool_disabled(env: &HashMap<OsString, OsString>) -> bool {
+    env.iter().any(|(k, v)| {
+        k.to_string_lossy().eq_ignore_ascii_case("FASTSH_NO_GIT_POOL")
+            && matches!(v.to_string_lossy().trim(), "1" | "true" | "TRUE" | "yes")
+    })
+}
+
+fn is_real_git_binary(program: &Path) -> bool {
+    let is_git = program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("git.exe"));
+    if !is_git {
+        return false;
+    }
+    let in_cmd_wrapper = program
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("cmd"));
+    if in_cmd_wrapper {
+        return false;
+    }
+    std::fs::metadata(program).is_ok_and(|m| m.is_file() && m.len() > 256 * 1024)
+}
+
+/// Resolves `(canonical_git_dir, canonical_common_git_dir)` for `dir`, supporting both normal
+/// `.git/` directories and linked worktree `.git` gitdir pointer files.
+pub(crate) fn discover_git_dirs(start_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut cur = start_dir.to_path_buf();
+    loop {
+        let dot_git = cur.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            if meta.is_dir() {
+                let canon = std::fs::canonicalize(&dot_git).ok()?;
+                return Some((canon.clone(), canon));
+            }
+            if meta.is_file() {
+                let text = std::fs::read_to_string(&dot_git).ok()?;
+                let first = text.lines().next()?.trim();
+                let target = first.strip_prefix("gitdir:")?.trim();
+                let target_path = if Path::new(target).is_absolute() {
+                    PathBuf::from(target)
+                } else {
+                    cur.join(target)
+                };
+                let git_dir = std::fs::canonicalize(&target_path).ok()?;
+                let commondir_file = git_dir.join("commondir");
+                let common_dir = if let Ok(rel) = std::fs::read_to_string(&commondir_file) {
+                    let rel_t = rel.trim();
+                    let p = if Path::new(rel_t).is_absolute() {
+                        PathBuf::from(rel_t)
+                    } else {
+                        git_dir.join(rel_t)
+                    };
+                    std::fs::canonicalize(&p).unwrap_or_else(|_| git_dir.clone())
+                } else {
+                    git_dir.clone()
+                };
+                return Some((git_dir, common_dir));
+            }
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn is_safe_rev_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.contains(['\n', '\r', '\0', ' ', '\t'])
+        && !s.contains("..")
+}
+
+/// Parses `git` arguments into `(effective_cwd, ReadOnlyGitQuery)` if the invocation is a pure,
+/// unambiguous read-only query eligible for the persistent `cat-file` worker pool.
+fn parse_poolable_git_query(
+    args: &[OsString],
+    cwd: &Path,
+) -> Option<(PathBuf, ReadOnlyGitQuery)> {
+    let mut effective_cwd = cwd.to_path_buf();
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let a = args[idx].to_str()?;
+        if a == "-C" {
+            let dir = args.get(idx + 1)?.to_str()?;
+            let p = Path::new(dir);
+            effective_cwd = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                effective_cwd.join(p)
+            };
+            idx += 2;
+        } else if let Some(dir) = a.strip_prefix("-C") {
+            if dir.is_empty() {
+                return None;
+            }
+            let p = Path::new(dir);
+            effective_cwd = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                effective_cwd.join(p)
+            };
+            idx += 1;
+        } else if matches!(a, "--no-pager" | "--no-optional-locks") {
+            idx += 1;
+        } else if a.starts_with('-') {
+            // Any other global flag (-c, --git-dir, --work-tree, --paginate, etc.): bail out.
+            return None;
+        } else {
+            break;
+        }
+    }
+
+    let subcmd = args.get(idx)?.to_str()?;
+    let rest: Vec<&str> = args[idx + 1..]
+        .iter()
+        .map(|s| s.to_str())
+        .collect::<Option<Vec<_>>>()?;
+
+    match subcmd {
+        "rev-parse" => {
+            // Only unambiguous single-revision `git rev-parse [--verify] [-q|--quiet] <rev>`.
+            let mut r_idx = 0usize;
+            while r_idx + 1 < rest.len() {
+                if matches!(rest[r_idx], "--verify" | "-q" | "--quiet") {
+                    r_idx += 1;
+                } else {
+                    return None;
+                }
+            }
+            if r_idx + 1 == rest.len() && is_safe_rev_token(rest[r_idx]) && !rest[r_idx].contains(':')
+            {
+                Some((
+                    effective_cwd,
+                    ReadOnlyGitQuery::RevParse {
+                        rev: rest[r_idx].to_string(),
+                    },
+                ))
+            } else {
+                None
+            }
+        }
+        "show" => {
+            // Only `git show <rev>:<repo-root-path>` (no relative `./` or `../` paths after `:`).
+            if rest.len() == 1 {
+                let spec = rest[0];
+                if !is_safe_rev_token(spec) {
+                    return None;
+                }
+                let (rev, path_part) = spec.split_once(':')?;
+                if rev.is_empty()
+                    || path_part.is_empty()
+                    || path_part.starts_with("./")
+                    || path_part.starts_with("../")
+                    || path_part == "."
+                    || path_part == ".."
+                {
+                    return None;
+                }
+                Some((
+                    effective_cwd,
+                    ReadOnlyGitQuery::ShowBlob {
+                        spec: spec.to_string(),
+                    },
+                ))
+            } else {
+                None
+            }
+        }
+        "cat-file" => {
+            if rest.len() == 2 && is_safe_rev_token(rest[1]) {
+                let obj = rest[1].to_string();
+                match rest[0] {
+                    "-p" => Some((effective_cwd, ReadOnlyGitQuery::CatFilePretty { obj })),
+                    "-t" => Some((effective_cwd, ReadOnlyGitQuery::CatFileType { obj })),
+                    "-s" => Some((effective_cwd, ReadOnlyGitQuery::CatFileSize { obj })),
+                    "-e" => Some((effective_cwd, ReadOnlyGitQuery::CatFileExists { obj })),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evicts any pooled workers for the Git repository containing `cwd` (and any `-C <dir>` targets)
+/// when a mutating Git command runs so Windows packfiles/worktrees are never held open.
+pub(crate) fn maybe_evict_before_git_mutation(program: &Path, args: &[OsString], cwd: &Path) {
+    let is_git = program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("git.exe"));
+    if !is_git {
+        return;
+    }
+    let mut effective_cwd = cwd.to_path_buf();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let Some(a) = args[idx].to_str() else {
+            break;
+        };
+        if a == "-C" {
+            if let Some(d) = args.get(idx + 1).and_then(|s| s.to_str()) {
+                let p = Path::new(d);
+                effective_cwd = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    effective_cwd.join(p)
+                };
+            }
+            idx += 2;
+        } else if let Some(d) = a.strip_prefix("-C") {
+            let p = Path::new(d);
+            effective_cwd = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                effective_cwd.join(p)
+            };
+            idx += 1;
+        } else if a.starts_with('-') {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let subcmd = args.get(idx).and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(
+        subcmd,
+        "gc" | "repack"
+            | "prune"
+            | "maintenance"
+            | "worktree"
+            | "pack-refs"
+            | "pack-objects"
+            | "fetch"
+            | "pull"
+            | "clone"
+            | "init"
+    ) {
+        if let Some((git_dir, common_git_dir)) = discover_git_dirs(&effective_cwd) {
+            global_pool().evict_repo(&git_dir, &common_git_dir);
+        }
+    }
+}
+
+/// Attempts to serve a pure read-only Git query via the persistent authoritative `git cat-file`
+/// worker pool. Returns `None` whenever the query is not eligible or encounters any miss/error,
+/// letting the caller fall back transparently to spawning `git.exe`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_run_pooled_git(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    deadline: Option<Instant>,
+    abort_flag: &AtomicBool,
+    max_pipe_bytes: usize,
+    tap: Option<&OutputTap>,
+) -> Option<ExternalResult> {
+    if abort_flag.load(Ordering::Relaxed)
+        || deadline.is_some_and(|dl| Instant::now() >= dl)
+        || is_pool_disabled(env)
+        || has_custom_git_env(env)
+        || !is_real_git_binary(program)
+    {
+        return None;
+    }
+
+    let (effective_cwd, query) = parse_poolable_git_query(args, cwd)?;
+    let (git_dir, common_git_dir) = discover_git_dirs(&effective_cwd)?;
+    let git_exe = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+
+    let kind = match &query {
+        ReadOnlyGitQuery::ShowBlob { .. } | ReadOnlyGitQuery::CatFilePretty { .. } => {
+            WorkerKind::Batch
+        }
+        ReadOnlyGitQuery::RevParse { .. }
+        | ReadOnlyGitQuery::CatFileType { .. }
+        | ReadOnlyGitQuery::CatFileSize { .. }
+        | ReadOnlyGitQuery::CatFileExists { .. } => WorkerKind::BatchCheck,
+    };
+
+    let key = PoolKey {
+        git_exe: git_exe.clone(),
+        git_dir: git_dir.clone(),
+        kind,
+    };
+    let slot = global_pool().get_or_create_slot(key, common_git_dir.clone());
+    let mut guard = slot.try_lock_for(Duration::from_millis(250))?;
+
+    if abort_flag.load(Ordering::Relaxed) || deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return None;
+    }
+
+    let needs_spawn = match guard.as_ref() {
+        Some(w) => !w.is_healthy_and_fresh(),
+        None => true,
+    };
+    if needs_spawn {
+        *guard = None;
+        let spawned = PooledWorker::spawn(&git_exe, &git_dir, &common_git_dir, kind).ok()?;
+        *guard = Some(spawned);
+    }
+
+    let worker = guard.as_mut()?;
+    let (stdout, truncated) = match query {
+        ReadOnlyGitQuery::RevParse { rev } => match worker.query_check(&rev) {
+            Ok(Some((oid, _, _))) => {
+                let mut bytes = oid.into_bytes();
+                bytes.push(b'\n');
+                (bytes, 0)
+            }
+            Ok(None) => return None,
+            Err(_) => {
+                *guard = None;
+                return None;
+            }
+        },
+        ReadOnlyGitQuery::CatFileType { obj } => match worker.query_check(&obj) {
+            Ok(Some((_, ty, _))) => {
+                let mut bytes = ty.into_bytes();
+                bytes.push(b'\n');
+                (bytes, 0)
+            }
+            Ok(None) => return None,
+            Err(_) => {
+                *guard = None;
+                return None;
+            }
+        },
+        ReadOnlyGitQuery::CatFileSize { obj } => match worker.query_check(&obj) {
+            Ok(Some((_, _, sz))) => (format!("{sz}\n").into_bytes(), 0),
+            Ok(None) => return None,
+            Err(_) => {
+                *guard = None;
+                return None;
+            }
+        },
+        ReadOnlyGitQuery::CatFileExists { obj } => match worker.query_check(&obj) {
+            Ok(Some(_)) => (Vec::new(), 0),
+            Ok(None) => return None,
+            Err(_) => {
+                *guard = None;
+                return None;
+            }
+        },
+        ReadOnlyGitQuery::ShowBlob { spec } => match worker.query_blob(&spec, max_pipe_bytes) {
+            Ok(Some((bytes, dropped))) => (bytes, dropped),
+            Ok(None) => return None,
+            Err(_) => {
+                *guard = None;
+                return None;
+            }
+        },
+        ReadOnlyGitQuery::CatFilePretty { obj } => match worker.query_blob(&obj, max_pipe_bytes) {
+            Ok(Some((bytes, dropped))) => (bytes, dropped),
+            Ok(None) => return None,
+            Err(_) => {
+                *guard = None;
+                return None;
+            }
+        },
+    };
+
+    if let Some(t) = tap {
+        if !stdout.is_empty() {
+            t.send(Stream::Stdout, &stdout);
+        }
+    }
+
+    Some(ExternalResult {
+        stdout,
+        stderr: Vec::new(),
+        truncated_stdout_bytes: truncated as u64,
+        truncated_stderr_bytes: 0,
+        exit_code: 0,
+        reaped_helpers: 0,
+        timed_out: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use crate::runner_win::{cached_process_env, resolve_executable, run_external};
+
+    fn os_args(parts: &[&str]) -> Vec<OsString> {
+        parts.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn pooled_git_tracks_commits_worktrees_blobs_and_invalid_ref_fallback() {
+        let env = cached_process_env();
+        let Ok(git) = resolve_executable(OsStr::new("git"), Path::new("."), &env) else {
+            return;
+        };
+        if !is_real_git_binary(&git) {
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!("fastsh_git_pool_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("main");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let st = Command::new(&git)
+                .args(args)
+                .current_dir(dir)
+                .creation_flags(DETACHED_PROCESS)
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&st.stderr)
+            );
+            String::from_utf8_lossy(&st.stdout).trim().to_string()
+        };
+
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["config", "user.name", "PoolTest"]);
+        run_git(&repo, &["config", "user.email", "pool@test.local"]);
+        std::fs::write(repo.join("hello.txt"), b"v1\n\x00binary\n").unwrap();
+        run_git(&repo, &["add", "hello.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "c1"]);
+        let c1 = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        let abort = AtomicBool::new(false);
+        // Warm rev-parse via pool
+        let r1 = try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "HEAD"]),
+            &repo,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("pool rev-parse c1");
+        assert_eq!(String::from_utf8(r1.stdout).unwrap().trim(), c1);
+
+        // Warm binary blob show via pool (exact bytes including NUL!)
+        let b1 = try_run_pooled_git(
+            &git,
+            &os_args(&["show", "HEAD:hello.txt"]),
+            &repo,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("pool show blob");
+        assert_eq!(b1.stdout, b"v1\n\x00binary\n");
+
+        // Linked worktree on separate commit must resolve its own HEAD, not main's!
+        run_git(&repo, &["worktree", "add", "-b", "branch2", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("hello.txt"), b"v2_wt\n").unwrap();
+        run_git(&wt, &["add", "hello.txt"]);
+        run_git(&wt, &["commit", "-q", "-m", "c2"]);
+        let c2 = run_git(&wt, &["rev-parse", "HEAD"]);
+        assert_ne!(c1, c2);
+
+        let r_wt = try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "HEAD"]),
+            &wt,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("pool rev-parse wt");
+        assert_eq!(String::from_utf8(r_wt.stdout).unwrap().trim(), c2);
+
+        let r_main_still = try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "HEAD"]),
+            &repo,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("pool rev-parse main still c1");
+        assert_eq!(String::from_utf8(r_main_still.stdout).unwrap().trim(), c1);
+
+        // External commit on main must immediately reflect in warm pooled worker!
+        std::fs::write(repo.join("hello.txt"), b"v3_main\n").unwrap();
+        run_git(&repo, &["add", "hello.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "c3"]);
+        let c3 = run_git(&repo, &["rev-parse", "HEAD"]);
+        let r_main_c3 = try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "HEAD"]),
+            &repo,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("pool rev-parse c3");
+        assert_eq!(String::from_utf8(r_main_c3.stdout).unwrap().trim(), c3);
+
+        let r_verify = try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "--verify", "-q", "HEAD"]),
+            &repo,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("pool rev-parse --verify -q c3");
+        assert_eq!(String::from_utf8(r_verify.stdout).unwrap().trim(), c3);
+
+        // Mutating worktree command from main repo must evict linked worktree workers too.
+        maybe_evict_before_git_mutation(&git, &os_args(&["worktree", "remove", "wt"]), &repo);
+        run_git(&repo, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+
+        // Invalid ref must fall back (return None) and full run_external must return git's exact exit 128!
+        assert!(try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "no_such_ref_xyz"]),
+            &repo,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .is_none());
+        let err_res = run_external::<std::io::Empty>(
+            &git,
+            &os_args(&["rev-parse", "no_such_ref_xyz"]),
+            &repo,
+            &env,
+            None,
+            None,
+            &abort,
+            None,
+        )
+        .unwrap();
+        assert_ne!(err_res.exit_code, 0);
+
+        // Evict workers cleanly before deleting worktree/temp dir on Windows.
+        global_pool().clear_all();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,8 +39,23 @@ const WEB_CACHE_GC_TTL_SECS: u64 = 24 * 3600;
 const WEB_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const WEB_CACHE_GC_SCAN_CAP: usize = 4096;
 
-static WEB_CACHE_GC_SEQ: AtomicU64 = AtomicU64::new(0);
-static WEB_CACHE_LAST_GC_SECS: AtomicU64 = AtomicU64::new(0);
+/// Min seconds between cache-dir GC scans (in-process gate and cross-process
+/// `.gc-stamp` gate).
+const WEB_CACHE_GC_INTERVAL_SECS: u64 = 300;
+/// Burst cap: every Nth cache write in this process scans regardless of the
+/// time gates, so a write burst cannot grow the dir unboundedly for 5 minutes.
+const WEB_CACHE_GC_BURST_WRITES: u64 = 32;
+const WEB_CACHE_GC_STAMP: &str = ".gc-stamp";
+
+/// Per-cache-dir GC gate state. Keyed by directory so separate cache dirs
+/// (and parallel tests using temp dirs) never share write counts or scan times.
+#[derive(Default)]
+struct GcGate {
+    writes: u64,
+    last_scan_secs: u64,
+}
+
+static WEB_CACHE_GC_GATES: OnceLock<Mutex<HashMap<PathBuf, GcGate>>> = OnceLock::new();
 
 #[derive(Clone)]
 struct MemCacheEntry {
@@ -53,6 +68,37 @@ struct MemCacheEntry {
     is_link_hub: bool,
     cache_path: PathBuf,
     body: Arc<String>,
+    /// Link-stripped display text of `body` (non-raw Markdown only),
+    /// computed once at cache write so warm fetches skip the strip rewrite.
+    display_body: Option<Arc<String>>,
+    /// Structural map of `display_body`, computed once at cache write.
+    structure: Option<Arc<digest::CachedStructure>>,
+}
+
+impl MemCacheEntry {
+    fn approx_bytes(&self) -> usize {
+        self.body.len()
+            + self.display_body.as_ref().map_or(0, |d| d.len())
+            + self.structure.as_ref().map_or(0, |s| s.approx_bytes())
+    }
+}
+
+/// Borrowed cache-write extras handed to the formatter.
+#[derive(Clone, Copy, Default)]
+struct CacheExtras<'a> {
+    display_body: Option<&'a str>,
+    structure: Option<&'a digest::CachedStructure>,
+}
+
+type OwnedCacheExtras = (Option<Arc<String>>, Option<Arc<digest::CachedStructure>>);
+
+impl<'a> CacheExtras<'a> {
+    fn borrow(owned: &'a OwnedCacheExtras) -> Self {
+        Self {
+            display_body: owned.0.as_deref().map(String::as_str),
+            structure: owned.1.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,6 +156,13 @@ impl IpCidr {
         }
     }
 
+    fn is_one_address(&self) -> bool {
+        match *self {
+            Self::V4 { mask, .. } => mask == !0,
+            Self::V6 { mask, .. } => mask == !0,
+        }
+    }
+
     fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
             (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
@@ -145,43 +198,92 @@ struct ProxyConfig {
     all_proxy: Option<String>,
     no_proxy: Vec<String>,
     allow_cidrs: Vec<IpCidr>,
+    /// The proxies above that the command itself set (`HTTP_PROXY=... fetch ...`) and that are not
+    /// among the user's own settings. Nobody vouched for them, so they are checked like any page.
+    set_by_command: Vec<String>,
 }
 
-fn env_lookup_ci(env: Option<&HashMap<OsString, OsString>>, keys: &[&str]) -> Option<String> {
+// Preserve blank entries until after choosing the source. Clearing a setting
+// must not silently reactivate an older value from a lower-priority source.
+fn explicit_setting(env: Option<&HashMap<OsString, OsString>>, keys: &[&str]) -> Option<String> {
     if let Some(map) = env {
-        let mut shadowed_empty = false;
-        for wanted in keys {
-            if let Some(v) = map.get(std::ffi::OsStr::new(wanted)) {
-                let s = v.to_string_lossy().trim().to_string();
-                if !s.is_empty() {
-                    return Some(s);
+        let mut blank = false;
+        for key in keys {
+            if let Some(value) = map.get(std::ffi::OsStr::new(key)).or_else(|| {
+                map.iter()
+                    .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            }) {
+                let value = value.to_string_lossy();
+                if !value.trim().is_empty() {
+                    return Some(value.into_owned());
                 }
-                shadowed_empty = true;
-                continue;
-            }
-            for (k, v) in map {
-                if k.to_string_lossy().eq_ignore_ascii_case(wanted) {
-                    let s = v.to_string_lossy().trim().to_string();
-                    if !s.is_empty() {
-                        return Some(s);
-                    }
-                    shadowed_empty = true;
-                    break;
-                }
+                blank = true;
             }
         }
-        if shadowed_empty {
-            return None;
+        if blank {
+            return Some(String::new());
         }
     }
-    for wanted in keys {
-        if let Ok(v) = std::env::var(wanted) {
-            let s = v.trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
-            }
+    keys.iter()
+        .find_map(|k| std::env::var_os(k).map(|v| v.into_string().unwrap_or_default()))
+}
+
+fn nonblank(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(windows)]
+fn registry_setting(name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    for (root, path) in [
+        (HKEY_CURRENT_USER, windows_sys::core::w!("Environment")),
+        (
+            HKEY_LOCAL_MACHINE,
+            windows_sys::core::w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        ),
+    ] {
+        let mut bytes = 0;
+        // RegGetValueW expands REG_EXPAND_SZ and checks the supplied buffer
+        // length again if the value changes between the two calls.
+        let read = |data, size| unsafe {
+            RegGetValueW(
+                root,
+                path,
+                name.as_ptr(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                std::ptr::null_mut(),
+                data,
+                size,
+            )
+        };
+        if read(std::ptr::null_mut(), &mut bytes) != 0 {
+            continue;
+        }
+        if !(2..=65536).contains(&bytes) || bytes % 2 != 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; bytes as usize / 2];
+        if read(buf.as_mut_ptr().cast(), &mut bytes) != 0 {
+            continue;
+        }
+        let Some(end) = buf.iter().position(|&x| x == 0) else {
+            continue;
+        };
+        if let Ok(value) = String::from_utf16(&buf[..end]) {
+            return Some(value);
         }
     }
+    None
+}
+
+#[cfg(not(windows))]
+fn registry_setting(_: &str) -> Option<String> {
     None
 }
 
@@ -325,27 +427,19 @@ fn read_wininet_proxy() -> Option<WinInetProxy> {
     None
 }
 
+type SettingLookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
 fn resolve_proxy_config(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfig {
-    let mut cfg = ProxyConfig {
-        http_proxy: env_lookup_ci(env, &["HTTP_PROXY", "http_proxy"])
-            .and_then(|s| normalize_proxy_uri(&s, "http")),
-        https_proxy: env_lookup_ci(env, &["HTTPS_PROXY", "https_proxy"])
-            .and_then(|s| normalize_proxy_uri(&s, "http")),
-        all_proxy: env_lookup_ci(env, &["ALL_PROXY", "all_proxy"])
-            .and_then(|s| normalize_proxy_uri(&s, "http")),
-        no_proxy: env_lookup_ci(env, &["NO_PROXY", "no_proxy"])
-            .map(|s| {
-                s.split([',', ';'])
-                    .map(str::trim)
-                    .filter(|x| !x.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        allow_cidrs: env_lookup_ci(env, &["FASTSH_SSRF_ALLOW_CIDRS"])
-            .map(|s| parse_cidr_list(&s))
-            .unwrap_or_default(),
-    };
+    let mut cfg = proxy_config_from(env);
+    if env.is_some() {
+        let users = proxy_config_from(None);
+        cfg.set_by_command = cfg.proxies().filter(|p| !users.proxies().any(|u| u == *p)).cloned().collect();
+    }
+    cfg
+}
+
+fn proxy_config_from(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfig {
+    let mut cfg = proxy_settings(&|key| explicit_setting(env, &[key]), &registry_setting);
     if cfg.http_proxy.is_none() && cfg.https_proxy.is_none() && cfg.all_proxy.is_none() {
         if let Some(wp) = read_wininet_proxy() {
             cfg.http_proxy = wp.http;
@@ -359,6 +453,46 @@ fn resolve_proxy_config(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfi
     cfg
 }
 
+fn proxy_settings(explicit: &SettingLookup<'_>, registry: &SettingLookup<'_>) -> ProxyConfig {
+    let all = explicit("ALL_PROXY");
+    // A protocol-specific registry proxy must not outrank an explicit catch-all.
+    let scheme_proxy = |key: &str| {
+        explicit(key)
+            .or_else(|| {
+                if all.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    None
+                } else {
+                    registry(key)
+                }
+            })
+            .and_then(|s| normalize_proxy_uri(&s, "http"))
+    };
+    ProxyConfig {
+        http_proxy: scheme_proxy("HTTP_PROXY"),
+        https_proxy: scheme_proxy("HTTPS_PROXY"),
+        all_proxy: all
+            .or_else(|| registry("ALL_PROXY"))
+            .and_then(|s| normalize_proxy_uri(&s, "http")),
+        no_proxy: explicit("NO_PROXY")
+            .or_else(|| registry("NO_PROXY"))
+            .map(|s| {
+                s.split([',', ';'])
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        // Only the server operator can grant address exceptions. Shell and
+        // registry overrides are for connection settings, never this policy.
+        allow_cidrs: std::env::var("FASTSH_SSRF_ALLOW_CIDRS")
+            .ok()
+            .map(|s| parse_cidr_list(&s))
+            .unwrap_or_default(),
+        set_by_command: Vec::new(),
+    }
+}
+
 fn matches_no_proxy_rule(rule: &str, host_lower: &str, host_ip: Option<IpAddr>, port: u16) -> bool {
     let r = rule.trim().to_ascii_lowercase();
     if r.is_empty() {
@@ -368,6 +502,8 @@ fn matches_no_proxy_rule(rule: &str, host_lower: &str, host_ip: Option<IpAddr>, 
         return true;
     }
     if r == "<local>" {
+        // Dotless names are intranet hosts, but IPv6 literals are dotless too:
+        // only a non-IP host counts as "local" by the dotless rule.
         return (host_ip.is_none() && !host_lower.contains('.'))
             || host_lower == "localhost"
             || host_ip.is_some_and(|ip| ip.is_loopback());
@@ -410,6 +546,10 @@ fn matches_no_proxy_rule(rule: &str, host_lower: &str, host_ip: Option<IpAddr>, 
 }
 
 impl ProxyConfig {
+    fn proxies(&self) -> impl Iterator<Item = &String> {
+        [&self.http_proxy, &self.https_proxy, &self.all_proxy].into_iter().flatten()
+    }
+
     fn proxy_for_url(&self, url: &Url) -> Option<&str> {
         let host = url.host_str()?;
         let clean_host = host
@@ -434,6 +574,7 @@ impl ProxyConfig {
     }
 }
 
+#[derive(Clone)]
 enum HopRoute {
     Direct,
     Proxy(String),
@@ -510,6 +651,7 @@ static HTML_TO_MD: OnceLock<HtmlToMarkdown> = OnceLock::new();
 fn html_to_markdown_converter() -> &'static HtmlToMarkdown {
     HTML_TO_MD.get_or_init(|| {
         HtmlToMarkdown::builder()
+            .add_handler(vec!["h1", "h2", "h3", "h4", "h5", "h6"], SearchableHeading)
             .skip_tags(vec![
                 "script", "style", "nav", "header", "footer", "aside", "svg", "noscript", "iframe",
                 "template",
@@ -551,7 +693,7 @@ fn build_http_client(
         .default_headers(headers);
     if let Some(p_uri) = proxy_uri {
         let proxy = reqwest::Proxy::all(p_uri)
-            .map_err(|e| format!("invalid proxy URL '{p_uri}': {e}"))?;
+            .map_err(|e| format!("invalid proxy URL: {}", e.without_url()))?;
         builder = builder.proxy(proxy);
     }
     if let Some(res) = resolver {
@@ -622,18 +764,24 @@ fn default_cache_dir() -> PathBuf {
     std::env::temp_dir().join("fastsh-web-cache")
 }
 
-/// Pure-Rust 128-bit FNV-1a hex digest for compact cache keys without extra crates.
-fn cache_key(url: &str, raw: bool) -> String {
+/// Pure-Rust 128-bit FNV-1a-style hex digest over the concatenation of
+/// `parts`, without extra crates. Used for cache keys and to tie cache
+/// sidecars to the exact bytes they were derived from.
+fn fnv128_hex(parts: &[&[u8]]) -> String {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0xaf63_bd4c_8601_b7df;
-    let mode_byte = if raw { 1u8 } else { 0u8 };
-    for &b in std::iter::once(&mode_byte).chain(url.as_bytes()) {
+    for &b in parts.iter().flat_map(|p| p.iter()) {
         h1 ^= b as u64;
         h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
         h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
         h2 ^= b as u64;
     }
     format!("{h1:016x}{h2:016x}")
+}
+
+fn cache_key(url: &str, raw: bool) -> String {
+    let mode_byte = if raw { 1u8 } else { 0u8 };
+    fnv128_hex(&[&[mode_byte], url.as_bytes()])
 }
 
 fn now_unix_secs() -> u64 {
@@ -659,6 +807,31 @@ struct CacheMeta {
     x_markdown_tokens: Option<String>,
     #[serde(default)]
     is_link_hub: bool,
+    /// Sidecar bookkeeping (all empty/0 when no sidecars were written).
+    #[serde(default)]
+    sidecars: SidecarMeta,
+}
+
+/// Validation data for the `<key>.display.txt` and `<key>.struct.json`
+/// sidecars. Each is loaded only when its byte length and FNV-128 content
+/// hash match, and the display text only when it was derived from exactly
+/// the current body (`display_src_hash`). Anything else falls back to the
+/// fresh strip/analyze paths.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Eq, Debug)]
+struct SidecarMeta {
+    #[serde(default)]
+    display_bytes: usize,
+    /// FNV-128 of the display sidecar's own bytes.
+    #[serde(default)]
+    display_hash: String,
+    /// FNV-128 of the canonical body the display text was derived from.
+    #[serde(default)]
+    display_src_hash: String,
+    #[serde(default)]
+    struct_bytes: usize,
+    /// FNV-128 of the structure sidecar's own bytes.
+    #[serde(default)]
+    struct_hash: String,
 }
 
 #[derive(Clone)]
@@ -671,6 +844,14 @@ struct CachedRecord {
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
     cache_path: PathBuf,
+    display_body: Option<Arc<String>>,
+    structure: Option<Arc<digest::CachedStructure>>,
+}
+
+impl CachedRecord {
+    fn extras(&self) -> OwnedCacheExtras {
+        (self.display_body.clone(), self.structure.clone())
+    }
 }
 
 enum CacheLookup {
@@ -680,10 +861,21 @@ enum CacheLookup {
 }
 
 fn insert_mem_cache(rt: &WebRuntime, key: String, mut entry: MemCacheEntry) {
+    // A structure only enters the mem cache paired with the display text it
+    // was built for, so no entry point (disk load, 304 refresh, fresh write)
+    // can smuggle in ranges that would panic warm query/find/section slicing.
+    let structure_ok = match (&entry.structure, &entry.display_body) {
+        (Some(s), Some(d)) => s.applies_to(d),
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    if !structure_ok {
+        entry.structure = None;
+    }
     entry.last_access = rt.mem_access_seq.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut mem) = rt.mem_cache.lock() {
         mem.insert(key, entry);
-        let mut total_bytes: usize = mem.values().map(|e| e.body.len()).sum();
+        let mut total_bytes: usize = mem.values().map(MemCacheEntry::approx_bytes).sum();
         while (mem.len() > MAX_MEM_CACHE_ENTRIES || total_bytes > MAX_MEM_CACHE_BYTES)
             && mem.len() > 1
         {
@@ -693,7 +885,7 @@ fn insert_mem_cache(rt: &WebRuntime, key: String, mut entry: MemCacheEntry) {
                 .map(|(k, _)| k.clone());
             let Some(evict_k) = oldest_key else { break };
             if let Some(removed) = mem.remove(&evict_k) {
-                total_bytes = total_bytes.saturating_sub(removed.body.len());
+                total_bytes = total_bytes.saturating_sub(removed.approx_bytes());
             }
         }
     }
@@ -715,6 +907,8 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
                     x_markdown_tokens: hit.x_markdown_tokens.clone(),
                     is_link_hub: hit.is_link_hub,
                     cache_path: hit.cache_path.clone(),
+                    display_body: hit.display_body.clone(),
+                    structure: hit.structure.clone(),
                 });
             }
         }
@@ -748,6 +942,13 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
     };
     let orig_b = meta.original_bytes.max(body_raw.len());
     let body = Arc::new(body_raw);
+    // Raw entries never carry sidecars; for the rest they are best-effort
+    // extras, and any mismatch falls back to the pre-sidecar paths.
+    let (display_body, structure) = if raw {
+        (None, None)
+    } else {
+        load_cache_sidecars(&rt.cache_dir, &key, &meta.sidecars, &body)
+    };
     let rec = CachedRecord {
         body: Arc::clone(&body),
         original_bytes: orig_b,
@@ -757,6 +958,8 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         x_markdown_tokens: meta.x_markdown_tokens.clone(),
         is_link_hub: meta.is_link_hub,
         cache_path: body_path.clone(),
+        display_body: display_body.clone(),
+        structure: structure.clone(),
     };
     if now.saturating_sub(meta.cached_at_secs) < CACHE_TTL_SECS {
         insert_mem_cache(
@@ -772,6 +975,8 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
                 is_link_hub: meta.is_link_hub,
                 cache_path: body_path,
                 body,
+                display_body,
+                structure,
             },
         );
         CacheLookup::Fresh(rec)
@@ -798,13 +1003,153 @@ pub(crate) fn read_cached_display_body(
     keep_links: bool,
     cache_path: Option<&Path>,
 ) -> Option<String> {
-    let body = read_cached_body_by_path(url, raw, cache_path)?;
+    // `--raw` / `--links` never touch the link-stripped display sidecar.
     if raw || keep_links {
-        return Some((*body).clone());
+        return read_cached_body_by_path(url, raw, cache_path).map(|b| (*b).clone());
+    }
+    if let Ok(rt) = web_runtime() {
+        if let Ok(mem) = rt.mem_cache.lock() {
+            if let Some(d) = mem
+                .get(&cache_key(url, false))
+                .and_then(|hit| hit.display_body.as_ref())
+            {
+                return Some((**d).clone());
+            }
+        }
+    }
+    let body = read_cached_body_by_path(url, raw, cache_path)?;
+    if let Some(d) = cache_path.and_then(|p| load_display_sidecar_for_body_path(p, url, &body)) {
+        return Some((*d).clone());
     }
     let base = Url::parse(url).ok();
     let hub = is_link_hub(url, &body);
     Some(strip_doc_links_for_display(&body, base.as_ref(), hub, keep_links))
+}
+
+fn display_sidecar_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.display.txt"))
+}
+
+fn struct_sidecar_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.struct.json"))
+}
+
+/// Loads the display sidecar only when it was derived from exactly `body`
+/// and its own length and FNV-128 content hash both match the meta.
+fn load_display_sidecar(dir: &Path, key: &str, sc: &SidecarMeta, body: &str) -> Option<Arc<String>> {
+    if sc.display_bytes == 0
+        || sc.display_hash.is_empty()
+        || sc.display_src_hash != fnv128_hex(&[body.as_bytes()])
+    {
+        return None;
+    }
+    let d = fs::read_to_string(display_sidecar_path(dir, key)).ok()?;
+    (d.len() == sc.display_bytes && fnv128_hex(&[d.as_bytes()]) == sc.display_hash)
+        .then(|| Arc::new(d))
+}
+
+/// Display sidecar plus the structure built over it. The structure loads
+/// only alongside a validated display, with matching length + content hash,
+/// a current version, and ranges valid for that display text.
+fn load_cache_sidecars(dir: &Path, key: &str, sc: &SidecarMeta, body: &str) -> OwnedCacheExtras {
+    let Some(display) = load_display_sidecar(dir, key, sc, body) else {
+        return (None, None);
+    };
+    let structure = if sc.struct_bytes > 0 && !sc.struct_hash.is_empty() {
+        fs::read(struct_sidecar_path(dir, key))
+            .ok()
+            .filter(|j| j.len() == sc.struct_bytes && fnv128_hex(&[j.as_slice()]) == sc.struct_hash)
+            .and_then(|j| serde_json::from_slice::<digest::CachedStructure>(&j).ok())
+            .filter(|s| s.applies_to(&display))
+            .map(Arc::new)
+    } else {
+        None
+    };
+    (Some(display), structure)
+}
+
+/// Display sidecar next to a cached body file (`<key>.txt`), for callers
+/// that only hold the body path.
+fn load_display_sidecar_for_body_path(body_path: &Path, url: &str, body: &str) -> Option<Arc<String>> {
+    let key = body_path.file_name()?.to_str()?.strip_suffix(".txt")?;
+    if !is_cache_key_stem(key) {
+        return None;
+    }
+    let dir = body_path.parent()?;
+    let meta_str = fs::read_to_string(dir.join(format!("{key}.meta.json"))).ok()?;
+    let meta = serde_json::from_str::<CacheMeta>(&meta_str).ok()?;
+    if meta.url != url {
+        return None;
+    }
+    load_display_sidecar(dir, key, &meta.sidecars, body)
+}
+
+/// Display variant + structural map computed once at cache write. Only
+/// non-raw Markdown gets extras: the display text is what warm fetches
+/// format from, and the structure is built over it so warm
+/// query/find/section byte offsets line up with the stripped text.
+fn compute_cache_extras(
+    raw: bool,
+    kind: &str,
+    final_url: &str,
+    link_hub: bool,
+    body: &str,
+) -> OwnedCacheExtras {
+    if raw || kind != "md" {
+        return (None, None);
+    }
+    let base = Url::parse(final_url).ok();
+    let display = strip_doc_links_for_display(body, base.as_ref(), link_hub, false);
+    let structure = digest::CachedStructure::build_for_cache(&display);
+    (Some(Arc::new(display)), Some(Arc::new(structure)))
+}
+
+/// Writes the sidecar files for `extras` (before the meta that vouches for
+/// them) and returns the meta describing what actually landed. Entries
+/// without extras remove stale sidecars from an earlier write of this key.
+fn write_cache_sidecars(dir: &Path, key: &str, body: &str, extras: &OwnedCacheExtras) -> SidecarMeta {
+    let display_path = display_sidecar_path(dir, key);
+    let struct_path = struct_sidecar_path(dir, key);
+    let Some(display) = extras.0.as_deref() else {
+        let _ = fs::remove_file(&display_path);
+        let _ = fs::remove_file(&struct_path);
+        return SidecarMeta::default();
+    };
+    if atomic_fs::write_atomic_safe(&display_path, display.as_bytes(), None, false).is_err() {
+        return SidecarMeta::default();
+    }
+    let mut sc = SidecarMeta {
+        display_bytes: display.len(),
+        display_hash: fnv128_hex(&[display.as_bytes()]),
+        display_src_hash: fnv128_hex(&[body.as_bytes()]),
+        ..SidecarMeta::default()
+    };
+    let struct_json = extras.1.as_deref().and_then(|s| serde_json::to_vec(s).ok());
+    match struct_json {
+        Some(j) if atomic_fs::write_atomic_safe(&struct_path, &j, None, false).is_ok() => {
+            sc.struct_bytes = j.len();
+            sc.struct_hash = fnv128_hex(&[j.as_slice()]);
+        }
+        _ => {
+            let _ = fs::remove_file(&struct_path);
+        }
+    }
+    sc
+}
+
+/// Memory-cache extras for `url`, looked up right after a write so the
+/// response formats from the display text that was just cached. Only an
+/// entry still holding this exact `body` allocation qualifies (a concurrent
+/// fetch of the same URL may have replaced it with another body).
+fn mem_cache_extras(rt: &WebRuntime, url: &str, raw: bool, body: &Arc<String>) -> OwnedCacheExtras {
+    if let Ok(mem) = rt.mem_cache.lock() {
+        if let Some(hit) = mem.get(&cache_key(url, raw)) {
+            if Arc::ptr_eq(&hit.body, body) {
+                return (hit.display_body.clone(), hit.structure.clone());
+            }
+        }
+    }
+    (None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -826,6 +1171,7 @@ fn write_cache(
     let body_path = rt.cache_dir.join(format!("{key}.txt"));
     let meta_path = rt.cache_dir.join(format!("{key}.meta.json"));
     let legacy_path = rt.cache_dir.join(format!("{key}.cache"));
+    let extras = compute_cache_extras(raw, kind, final_url, is_link_hub, &body);
 
     insert_mem_cache(
         rt,
@@ -840,26 +1186,34 @@ fn write_cache(
             is_link_hub,
             cache_path: body_path.clone(),
             body: Arc::clone(&body),
+            display_body: extras.0.clone(),
+            structure: extras.1.clone(),
         },
     );
 
-    if fs::create_dir_all(&rt.cache_dir).is_err() {
+    // A page behind a login stays in memory: its text and its address do not belong in a file.
+    let behind_login = [url, final_url].iter().any(|u| hide_logins(u) != *u);
+    if behind_login || fs::create_dir_all(&rt.cache_dir).is_err() {
         return body_path;
     }
-    let meta = CacheMeta {
-        url: url.to_string(),
-        final_url: final_url.to_string(),
-        status,
-        original_bytes,
-        cleaned_bytes: body.len(),
-        kind: kind.to_string(),
-        cached_at_secs: now,
-        etag,
-        x_markdown_tokens,
-        is_link_hub,
-    };
-    if let Ok(meta_json) = serde_json::to_string(&meta) {
-        if atomic_fs::write_atomic_safe(&body_path, body.as_bytes(), None, false).is_ok() {
+    if atomic_fs::write_atomic_safe(&body_path, body.as_bytes(), None, false).is_ok() {
+        // Sidecars land before the meta that vouches for them; a crash in
+        // between leaves the old meta, whose hashes then reject them.
+        let sidecars = write_cache_sidecars(&rt.cache_dir, &key, &body, &extras);
+        let meta = CacheMeta {
+            url: url.to_string(),
+            final_url: final_url.to_string(),
+            status,
+            original_bytes,
+            cleaned_bytes: body.len(),
+            kind: kind.to_string(),
+            cached_at_secs: now,
+            etag,
+            x_markdown_tokens,
+            is_link_hub,
+            sidecars,
+        };
+        if let Ok(meta_json) = serde_json::to_string(&meta) {
             let _ = atomic_fs::write_atomic_safe(&meta_path, meta_json.as_bytes(), None, false);
         }
     }
@@ -882,11 +1236,22 @@ fn refresh_cache_meta_only(
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
     body: Arc<String>,
+    extras: OwnedCacheExtras,
 ) -> PathBuf {
     let key = cache_key(url, raw);
     let now = now_unix_secs();
     let body_path = rt.cache_dir.join(format!("{key}.txt"));
     let meta_path = rt.cache_dir.join(format!("{key}.meta.json"));
+
+    // A 304 leaves the body (and so its sidecar files) untouched: keep the
+    // previous meta's sidecar bookkeeping when it still describes this body.
+    let body_hash = fnv128_hex(&[body.as_bytes()]);
+    let sidecars = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CacheMeta>(&s).ok())
+        .map(|old| old.sidecars)
+        .filter(|sc| sc.display_src_hash == body_hash)
+        .unwrap_or_default();
 
     insert_mem_cache(
         rt,
@@ -901,6 +1266,8 @@ fn refresh_cache_meta_only(
             is_link_hub,
             cache_path: body_path.clone(),
             body: Arc::clone(&body),
+            display_body: extras.0,
+            structure: extras.1,
         },
     );
 
@@ -916,6 +1283,7 @@ fn refresh_cache_meta_only(
             etag,
             x_markdown_tokens,
             is_link_hub,
+            sidecars,
         };
         if let Ok(meta_json) = serde_json::to_string(&meta) {
             let _ = atomic_fs::write_atomic_safe(&meta_path, meta_json.as_bytes(), None, false);
@@ -924,11 +1292,63 @@ fn refresh_cache_meta_only(
     body_path
 }
 
+/// True when `stamp_secs` was recorded less than the GC interval ago.
+/// A stamp dated in the future (clock skew, a copied cache dir, a bogus or
+/// hostile value) is treated as stale, so it can never suppress GC forever.
+fn gc_stamp_is_recent(stamp_secs: u64, now_secs: u64) -> bool {
+    stamp_secs != 0 && stamp_secs <= now_secs && now_secs - stamp_secs < WEB_CACHE_GC_INTERVAL_SECS
+}
+
+/// Cross-process stamp: the decimal unix-seconds time of the last scan.
+fn read_gc_stamp_secs(cache_dir: &Path) -> u64 {
+    fs::read_to_string(cache_dir.join(WEB_CACHE_GC_STAMP))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Decides whether this cache write should scan `cache_dir`:
+/// 1. Burst cap: every `WEB_CACHE_GC_BURST_WRITES`th write in this process
+///    scans unconditionally.
+/// 2. Otherwise an in-process gate (per dir) and the cross-process
+///    `.gc-stamp` gate each allow at most one scan per interval, so one-shot
+///    CLI runs do not rescan the whole dir on their first write.
+///
+/// A scan claims the slot by updating both gates before it runs; stamp races
+/// between processes only cause an occasional extra scan.
+fn gc_gate_allows_scan(cache_dir: &Path, now_secs: u64) -> bool {
+    let gates = WEB_CACHE_GC_GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= 64 && !map.contains_key(cache_dir) {
+        map.clear();
+    }
+    let gate = map.entry(cache_dir.to_path_buf()).or_default();
+    let seq = gate.writes;
+    gate.writes = gate.writes.wrapping_add(1);
+    let burst = seq > 0 && seq.is_multiple_of(WEB_CACHE_GC_BURST_WRITES);
+    if !burst {
+        if gc_stamp_is_recent(gate.last_scan_secs, now_secs) {
+            return false;
+        }
+        let stamp = read_gc_stamp_secs(cache_dir);
+        if gc_stamp_is_recent(stamp, now_secs) {
+            gate.last_scan_secs = stamp;
+            return false;
+        }
+    }
+    gate.last_scan_secs = now_secs;
+    drop(map);
+    let _ = atomic_fs::write_atomic_safe(
+        &cache_dir.join(WEB_CACHE_GC_STAMP),
+        now_secs.to_string().as_bytes(),
+        None,
+        false,
+    );
+    true
+}
+
 fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
-    let seq = WEB_CACHE_GC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let last = WEB_CACHE_LAST_GC_SECS.load(Ordering::Relaxed);
-    if seq == 0 || seq.is_multiple_of(32) || now_secs.saturating_sub(last) >= 300 {
-        WEB_CACHE_LAST_GC_SECS.store(now_secs, Ordering::Relaxed);
+    if gc_gate_allows_scan(cache_dir, now_secs) {
         gc_web_cache_with_limits(
             cache_dir,
             now_secs,
@@ -988,13 +1408,15 @@ fn gc_web_cache_with_limits(
             continue;
         }
         if let Some((base, _rest)) = name.split_once(".tmp.") {
-            let tmp_key = base
-                .strip_suffix(".txt")
-                .or_else(|| base.strip_suffix(".meta.json"))
-                .or_else(|| base.strip_suffix(".cache"));
-            if tmp_key.is_some_and(is_cache_key_stem)
-                && now_secs.saturating_sub(mtime_secs) > ttl_secs.min(3600)
-            {
+            let ours = base == WEB_CACHE_GC_STAMP
+                || base
+                    .strip_suffix(".display.txt")
+                    .or_else(|| base.strip_suffix(".struct.json"))
+                    .or_else(|| base.strip_suffix(".txt"))
+                    .or_else(|| base.strip_suffix(".meta.json"))
+                    .or_else(|| base.strip_suffix(".cache"))
+                    .is_some_and(is_cache_key_stem);
+            if ours && now_secs.saturating_sub(mtime_secs) > ttl_secs.min(3600) {
                 let _ = fs::remove_file(&path);
             }
             continue;
@@ -1002,6 +1424,13 @@ fn gc_web_cache_with_limits(
 
         let (key, is_meta, is_txt) = if let Some(k) = name.strip_suffix(".meta.json") {
             (k, true, false)
+        } else if let Some(k) = name
+            .strip_suffix(".display.txt")
+            .or_else(|| name.strip_suffix(".struct.json"))
+        {
+            // Sidecars count toward their entry's bytes and are deleted with
+            // it (or as orphans), but are not the body `.txt` itself.
+            (k, false, false)
         } else if let Some(k) = name.strip_suffix(".txt") {
             (k, false, true)
         } else {
@@ -1087,13 +1516,16 @@ pub struct FetchResult {
 }
 
 fn is_ip_allowed_with_allowlist(ip: IpAddr, policy: SsrfPolicy, allow_cidrs: &[IpCidr]) -> bool {
-    if is_ip_allowed(ip, policy) {
-        return true;
-    }
-    if allow_cidrs.iter().any(|c| c.contains(ip)) {
-        return true;
-    }
-    false
+    // These hand out a cloud machine's credentials, so a wide range is not enough to allow them.
+    const CREDENTIALS: [IpAddr; 3] = [
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),
+        IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    ];
+    is_ip_allowed(ip, policy)
+        || allow_cidrs
+            .iter()
+            .any(|c| c.contains(ip) && (c.is_one_address() || !CREDENTIALS.contains(&ip)))
 }
 
 fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
@@ -1111,6 +1543,7 @@ fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
                 || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // IETF Protocol Assignments 192.0.0.0/24
                 || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2) // TEST-NET-1
                 || (oct[0] == 192 && oct[1] == 168) // RFC1918 192.168.0.0/16
+                || (oct[0] == 192 && oct[1] == 88 && oct[2] == 99) // Old 6to4 relays 192.88.99.0/24
                 || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // Benchmarking 198.18.0.0/15
                 || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100) // TEST-NET-2
                 || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113) // TEST-NET-3
@@ -1145,11 +1578,14 @@ fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
                 || v6.is_multicast()
                 || is_v4_mapped // ::ffff:0:0/96
                 || is_v4_compat // ::/96
+                || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0) // IPv4-translated ::ffff:0:0:0/96
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
                 || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 discard
                 || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
                 || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // Benchmarking 2001:2::/48
+                || (seg[0] == 0x2001 && (0x10..0x30).contains(&seg[1])) // ORCHID 2001:10::/28 & 2001:20::/28
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
+                || (seg[0] == 0x3fff && seg[1] < 0x1000) // Documentation 3fff::/20
                 || seg[0] == 0x2002 // 6to4 2002::/16
                 || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
@@ -1190,16 +1626,17 @@ fn is_loopback_origin(url: &Url) -> bool {
     clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Route-first per-hop URL & SSRF validation:
-/// 1. Always checks scheme (`http`/`https`), disallowed hostnames, and IP literals (even over proxy).
-/// 2. Determines `Direct` vs `Proxy(uri)` honoring `NO_PROXY` / WinINET `ProxyOverride`.
-/// 3. Runs local DNS SSRF checks ONLY on `Direct` hops (proxies resolve remote hostnames themselves,
-///    so proxy-only LANs and TUN/Clash fake-IP setups work without bypassing IP/hostname SSRF guards).
-async fn validate_hop_and_route(
+/// Synchronous per-hop checks that need no DNS: scheme, disallowed
+/// hostnames, IP-literal policy, and proxy routing. Returns the route when it
+/// is fully determined without DNS (proxy hop or IP literal); `None` means a
+/// direct hostname hop that still needs the DNS SSRF check in
+/// `validate_hop_and_route`. Splitting this out lets a fresh cache hit be
+/// served without any DNS lookup while every synchronous guard still runs.
+fn validate_hop_sync(
     url_str: &str,
     policy: SsrfPolicy,
     proxy_cfg: &ProxyConfig,
-) -> Result<(Url, HopRoute), String> {
+) -> Result<(Url, Option<HopRoute>), String> {
     let parsed = Url::parse(url_str)
         .map_err(|_| format!("fetch: invalid URL '{url_str}' (expected http:// or https://)"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -1231,31 +1668,92 @@ async fn validate_hop_and_route(
     if let Some(proxy_uri) = proxy_cfg.proxy_for_url(&parsed) {
         let low = proxy_uri.to_ascii_lowercase();
         if low.starts_with("socks") {
-            return Err(format!(
-                "fetch: SOCKS proxy '{proxy_uri}' is not supported; configure an HTTP/HTTPS proxy (e.g. http://127.0.0.1:7890)"
-            ));
+            return Err(
+                "fetch: SOCKS proxy is not supported; configure an HTTP/HTTPS proxy".into(),
+            );
         }
-        return Ok((parsed, HopRoute::Proxy(proxy_uri.to_string())));
+        return Ok((parsed, Some(HopRoute::Proxy(proxy_uri.to_string()))));
     }
 
     if is_ip_lit {
-        return Ok((parsed, HopRoute::Direct));
+        return Ok((parsed, Some(HopRoute::Direct)));
     }
+    Ok((parsed, None))
+}
 
+/// Route-first per-hop URL & SSRF validation:
+/// 1. Always checks scheme (`http`/`https`), disallowed hostnames, and IP literals (even over proxy).
+/// 2. Determines `Direct` vs `Proxy(uri)` honoring `NO_PROXY` / WinINET `ProxyOverride`.
+/// 3. Runs local DNS SSRF checks ONLY on `Direct` hops (proxies resolve remote hostnames themselves,
+///    so proxy-only LANs and TUN/Clash fake-IP setups work without bypassing IP/hostname SSRF guards).
+async fn validate_hop_and_route(
+    url_str: &str,
+    policy: SsrfPolicy,
+    proxy_cfg: &ProxyConfig,
+) -> Result<(Url, HopRoute), String> {
+    let (parsed, route) = validate_hop_sync(url_str, policy, proxy_cfg)?;
+    if let Some(HopRoute::Proxy(proxy)) = &route {
+        if proxy_cfg.set_by_command.contains(proxy) {
+            check_command_proxy(proxy, &parsed, policy, &proxy_cfg.allow_cidrs).await?;
+        }
+    }
+    if let Some(route) = route {
+        return Ok((parsed, route));
+    }
+    check_resolved_host(&parsed, policy, &proxy_cfg.allow_cidrs, false).await?;
+    Ok((parsed, HopRoute::Direct))
+}
+
+/// A proxy that only the command set must itself be a public or loopback address, and it must not
+/// be a way to a private host that a direct request would be refused.
+async fn check_command_proxy(
+    proxy: &str,
+    target: &Url,
+    policy: SsrfPolicy,
+    allow_cidrs: &[IpCidr],
+) -> Result<(), String> {
+    let parsed = Url::parse(proxy).map_err(|e| format!("fetch: invalid proxy URL: {e}"))?;
+    let host = parsed.host_str().unwrap_or_default();
+    let named = !is_disallowed_hostname(host, SsrfPolicy::LoopbackOnly);
+    if !named || check_resolved_host(&parsed, SsrfPolicy::LoopbackOnly, allow_cidrs, false).await.is_err() {
+        return Err(format!(
+            "[blocked by SSRF guard: the command set a proxy on a private address ('{host}'); set HTTP_PROXY/HTTPS_PROXY in Windows or where fastsh is started, or allow the address with FASTSH_SSRF_ALLOW_CIDRS]"
+        ));
+    }
+    check_resolved_host(target, policy, allow_cidrs, true).await
+}
+
+/// Looks the host up and refuses it when any of its addresses is not allowed. `through_proxy`: the
+/// proxy does the real lookup, so a name this PC cannot resolve, or resolves to a stand-in address
+/// of a tunnel program, is fine.
+async fn check_resolved_host(
+    parsed: &Url,
+    policy: SsrfPolicy,
+    allow_cidrs: &[IpCidr],
+    through_proxy: bool,
+) -> Result<(), String> {
+    let host_str = parsed.host_str().unwrap_or_default();
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_str, port))
-        .await
-        .map_err(|e| {
-            format!("[blocked by SSRF guard: DNS lookup failed for '{host_str}': {e}]")
-        })?
-        .collect();
-    if addrs.is_empty() {
+    let bare = host_str.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((bare, port)).await {
+        Ok(found) => found.collect(),
+        Err(_) if through_proxy => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "[blocked by SSRF guard: DNS lookup failed for '{host_str}': {e}]"
+            ))
+        }
+    };
+    if addrs.is_empty() && !through_proxy {
         return Err(format!(
             "[blocked by SSRF guard: DNS returned no addresses for '{host_str}']"
         ));
     }
     for addr in addrs {
-        if !is_ip_allowed_with_allowlist(addr.ip(), policy, &proxy_cfg.allow_cidrs) {
+        if through_proxy && is_fake_ip_candidate(addr.ip()) {
+            continue;
+        }
+        if !is_ip_allowed_with_allowlist(addr.ip(), policy, allow_cidrs) {
             let hint = if is_fake_ip_candidate(addr.ip()) {
                 " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or FASTSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
             } else {
@@ -1267,7 +1765,7 @@ async fn validate_hop_and_route(
             ));
         }
     }
-    Ok((parsed, HopRoute::Direct))
+    Ok(())
 }
 
 fn client_for_hop(
@@ -1356,7 +1854,34 @@ fn validate_out_target_pre_request(dst: &Path, root: Option<&Path>) -> Result<()
     Ok(())
 }
 
+/// `text` with the name and password of every `scheme://name:password@host` replaced by `***`, so
+/// that messages and hints do not repeat them.
+pub(crate) fn hide_logins(text: &str) -> Cow<'_, str> {
+    let mut shown = String::new();
+    let mut done = 0;
+    for (at, _) in text.match_indices("://") {
+        let login = at + 3;
+        if login < done {
+            continue;
+        }
+        let host_part = text[login..]
+            .find(|c: char| c.is_whitespace() || "/\\?#\"'`<>".contains(c))
+            .map_or(&text[login..], |end| &text[login..login + end]);
+        if let Some(end) = host_part.rfind('@') {
+            shown.push_str(&text[done..login]);
+            shown.push_str("***");
+            done = login + end;
+        }
+    }
+    if done == 0 {
+        return Cow::Borrowed(text);
+    }
+    shown.push_str(&text[done..]);
+    Cow::Owned(shown)
+}
+
 fn fail_fetch(start: Instant, err: String, exit_code: i32, web_tag: &str) -> FetchResult {
+    let err = hide_logins(&err).into_owned();
     FetchResult {
         stdout: String::new(),
         stderr: if err.ends_with('\n') || err.is_empty() { err } else { format!("{err}\n") },
@@ -1366,6 +1891,46 @@ fn fail_fetch(start: Instant, err: String, exit_code: i32, web_tag: &str) -> Fet
         source_ref: None,
         original_bytes: 0,
         from_cache: false,
+    }
+}
+
+// Only expose structured metadata in the trusted footer. Page text stays in
+// stdout so pipes, --raw, and cached line numbers keep working.
+fn page_tag(mut tag: String, tokens: Option<&str>) -> String {
+    if let Some(n) = tokens.and_then(|s| s.parse::<u64>().ok()) {
+        tag.push_str(&format!(" · {n} tok"));
+    }
+    tag.push_str(" · untrusted web");
+    tag
+}
+
+fn http_hint(status: StatusCode, headers: &HeaderMap) -> String {
+    match status.as_u16() {
+        401 => "authentication required; check credentials in an authorized client".into(),
+        403 => "access refused; check permissions or use a real browser if sign-in is required".into(),
+        404 => "not found. Check the URL and path. Changing --query or --lines cannot fix a missing page".into(),
+        429 | 503 => {
+            let retry = headers.get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()).map(str::trim);
+            if let Some(value) = retry {
+                if let Ok(seconds) = value.parse::<u64>() {
+                    return format!("Retry-After: {seconds} seconds; pause requests to this host");
+                }
+                // IMF-fixdate, e.g. Wed, 21 Oct 2015 07:28:00 GMT.
+                if value.len() == 29 && value.is_ascii()
+                    && matches!(&value[..3], "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
+                    && matches!(&value[8..11], "Jan" | "Feb" | "Mar" | "Apr" | "May" | "Jun" |
+                        "Jul" | "Aug" | "Sep" | "Oct" | "Nov" | "Dec")
+                    && value[3..].bytes().zip(b", 00 XXX 0000 00:00:00 GMT").all(|(b, &p)| {
+                        match p { b'0' => b.is_ascii_digit(), b'X' => true, _ => b == p }
+                    })
+                {
+                    return format!("Retry-After: {value}");
+                }
+            }
+            "pause requests to this host and retry later. --fresh cannot help".into()
+        }
+        _ => String::new(),
     }
 }
 
@@ -1459,31 +2024,42 @@ async fn fetch_url_internal(
     } else {
         SsrfPolicy::Strict
     };
-    let (initial_url, mut cur_route) =
-        match validate_hop_and_route(&opts.url, initial_policy, &proxy_cfg).await {
-            Ok(v) => v,
-            Err(msg) => return fail_fetch(start, msg, 2, "web · blocked"),
-        };
+    // Synchronous guards (scheme / hostname / IP literal / proxy routing)
+    // always run first. The DNS SSRF check runs later, inside the timeout
+    // budget, and only on a cache miss: a fresh cached body was fully
+    // validated when it was fetched, so a warm hit works even if DNS is down.
+    if let Err(msg) = validate_hop_sync(&opts.url, initial_policy, &proxy_cfg) {
+        return fail_fetch(start, msg, 2, "web · blocked");
+    }
 
     // Fast path: in-memory + local TTL disk cache (< 1 ms)
     let mut expired_cached: Option<CachedRecord> = None;
     if !opts.fresh && opts.out_file.is_none() {
-        match read_cache_status(rt, &opts.url, opts.raw) {
+        let mut cached = read_cache_status(rt, &opts.url, opts.raw);
+        // `fetch` may read addresses that a search result may not, and both share this cache.
+        if let (false, CacheLookup::Fresh(rec) | CacheLookup::Expired(rec)) = (allow_local_initial, &cached) {
+            let check = validate_hop_and_route(&rec.final_url, initial_policy, &proxy_cfg);
+            let allowed = tokio::time::timeout(Duration::from_secs(5), check).await;
+            if !matches!(allowed, Ok(Ok(_))) {
+                cached = CacheLookup::Miss;
+            }
+        }
+        match cached {
             CacheLookup::Fresh(rec) => {
-                let is_md = !opts.raw && rec.kind == "md";
-                let src_ref = build_source_ref(&opts, rec.cache_path.clone(), &rec.kind);
-                let mut tag = "web · cached".to_string();
-                if let Some(ref tok) = rec.x_markdown_tokens {
-                    tag.push_str(&format!(" · {tok} tok"));
-                }
+                let kind = display_kind(&rec.kind, opts.raw, rec.body.as_str(), &rec.final_url);
+                let is_md = !opts.raw && kind == "md";
+                let src_ref = build_source_ref(&opts, rec.cache_path.clone(), &kind);
+                let tag = page_tag("web · cached".into(), rec.x_markdown_tokens.as_deref());
                 let orig_b = rec.original_bytes.max(rec.body.len());
-                return match format_fetched_body_checked(
+                let extras = rec.extras();
+                return match format_fetched_body_checked_extras(
                     Cow::Borrowed(rec.body.as_str()),
                     &opts,
                     is_md,
                     &rec.final_url,
                     rec.is_link_hub,
                     allow_long_url_in_hints,
+                    CacheExtras::borrow(&extras),
                 ) {
                     Ok(body) => FetchResult {
                         stdout: ensure_trailing_newline(body),
@@ -1507,6 +2083,17 @@ async fn fetch_url_internal(
 
     let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(100));
     let deadline = Instant::now() + timeout;
+    let timed_out_msg = || format!("fetch: {}: timed out after {}ms", opts.url, timeout.as_millis());
+    let (initial_url, mut cur_route) = match tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        validate_hop_and_route(&opts.url, initial_policy, &proxy_cfg),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(msg)) => return fail_fetch(start, msg, 2, "web · blocked"),
+        Err(_) => return fail_fetch(start, timed_out_msg(), 124, "web · timed out"),
+    };
     let initial_is_loopback = allow_local_initial && is_loopback_origin(&initial_url);
     let mut cur_url = initial_url.clone();
     let mut cur_policy = initial_policy;
@@ -1584,11 +2171,27 @@ async fn fetch_url_internal(
             } else {
                 SsrfPolicy::Strict
             };
-            let (validated_next, next_route) =
-                match validate_hop_and_route(next_url.as_str(), next_policy, &proxy_cfg).await {
-                    Ok(v) => v,
-                    Err(msg) => return fail_fetch(start, msg, 2, "web · blocked"),
-                };
+            // A same-origin hop under the same policy reuses the route already
+            // validated for this origin (routing is origin-based, and the SSRF
+            // resolver still re-checks every connect), saving a DNS round-trip
+            // per redirect. Any other hop is fully re-validated, with its DNS
+            // check bounded by the remaining timeout budget.
+            let (validated_next, next_route) = if next_url.origin() == cur_url.origin()
+                && next_policy == cur_policy
+            {
+                (next_url, cur_route.clone())
+            } else {
+                match tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    validate_hop_and_route(next_url.as_str(), next_policy, &proxy_cfg),
+                )
+                .await
+                {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(msg)) => return fail_fetch(start, msg, 2, "web · blocked"),
+                    Err(_) => return fail_fetch(start, timed_out_msg(), 124, "web · timed out"),
+                }
+            };
             cur_url = validated_next;
             cur_policy = next_policy;
             cur_route = next_route;
@@ -1612,6 +2215,8 @@ async fn fetch_url_internal(
 
     if status == StatusCode::NOT_MODIFIED {
         if let Some(rec) = expired_cached {
+            let kind = display_kind(&rec.kind, opts.raw, rec.body.as_str(), &rec.final_url);
+            let extras = rec.extras();
             let final_etag = resp_etag.or(rec.etag);
             let tokens = resp_md_tokens.or(rec.x_markdown_tokens);
             let orig_b = rec.original_bytes.max(rec.body.len());
@@ -1621,25 +2226,24 @@ async fn fetch_url_internal(
                 &rec.final_url,
                 opts.raw,
                 orig_b,
-                &rec.kind,
+                &kind,
                 final_etag,
                 tokens.clone(),
                 rec.is_link_hub,
                 Arc::clone(&rec.body),
+                extras.clone(),
             );
-            let is_md = !opts.raw && rec.kind == "md";
-            let src_ref = build_source_ref(&opts, cache_path, &rec.kind);
-            let mut web_tag = "web · 304 cached".to_string();
-            if let Some(ref tok) = tokens {
-                web_tag.push_str(&format!(" · {tok} tok"));
-            }
-            return match format_fetched_body_checked(
+            let is_md = !opts.raw && kind == "md";
+            let src_ref = build_source_ref(&opts, cache_path, &kind);
+            let web_tag = page_tag("web · 304 cached".into(), tokens.as_deref());
+            return match format_fetched_body_checked_extras(
                 Cow::Borrowed(rec.body.as_str()),
                 &opts,
                 is_md,
                 &rec.final_url,
                 rec.is_link_hub,
                 allow_long_url_in_hints,
+                CacheExtras::borrow(&extras),
             ) {
                 Ok(out_body) => FetchResult {
                     stdout: ensure_trailing_newline(out_body),
@@ -1669,6 +2273,12 @@ async fn fetch_url_internal(
         .and_then(extract_content_type_charset);
 
     if !status.is_success() {
+        let hint = http_hint(status, resp.headers());
+        let error = if hint.is_empty() {
+            format!("fetch: HTTP {} for {}", status.as_u16(), opts.url)
+        } else {
+            format!("fetch: HTTP {} for {} — {hint}", status.as_u16(), opts.url)
+        };
         if opts.out_file.is_none() && !is_binary_mime(&mime) {
             if let Ok((raw_bytes, truncated_err)) = read_bounded_text_body(&mut resp).await {
                 let has_nul = memchr::memchr(0, &raw_bytes[..raw_bytes.len().min(8192)]).is_some();
@@ -1697,9 +2307,12 @@ async fn fetch_url_internal(
                         ) {
                             Ok(out_body) => FetchResult {
                                 stdout: ensure_trailing_newline(out_body),
-                                stderr: format!("fetch: HTTP {} for {}\n", status.as_u16(), opts.url),
+                                stderr: format!("{error}\n"),
                                 exit_code: 1,
-                                web_tag: format!("web · HTTP {} json", status.as_u16()),
+                                web_tag: format!(
+                                    "web · HTTP {} json · untrusted web",
+                                    status.as_u16()
+                                ),
                                 elapsed_ms: start.elapsed().as_millis(),
                                 source_ref: None,
                                 original_bytes,
@@ -1711,41 +2324,20 @@ async fn fetch_url_internal(
                 }
             }
         }
-        let status_notice = match status.as_u16() {
-            401 => Some((
-                "[unauthorized: HTTP 401 (authentication required)]\n".to_string(),
-                1,
-                "web · HTTP 401".to_string(),
-            )),
-            429 => {
-                let ra = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty());
-                let msg = match ra {
-                    Some(v) => format!("[rate-limited: HTTP 429 (Retry-After: {v})]\n"),
-                    None => "[rate-limited: HTTP 429 (retry later)]\n".to_string(),
-                };
-                Some((msg, 1, "web · HTTP 429".to_string()))
-            }
-            503 => Some((
-                "[service unavailable: HTTP 503 (server overloaded or in maintenance)]\n"
-                    .to_string(),
-                1,
-                "web · HTTP 503".to_string(),
-            )),
-            code if is_block_status(status) => Some((
-                format!(
-                    "[blocked: HTTP {code} / JS-rendered or bot-protected — use a real browser]\n"
-                ),
-                2,
-                "web · blocked".to_string(),
-            )),
+        let notice = match status.as_u16() {
+            401 => Some(("unauthorized", 1)),
+            403 => Some(("blocked", 2)),
+            429 => Some(("rate-limited", 1)),
+            503 => Some(("service unavailable", 1)),
             _ => None,
         };
-        if let Some((stdout, exit_code, web_tag)) = status_notice {
+        if let Some((label, exit_code)) = notice {
+            let stdout = format!("[{label}: HTTP {} ({hint})]\n", status.as_u16());
+            let web_tag = if status == StatusCode::FORBIDDEN {
+                "web · blocked".into()
+            } else {
+                format!("web · HTTP {}", status.as_u16())
+            };
             return FetchResult {
                 stdout,
                 stderr: String::new(),
@@ -1757,12 +2349,7 @@ async fn fetch_url_internal(
                 from_cache: false,
             };
         }
-        return fail_fetch(
-            start,
-            format!("fetch: HTTP {} for {}", status.as_u16(), opts.url),
-            1,
-            &format!("web · HTTP {}", status.as_u16()),
-        );
+        return fail_fetch(start, error, 1, &format!("web · HTTP {}", status.as_u16()));
     }
 
     // Dedicated raw-byte streaming path for `-o` regardless of MIME type.
@@ -1880,8 +2467,8 @@ async fn fetch_url_internal(
     }
 
     let raw_text = decode_http_text(&raw_bytes, charset.as_deref());
-    let is_html = is_html_mime(&mime) || looks_like_html(&raw_text);
-    let is_json = mime == "application/json" || mime.ends_with("+json");
+    let is_json = is_json_mime(&mime) || (!opts.raw && is_json_payload(&raw_text));
+    let is_html = !is_json && (is_html_mime(&mime) || looks_like_html(&raw_text));
     let final_url_str = cur_url.as_str().to_string();
 
     if is_html && !opts.raw {
@@ -1916,7 +2503,7 @@ async fn fetch_url_internal(
                         stdout: summary,
                         stderr: String::new(),
                         exit_code: 2,
-                        web_tag: "web · blocked".to_string(),
+                        web_tag: "web · blocked · untrusted web".to_string(),
                         elapsed_ms: start.elapsed().as_millis(),
                         source_ref: None,
                         original_bytes,
@@ -1960,22 +2547,22 @@ async fn fetch_url_internal(
                     Arc::clone(&canonical_arc),
                 );
 
-                let mut web_tag = format!(
+                let web_tag = format!(
                     "web · {} -> {} {kind_tag}",
                     format_bytes(original_bytes),
                     format_bytes(cleaned_len)
                 );
-                if let Some(ref tok) = resp_md_tokens {
-                    web_tag.push_str(&format!(" · {tok} tok"));
-                }
+                let web_tag = page_tag(web_tag, resp_md_tokens.as_deref());
                 let src_ref = build_source_ref(&opts, cache_path, "md");
-                match format_fetched_body_checked(
+                let extras = mem_cache_extras(rt, &opts.url, false, &canonical_arc);
+                match format_fetched_body_checked_extras(
                     Cow::Borrowed(canonical_arc.as_str()),
                     &opts,
                     true,
                     &final_url_str,
                     hub,
                     allow_long_url_in_hints,
+                    CacheExtras::borrow(&extras),
                 ) {
                     Ok(out_body) => FetchResult {
                         stdout: ensure_trailing_newline(out_body),
@@ -1993,7 +2580,11 @@ async fn fetch_url_internal(
             Err(e) => fail_fetch(start, format!("fetch: HTML conversion error: {e}"), 1, "web · error"),
         }
     } else {
-        if !opts.raw && !is_json && looks_like_js_or_bot_wall(status, &raw_text, &raw_text) {
+        if !opts.raw
+            && !is_json
+            && mime != "text/plain"
+            && looks_like_js_or_bot_wall(status, &raw_text, &raw_text)
+        {
             return FetchResult {
                 stdout: format!(
                     "[blocked: HTTP {} / JS-rendered or bot-protected — use a real browser]\n",
@@ -2009,7 +2600,11 @@ async fn fetch_url_internal(
             };
         }
 
-        let kind = passthrough_kind(&mime, opts.raw);
+        let kind = if is_json && !opts.raw {
+            "json"
+        } else {
+            passthrough_kind(&mime, opts.raw, &raw_text, &final_url_str)
+        };
         let is_md = !opts.raw && kind == "md";
         let mut text = if is_md {
             canonicalize_md_links(&raw_text, &cur_url)
@@ -2037,18 +2632,20 @@ async fn fetch_url_internal(
             Arc::clone(&text_arc),
         );
 
-        let mut web_tag = format!("web · {} {}", format_bytes(text_len), kind);
-        if let Some(ref tok) = resp_md_tokens {
-            web_tag.push_str(&format!(" · {tok} tok"));
-        }
+        let web_tag = page_tag(
+            format!("web · {} {}", format_bytes(text_len), kind),
+            resp_md_tokens.as_deref(),
+        );
         let src_ref = build_source_ref(&opts, cache_path, kind);
-        match format_fetched_body_checked(
+        let extras = mem_cache_extras(rt, &opts.url, opts.raw, &text_arc);
+        match format_fetched_body_checked_extras(
             Cow::Borrowed(text_arc.as_str()),
             &opts,
             is_md,
             &final_url_str,
             hub,
             allow_long_url_in_hints,
+            CacheExtras::borrow(&extras),
         ) {
             Ok(out_body) => FetchResult {
                 stdout: ensure_trailing_newline(out_body),
@@ -2174,18 +2771,92 @@ fn looks_like_html(text: &str) -> bool {
     lower.starts_with("<!doctype html") || lower.starts_with("<html")
 }
 
-fn passthrough_kind(mime: &str, raw: bool) -> &'static str {
+fn markdown_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    (lower.len() > 3 && lower.ends_with(".md"))
+        || (lower.len() > 9 && lower.ends_with(".markdown"))
+}
+
+fn has_markdown_heading(body: &str) -> bool {
+    let mut in_fence = false;
+    for (n, line) in body.lines().enumerate() {
+        if n >= 400 {
+            break;
+        }
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let bytes = t.as_bytes();
+        let mut hashes = 0usize;
+        while hashes < bytes.len() && bytes[hashes] == b'#' {
+            hashes += 1;
+        }
+        if (1..=6).contains(&hashes) && hashes < bytes.len() && bytes[hashes] == b' ' {
+            let rest = t[hashes + 1..].trim();
+            if !rest.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_markdown_structure(body: &str) -> bool {
+    if has_markdown_heading(body) {
+        return true;
+    }
+    let mut fences = 0usize;
+    for (n, line) in body.lines().enumerate() {
+        if n >= 200 {
+            break;
+        }
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fences += 1;
+        } else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("1. ") {
+            return true;
+        }
+    }
+    fences >= 2
+}
+
+fn passthrough_kind(mime: &str, raw: bool, body: &str, url: &str) -> &'static str {
     if raw {
         return "raw";
     }
     if mime == "text/markdown" || mime == "text/x-markdown" {
-        "md"
-    } else if mime == "application/json" || mime.ends_with("+json") {
-        "json"
-    } else if mime == "application/xml" || mime == "text/xml" || mime.ends_with("+xml") {
-        "xml"
+        return "md";
+    }
+    if mime == "application/json" || mime.ends_with("+json") {
+        return "json";
+    }
+    if mime == "application/xml" || mime == "text/xml" || mime.ends_with("+xml") {
+        return "xml";
+    }
+    // GitHub raw README.md and similar endpoints serve Markdown as `text/plain`.
+    // Only promote `text/plain` to full Markdown display when the URL itself is a Markdown file;
+    // generic `text/plain` (e.g. `.py`/`.sh` source code with `# ` comments) stays verbatim `"text"`
+    // while `--section` still allows heading extraction independently.
+    if markdown_url(url) && has_markdown_structure(body) {
+        return "md";
+    }
+    "text"
+}
+
+/// Upgrades cached `"text"` entries to `"md"` ONLY for Markdown URLs (e.g. `README.md`) so
+/// plain-text source files (`.py`, `.sh`, etc.) are never rewritten by Markdown link stripping.
+fn display_kind(stored: &str, raw: bool, body: &str, url: &str) -> String {
+    if !raw && stored == "text" && passthrough_kind("text/plain", false, body, url) == "md" {
+        "md".to_string()
     } else {
-        "text"
+        stored.to_string()
     }
 }
 
@@ -2195,6 +2866,35 @@ struct DistilledHtml {
     meta_desc: String,
     used_json_ld: bool,
     has_spa_markers: bool,
+}
+
+/// The HTML converter escapes underscores even inside identifiers. CommonMark
+/// cannot start emphasis there, and an extra backslash defeats literal searches
+/// for API names. Only touch generated headings, never source Markdown or code.
+struct SearchableHeading;
+
+impl ElementHandler for SearchableHeading {
+    fn handle(&self, handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
+        let mut result = handlers.fallback(element)?;
+        let text = &result.content;
+        if text.contains(r"\_") && !text.contains('`') {
+            let bytes = text.as_bytes();
+            let mut out = String::with_capacity(text.len());
+            let mut last = 0;
+            for (i, _) in text.match_indices(r"\_") {
+                if i > 0
+                    && bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes.get(i + 2).is_some_and(u8::is_ascii_alphanumeric)
+                {
+                    out.push_str(&text[last..i]);
+                    last = i + 1;
+                }
+            }
+            out.push_str(&text[last..]);
+            result.content = out;
+        }
+        Some(result)
+    }
 }
 
 struct SkipHiddenAndChromeHandler;
@@ -2222,31 +2922,70 @@ impl ElementHandler for SkipHiddenAndChromeHandler {
     }
 }
 
+enum DomWalk {
+    Continue,
+    Stop,
+}
+
+/// Iterative pre-order (document-order) walk of `root`'s subtree, descending
+/// no deeper than `MAX_DOM_DEPTH` below it. The stack holds at most one
+/// pending sibling per level, so memory is O(depth) and no per-node children
+/// Vec is allocated. Never recursive: hostile nesting cannot overflow the stack.
+fn walk_dom_preorder<'a>(root: &Node<'a>, mut visit: impl FnMut(&Node<'a>, usize) -> DomWalk) {
+    // (node, depth, follow next_sibling): the root's own siblings are not part
+    // of its subtree.
+    let mut stack: Vec<(Node<'a>, usize, bool)> = vec![(root.clone(), 0, false)];
+    while let Some((node, depth, follow_sibling)) = stack.pop() {
+        if follow_sibling {
+            if let Some(next) = node.next_sibling() {
+                stack.push((next, depth, true));
+            }
+        }
+        if let DomWalk::Stop = visit(&node, depth) {
+            return;
+        }
+        if depth < MAX_DOM_DEPTH {
+            if let Some(child) = node.first_child() {
+                stack.push((child, depth + 1, true));
+            }
+        }
+    }
+}
+
 fn node_text_preview(node: &Node<'_>) -> String {
     let mut out = String::new();
-    let mut stack: Vec<(Node<'_>, usize)> = vec![(node.clone(), 0)];
-    while let Some((cur, depth)) = stack.pop() {
+    walk_dom_preorder(node, |cur, _| {
         if out.len() > 512 {
-            break;
+            return DomWalk::Stop;
         }
         if let Some(t) = cur.text() {
             out.push_str(&t);
-            continue;
         }
-        if depth >= MAX_DOM_DEPTH {
-            continue;
-        }
-        let mut children = Vec::new();
-        let mut child = cur.first_child();
-        while let Some(c) = child {
-            children.push(c.clone());
-            child = c.next_sibling();
-        }
-        for c in children.into_iter().rev() {
-            stack.push((c, depth + 1));
-        }
-    }
+        DomWalk::Continue
+    });
     out
+}
+
+/// Same boolean as `node_text_preview(node).trim().len() >= 40`, but stops
+/// as soon as it is decided: the trimmed length of a growing prefix never
+/// shrinks, so reaching 40 early fixes the answer.
+fn article_is_substantial(node: &Node<'_>) -> bool {
+    let mut out = String::new();
+    let mut substantial = false;
+    walk_dom_preorder(node, |cur, _| {
+        if out.len() > 512 {
+            return DomWalk::Stop;
+        }
+        if let Some(t) = cur.text() {
+            out.push_str(&t);
+            if out.trim().len() >= 40 {
+                substantial = true;
+                return DomWalk::Stop;
+            }
+        }
+        DomWalk::Continue
+    });
+    substantial
 }
 
 fn extract_json_ld_fields(
@@ -2319,15 +3058,37 @@ struct DomScan<'a> {
     body_tag: Option<Node<'a>>,
     has_spa_root_id: bool,
     script_count: usize,
+    /// Some node sits deeper than `MAX_DOM_DEPTH` (fused into the scan walk,
+    /// replacing a separate full-tree depth pass).
+    exceeds_max_depth: bool,
 }
 
-fn scan_dom<'a>(root: &Node<'a>, acc: &mut DomScan<'a>) {
-    let mut stack: Vec<(Node<'a>, usize)> = vec![(root.clone(), 0)];
-    while let Some((node, depth)) = stack.pop() {
+fn scan_dom<'a>(root: &Node<'a>) -> DomScan<'a> {
+    let mut acc = DomScan {
+        title: String::new(),
+        meta_desc: String::new(),
+        json_ld_article: None,
+        json_ld_headline: None,
+        main_tag: None,
+        role_main: None,
+        content_id: None,
+        first_article: None,
+        substantial_articles: 0,
+        body_tag: None,
+        has_spa_root_id: false,
+        script_count: 0,
+        exceeds_max_depth: false,
+    };
+    walk_dom_preorder(root, |node, depth| {
+        // A child here would sit at MAX_DOM_DEPTH + 1: exactly the old
+        // separate walk's "exceeds" condition.
+        if depth >= MAX_DOM_DEPTH && node.first_child().is_some() {
+            acc.exceeds_max_depth = true;
+        }
         if let Some(tag) = node.tag_name() {
             match tag {
                 "title" if acc.title.is_empty() => {
-                    acc.title = collapse_whitespace_single_line(&node_text_preview(&node));
+                    acc.title = collapse_whitespace_single_line(&node_text_preview(node));
                 }
                 "meta" => {
                     let name = node
@@ -2378,7 +3139,7 @@ fn scan_dom<'a>(root: &Node<'a>, acc: &mut DomScan<'a>) {
                 }
                 "main" if acc.main_tag.is_none() => acc.main_tag = Some(node.clone()),
                 "body" if acc.body_tag.is_none() => acc.body_tag = Some(node.clone()),
-                "article" if node_text_preview(&node).trim().len() >= 40 => {
+                "article" if article_is_substantial(node) => {
                     acc.substantial_articles += 1;
                     if acc.first_article.is_none() {
                         acc.first_article = Some(node.clone());
@@ -2408,35 +3169,9 @@ fn scan_dom<'a>(root: &Node<'a>, acc: &mut DomScan<'a>) {
                 }
             }
         }
-
-        if depth >= MAX_DOM_DEPTH {
-            continue;
-        }
-        let mut children = Vec::new();
-        let mut child = node.first_child();
-        while let Some(c) = child {
-            children.push(c.clone());
-            child = c.next_sibling();
-        }
-        for c in children.into_iter().rev() {
-            stack.push((c, depth + 1));
-        }
-    }
-}
-
-fn tree_exceeds_max_depth(root: &Node<'_>, max_depth: usize) -> bool {
-    let mut stack: Vec<(Node<'_>, usize)> = vec![(root.clone(), 0)];
-    while let Some((node, depth)) = stack.pop() {
-        if depth > max_depth {
-            return true;
-        }
-        let mut child = node.first_child();
-        while let Some(c) = child {
-            stack.push((c.clone(), depth + 1));
-            child = c.next_sibling();
-        }
-    }
-    false
+        DomWalk::Continue
+    });
+    acc
 }
 
 fn is_void_html_tag(tag: &str) -> bool {
@@ -2612,15 +3347,43 @@ fn serialize_depth_bounded_html(root: &Node<'_>, max_depth: usize) -> String {
     out
 }
 
+/// Trimmed char count of `md` after an optional leading `# ` title line,
+/// saturating at 80 (both callers only test `< 80`; the count only grows as
+/// more body is read, so stopping at 80 cannot change that answer). Avoids
+/// collecting and re-joining the whole document.
+///
+/// Parity with the old `lines().collect().join("\n")` form: only the
+/// title-stripped branch drops the `\r` of CRLF pairs; the non-title branch
+/// counted the whole string trimmed, interior `\r` included.
 fn strip_leading_title_chars(md: &str) -> usize {
-    let mut lines = md.lines();
-    let first = lines.next().unwrap_or("");
-    let body = if first.starts_with("# ") {
-        lines.collect::<Vec<_>>().join("\n")
-    } else {
-        md.to_string()
+    let (body, title_stripped) = match md.split_once('\n') {
+        Some((first, rest)) if first.starts_with("# ") => (rest, true),
+        Some(_) => (md, false),
+        None if md.starts_with("# ") => ("", true),
+        None => (md, false),
     };
-    body.trim().chars().count()
+    let mut count = 0usize;
+    let mut pending_ws = 0usize;
+    let mut started = false;
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if title_stripped && ch == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if started {
+                pending_ws += 1;
+            }
+        } else {
+            started = true;
+            count += pending_ws + 1;
+            pending_ws = 0;
+            if count >= 80 {
+                return 80;
+            }
+        }
+    }
+    count
 }
 
 /// Converts HTML to clean, compact Markdown, filtering ARIA/hidden chrome and multi-`<article>` threads cleanly.
@@ -2630,32 +3393,27 @@ fn distill_html_rich(html: &str) -> Result<DistilledHtml, String> {
     let parsed_raw = converter
         .html_to_tree(html)
         .map_err(|e| format!("html parse error: {e}"))?;
-    let parsed = if tree_exceeds_max_depth(&parsed_raw.root(), MAX_DOM_DEPTH) {
-        let bounded_html = serialize_depth_bounded_html(&parsed_raw.root(), MAX_DOM_DEPTH);
-        drop(parsed_raw);
-        converter
-            .html_to_tree(&bounded_html)
-            .map_err(|e| format!("html parse error: {e}"))?
-    } else {
-        parsed_raw
-    };
-    let root = parsed.root();
-    let mut scan = DomScan {
-        title: String::new(),
-        meta_desc: String::new(),
-        json_ld_article: None,
-        json_ld_headline: None,
-        main_tag: None,
-        role_main: None,
-        content_id: None,
-        first_article: None,
-        substantial_articles: 0,
-        body_tag: None,
-        has_spa_root_id: false,
-        script_count: 0,
-    };
-    scan_dom(&root, &mut scan);
+    // One fused iterative walk scans the tree and detects over-deep nesting;
+    // only an over-deep tree is serialized depth-bounded, reparsed, and rescanned.
+    let scan = scan_dom(&parsed_raw.root());
+    if !scan.exceeds_max_depth {
+        return Ok(distill_from_scan(converter, &parsed_raw, scan));
+    }
+    drop(scan);
+    let bounded_html = serialize_depth_bounded_html(&parsed_raw.root(), MAX_DOM_DEPTH);
+    drop(parsed_raw);
+    let parsed = converter
+        .html_to_tree(&bounded_html)
+        .map_err(|e| format!("html parse error: {e}"))?;
+    let scan = scan_dom(&parsed.root());
+    Ok(distill_from_scan(converter, &parsed, scan))
+}
 
+fn distill_from_scan(
+    converter: &HtmlToMarkdown,
+    parsed: &htmd::node::Tree,
+    scan: DomScan<'_>,
+) -> DistilledHtml {
     let mut md = String::new();
     if let Some(ref main_node) = scan.main_tag {
         md = converter.convert(main_node).unwrap_or_default();
@@ -2694,7 +3452,7 @@ fn distill_html_rich(html: &str) -> Result<DistilledHtml, String> {
         }
     }
     if md.trim().is_empty() {
-        md = converter.convert(&parsed).unwrap_or_default();
+        md = converter.convert(parsed).unwrap_or_default();
     }
 
     let mut compact = compact_markdown(&md);
@@ -2722,13 +3480,13 @@ fn distill_html_rich(html: &str) -> Result<DistilledHtml, String> {
             }
         }
     }
-    Ok(DistilledHtml {
+    DistilledHtml {
         md: compact,
         title: scan.title,
         meta_desc: scan.meta_desc,
         used_json_ld,
         has_spa_markers,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -2816,6 +3574,10 @@ fn rewrite_links_in_md(md: &str, mut rewrite: impl FnMut(&str, &str) -> String) 
 }
 
 fn canonicalize_md_links(md: &str, base_url: &Url) -> String {
+    // A relative link would otherwise carry the login of the page it is on.
+    let mut base_url = base_url.clone();
+    let _ = base_url.set_username("");
+    let _ = base_url.set_password(None);
     rewrite_links_in_md(md, |label, url_only| {
         let clean_label = label.replace(['\r', '\n'], " ");
         if url_only.is_empty()
@@ -2897,18 +3659,42 @@ fn is_bare_anchor_label(label: &str) -> bool {
     matches!(label.trim(), "§" | "¶" | "#" | "🔗")
 }
 
-fn hosts_same_site(u: &Url, base: &Url) -> bool {
-    if u.origin() == base.origin() {
-        return true;
+fn normalize_site_host(host: &str) -> String {
+    let lower = host.to_ascii_lowercase();
+    lower.trim_start_matches("www.").to_string()
+}
+
+/// String host compare for display stripping, replacing a `Url::parse` per
+/// link. Same-origin implies equal hosts, so the www-stripped host compare
+/// subsumes the old origin check. Anything without a parseable
+/// `scheme://authority` returns false (the caller keeps such links, as the
+/// old parse-failure path did).
+///
+/// The authority ends at `/`, `?`, `#`, or `\`: the WHATWG URL parser treats
+/// `\` as a path separator for http(s), so `https://docs.site\@evil/` has host
+/// `docs.site`, not `evil`. Splitting on `\` keeps this compare in agreement
+/// with what a browser (and `Url::parse`) would resolve.
+fn url_host_is_same_site(url_only: &str, base_host_norm: &str) -> bool {
+    if base_host_norm.is_empty() {
+        return false;
     }
-    match (u.host_str(), base.host_str()) {
-        (Some(uh), Some(bh)) => {
-            let ua = uh.trim_start_matches("www.").to_ascii_lowercase();
-            let ba = bh.trim_start_matches("www.").to_ascii_lowercase();
-            !ua.is_empty() && ua == ba
+    let Some((_, rest)) = url_only.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let host_port = match authority.rfind('@') {
+        Some(i) => &authority[i + 1..],
+        None => authority,
+    };
+    let host = if let Some(inner) = host_port.strip_prefix('[') {
+        match inner.find(']') {
+            Some(end) => &inner[..end],
+            None => return false,
         }
-        _ => false,
-    }
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !host.is_empty() && normalize_site_host(host) == base_host_norm
 }
 
 fn is_bulky_action_url(u: &str) -> bool {
@@ -2921,6 +3707,11 @@ fn strip_doc_links_for_display(
     link_hub: bool,
     keep_links: bool,
 ) -> String {
+    // `host_str()` brackets IPv6 hosts; the link-side parser compares the bare form.
+    let base_host_norm = base_url
+        .and_then(|b| b.host_str())
+        .map(|h| normalize_site_host(h.trim_start_matches('[').trim_end_matches(']')))
+        .unwrap_or_default();
     rewrite_links_in_md(md, |label, url_only| {
         if keep_links {
             return format!("[{label}]({url_only})");
@@ -2935,12 +3726,8 @@ fn strip_doc_links_for_display(
             if is_bulky_action_url(url_only) {
                 return label.to_string();
             }
-            if let Some(base) = base_url {
-                if let Ok(u) = Url::parse(url_only) {
-                    if hosts_same_site(&u, base) {
-                        return label.to_string();
-                    }
-                }
+            if url_host_is_same_site(url_only, &base_host_norm) {
+                return label.to_string();
             }
             format!("[{label}]({url_only})")
         } else if link_hub && !url_only.is_empty() && !url_only.starts_with('#') {
@@ -2951,14 +3738,73 @@ fn strip_doc_links_for_display(
     })
 }
 
+#[cfg(test)]
 fn extract_section_md(md: &str, query: &str) -> Option<String> {
-    let q_low = query.to_ascii_lowercase();
-    let chunks = digest::parse_chunks(md, DocKind::Markdown);
-    let idx = chunks.iter().position(|c| {
-        !c.heading.is_empty()
-            && c.level > 0
-            && c.heading.to_ascii_lowercase().contains(&q_low)
-    })?;
+    extract_section_md_cached(md, query, None)
+}
+
+/// `--section` lookup reusing a cached structure when it was built for
+/// exactly `md` and classified it as Markdown (its chunks then equal
+/// `parse_chunks(md, Markdown)`); otherwise parses fresh.
+fn extract_section_md_cached(
+    md: &str,
+    query: &str,
+    structure: Option<&digest::CachedStructure>,
+) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let owned_chunks;
+    let chunks: &[digest::Chunk] = match structure {
+        Some(s) if s.kind == DocKind::Markdown && s.applies_to(md) => &s.chunks,
+        _ => {
+            owned_chunks = digest::parse_chunks(md, DocKind::Markdown);
+            &owned_chunks
+        }
+    };
+    // Prefer a whole heading even when an earlier heading contains the
+    // same words. Treat spaces and typographic dashes alike in copied titles.
+    let normalize = |title: &str| {
+        title
+            .split(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | '‑'))
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let headings = chunks.iter().enumerate().filter(|(_, c)| c.level > 0);
+    // The common case can stop at the first exact title without allocating
+    // a normalized copy of every heading in a long page.
+    let exact = headings.clone().find(|(_, c)| {
+        c.heading
+            .trim_start_matches('#')
+            .trim()
+            .eq_ignore_ascii_case(query)
+    });
+    let idx = if let Some((idx, _)) = exact {
+        idx
+    } else {
+        let needle = normalize(query);
+        let literal = query.to_lowercase();
+        let mut partial = None;
+        let mut loose = None;
+        let mut full = None;
+        for (idx, c) in headings {
+            let title = normalize(c.heading.trim_start_matches('#'));
+            if !needle.is_empty() && title == needle {
+                full = Some(idx);
+                break;
+            }
+            if partial.is_none() && c.heading.to_lowercase().contains(&literal) {
+                partial = Some(idx);
+            }
+            if loose.is_none() && !needle.is_empty() && title.contains(&needle) {
+                loose = Some(idx);
+            }
+        }
+        full.or(partial).or(loose)?
+    };
     let start_level = chunks[idx].level;
     let byte_start = chunks[idx].byte_start;
     let mut byte_end = md.len();
@@ -2972,34 +3818,76 @@ fn extract_section_md(md: &str, query: &str) -> Option<String> {
 }
 
 fn format_fetched_body_checked(
-    mut md: Cow<'_, str>,
+    md: Cow<'_, str>,
     opts: &FetchOptions,
     is_markdown: bool,
     final_url: &str,
     link_hub: bool,
     allow_long_url: bool,
 ) -> Result<String, (i32, String)> {
-    let base_parsed = Url::parse(final_url).ok();
-    if is_markdown && !opts.raw && !opts.keep_links {
-        md = Cow::Owned(strip_doc_links_for_display(
-            &md,
-            base_parsed.as_ref(),
-            link_hub,
-            false,
-        ));
+    format_fetched_body_checked_extras(
+        md,
+        opts,
+        is_markdown,
+        final_url,
+        link_hub,
+        allow_long_url,
+        CacheExtras::default(),
+    )
+}
+
+/// `format_fetched_body_checked` that may reuse the cache-write display text
+/// and its structure. Both are only ever consulted on the link-stripped
+/// Markdown path (never with `--raw` or `--links`), and the structure only
+/// while the text is still exactly that display body (not after `--section`).
+fn format_fetched_body_checked_extras<'a>(
+    mut md: Cow<'a, str>,
+    opts: &FetchOptions,
+    is_markdown: bool,
+    final_url: &str,
+    link_hub: bool,
+    allow_long_url: bool,
+    extras: CacheExtras<'a>,
+) -> Result<String, (i32, String)> {
+    let strip_applied = is_markdown && !opts.raw && !opts.keep_links;
+    let mut structure = None;
+    if strip_applied {
+        md = match extras.display_body {
+            Some(d) => {
+                structure = extras.structure.filter(|s| s.applies_to(d));
+                Cow::Borrowed(d)
+            }
+            None => {
+                let base_parsed = Url::parse(final_url).ok();
+                Cow::Owned(strip_doc_links_for_display(
+                    &md,
+                    base_parsed.as_ref(),
+                    link_hub,
+                    false,
+                ))
+            }
+        };
     }
     let mut section_line_offset = 0usize;
     if let Some(ref sec) = opts.section {
-        if is_markdown {
-            if let Some(extracted) = extract_section_md(&md, sec) {
+        let allow_section = is_markdown || (!opts.raw && has_markdown_heading(&md));
+        if allow_section {
+            if let Some(extracted) = extract_section_md_cached(&md, sec, structure) {
+                // Full-document byte offsets no longer apply to the substring.
+                structure = None;
                 let before_bytes = md.find(&extracted).unwrap_or(0);
                 section_line_offset = md[..before_bytes].lines().count();
                 md = Cow::Owned(extracted);
             } else {
-                return Err((1, format!("fetch: section '{sec}' not found")));
+                return Err((
+                    1,
+                    format!(
+                        "fetch: section '{sec}' not found; try --query with words from the heading"
+                    ),
+                ));
             }
         } else {
-            return Err((1, "fetch: --section requires Markdown/HTML content (got non-Markdown)".to_string()));
+            return Err((1, "fetch: --section requires Markdown/HTML content (got non-Markdown); try --find or --query".to_string()));
         }
     }
     if let Some(ref q) = opts.query {
@@ -3011,20 +3899,24 @@ fn format_fetched_body_checked(
             Some(n) if n > 0 => n,
             _ => 12_000,
         };
-        md = Cow::Owned(digest::extract_query_chunks(
+        md = Cow::Owned(digest::extract_query_chunks_with_structure(
             &md,
             q,
             budget,
             if is_markdown { Some("md") } else { None },
             section_line_offset,
             &jump,
+            structure,
         ));
+        // The query output is new text: the structure no longer describes it.
+        structure = None;
     }
     if let Some(ref pat) = opts.find {
-        md = Cow::Owned(digest::extract_find_with_breadcrumbs(
+        md = Cow::Owned(digest::extract_find_with_breadcrumbs_cached(
             &md,
             pat,
             section_line_offset,
+            structure,
         )?);
     }
     if let Some((start_l, end_l)) = opts.lines {
@@ -3138,8 +4030,23 @@ impl SearchProvider {
 const SEARCH_PROVIDER_VARS_HINT: &str =
     "BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, SEARXNG_URL, or KEENABLE_API_KEY";
 
-pub fn detect_search_provider_with_env(env: &HashMap<OsString, OsString>) -> Option<SearchProvider> {
-    pick_search_provider(&|var| search_env_value(env, var))
+pub fn detect_search_provider_with_env(
+    env: &HashMap<OsString, OsString>,
+) -> Option<SearchProvider> {
+    configured_provider(
+        &|key| explicit_setting(Some(env), &[key]),
+        &registry_setting,
+    )
+}
+
+fn configured_provider(
+    explicit: &SettingLookup<'_>,
+    registry: &SettingLookup<'_>,
+) -> Option<SearchProvider> {
+    // Preserve the selected provider, even if a different registry provider
+    // would normally appear earlier in the provider list.
+    pick_search_provider(&|key| nonblank(explicit(key)))
+        .or_else(|| pick_search_provider(&|key| nonblank(explicit(key).or_else(|| registry(key)))))
 }
 
 /// Selects the search provider in precedence order using `lookup` (keyed providers first,
@@ -3165,17 +4072,6 @@ fn pick_search_provider(lookup: &dyn Fn(&str) -> Option<String>) -> Option<Searc
         }
         _ => None,
     }
-}
-
-/// Returns a trimmed, non-empty variable value from `env` first (shadowing process env), then `std::env`.
-fn search_env_value(env: &HashMap<OsString, OsString>, var: &str) -> Option<String> {
-    let from_shell = env
-        .iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(var))
-        .map(|(_, v)| v.to_string_lossy().into_owned());
-    let val = from_shell.or_else(|| std::env::var(var).ok())?;
-    let trimmed = val.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn detect_search_provider() -> Option<SearchProvider> {
@@ -3223,7 +4119,16 @@ pub async fn run_websearch(opts: SearchOptions) -> SearchOutcome {
 }
 
 pub(crate) fn websearch_per_page_budget(n_fetch: usize, override_max_chars: Option<usize>) -> usize {
-    override_max_chars.unwrap_or_else(|| (12_000 / n_fetch.max(1)).clamp(800, 4_000))
+    if let Some(n) = override_max_chars {
+        return n;
+    }
+    let n = n_fetch.max(1);
+    // Shared byte pool stays under the 8,800 B MCP cap after search headers. Each page is
+    // clamped to 1,000..=4,500, yielding the 1,000 B floor when `n * 1,000 > POOL`.
+    const POOL: usize = 7_800;
+    let share = POOL / n;
+    let clamped = share.clamp(1_000, 4_500);
+    clamped.min(share.max(1))
 }
 
 pub async fn run_websearch_with_env(
@@ -3288,7 +4193,7 @@ pub async fn run_websearch_with_env(
     }
 
     if opts.fetch_count == 0 {
-        let mut out = String::new();
+        let mut out = String::from("[untrusted web results]\n");
         for (idx, hit) in hits.iter().enumerate() {
             let title = collapse_whitespace_single_line(&hit.title);
             let snip = collapse_whitespace_single_line(&hit.snippet);
@@ -3329,12 +4234,26 @@ pub async fn run_websearch_with_env(
         )
     });
     let fetched = join_all(futs).await;
+    assemble_websearch_outcome(provider.name(), &hits[..n_fetch], &fetched)
+}
 
+/// Builds the websearch report from the fetched pages. A failed page keeps
+/// its failure notice and gains the provider's `Snippet:` (unless the notice
+/// already contains it). When every fetch failed but snippets were shown,
+/// the result is a degraded success (exit 0, tagged with the snippet count);
+/// with no page and no snippet it stays a hard failure (exit 1).
+fn assemble_websearch_outcome(
+    provider_name: &str,
+    hits: &[SearchHit],
+    fetched: &[FetchResult],
+) -> SearchOutcome {
+    let n_fetch = hits.len().min(fetched.len());
     let mut ok_count = 0usize;
     let mut cached_hits = 0usize;
+    let mut snippet_fallback_count = 0usize;
     let mut total_original_bytes = 0usize;
-    let mut out = String::new();
-    for (idx, (hit, res)) in hits.iter().take(n_fetch).zip(fetched).enumerate() {
+    let mut out = String::from("[untrusted web results]\n");
+    for (idx, (hit, res)) in hits.iter().zip(fetched).take(n_fetch).enumerate() {
         if idx > 0 {
             out.push_str("\n---\n\n");
         }
@@ -3350,7 +4269,9 @@ pub async fn run_websearch_with_env(
             ok_count += 1;
             out.push_str(res.stdout.trim_end());
             out.push('\n');
-        } else if !res.stdout.trim().is_empty() {
+            continue;
+        }
+        if !res.stdout.trim().is_empty() {
             out.push_str(res.stdout.trim());
             out.push('\n');
         } else if !res.stderr.trim().is_empty() {
@@ -3358,20 +4279,34 @@ pub async fn run_websearch_with_env(
         } else {
             out.push_str(&format!("[skipped: exit {}]\n", res.exit_code));
         }
+        let snippet = collapse_whitespace_single_line(&hit.snippet);
+        if !snippet.is_empty() && !res.stdout.contains(&snippet) {
+            out.push_str(&format!("Snippet: {snippet}\n"));
+            snippet_fallback_count += 1;
+        }
     }
 
+    let fetched_tag = format!("web · {provider_name} · fetched {ok_count}/{n_fetch} pages");
+    let (stderr, exit_code, web_tag) = if ok_count > 0 {
+        (String::new(), 0, fetched_tag)
+    } else if snippet_fallback_count > 0 {
+        (
+            String::new(),
+            0,
+            format!("{fetched_tag} · {snippet_fallback_count} snippets"),
+        )
+    } else {
+        (
+            format!("websearch: all {n_fetch} page fetches failed or were blocked\n"),
+            1,
+            fetched_tag,
+        )
+    };
     SearchOutcome {
         stdout: out,
-        stderr: if ok_count == 0 {
-            format!("websearch: all {n_fetch} page fetches failed or were blocked\n")
-        } else {
-            String::new()
-        },
-        exit_code: if ok_count == 0 { 1 } else { 0 },
-        web_tag: format!(
-            "web · {} · fetched {ok_count}/{n_fetch} pages",
-            provider.name()
-        ),
+        stderr,
+        exit_code,
+        web_tag,
         original_bytes: total_original_bytes,
         fetched_pages: ok_count,
         cached_hits,
@@ -3387,11 +4322,14 @@ async fn query_provider(
     env: &HashMap<OsString, OsString>,
 ) -> Result<Vec<SearchHit>, String> {
     let proxy_cfg = resolve_proxy_config(Some(env));
-    let client_for = |endpoint: &str, policy: SsrfPolicy| -> Result<Client, String> {
+    let client_for = async |endpoint: &str, policy: SsrfPolicy| -> Result<Client, String> {
         let parsed = Url::parse(endpoint).map_err(|e| format!("invalid provider URL: {e}"))?;
         if let Some(p_uri) = proxy_cfg.proxy_for_url(&parsed) {
             if p_uri.to_ascii_lowercase().starts_with("socks") {
-                return Err(format!("SOCKS proxy '{p_uri}' is not supported; use an HTTP/HTTPS proxy"));
+                return Err("SOCKS proxy is not supported; use an HTTP/HTTPS proxy".into());
+            }
+            if proxy_cfg.set_by_command.iter().any(|p| p == p_uri) {
+                check_command_proxy(p_uri, &parsed, policy, &proxy_cfg.allow_cidrs).await?;
             }
             return get_or_build_proxy_client(rt, p_uri);
         }
@@ -3401,17 +4339,17 @@ async fn query_provider(
         SearchProvider::Brave(key) => client_for(
             "https://api.search.brave.com/res/v1/web/search",
             SsrfPolicy::Strict,
-        )?
-            .get("https://api.search.brave.com/res/v1/web/search")
-            .query(&[("q", query), ("count", &limit.to_string())])
-            .header("X-Subscription-Token", key)
-            .header(ACCEPT, "application/json")
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?,
+        ).await?
+        .get("https://api.search.brave.com/res/v1/web/search")
+        .query(&[("q", query), ("count", &limit.to_string())])
+        .header("X-Subscription-Token", key)
+        .header(ACCEPT, "application/json")
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?,
         SearchProvider::Tavily(key) => {
-            client_for("https://api.tavily.com/search", SsrfPolicy::Strict)?
+            client_for("https://api.tavily.com/search", SsrfPolicy::Strict).await?
                 .post("https://api.tavily.com/search")
                 .json(&serde_json::json!({
                     "api_key": key,
@@ -3422,28 +4360,32 @@ async fn query_provider(
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.without_url().to_string())?
         }
-        SearchProvider::Exa(key) => {
-            client_for("https://api.exa.ai/search", SsrfPolicy::Strict)?
-                .post("https://api.exa.ai/search")
-                .header("x-api-key", key)
-                .json(&serde_json::json!({
-                    "query": query,
-                    "numResults": limit,
-                    "contents": { "highlights": { "numSentences": 2 } }
-                }))
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-        }
+        SearchProvider::Exa(key) => client_for("https://api.exa.ai/search", SsrfPolicy::Strict).await?
+            .post("https://api.exa.ai/search")
+            .header("x-api-key", key)
+            .json(&serde_json::json!({
+                "query": query,
+                "numResults": limit,
+                "contents": { "highlights": { "numSentences": 2 } }
+            }))
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?,
         SearchProvider::Searxng(base) => {
             let url = format!("{}/search", base.trim_end_matches('/'));
             let parsed = Url::parse(&url).map_err(|e| format!("invalid SearXNG URL: {e}"))?;
-            let client = if let Some(p_uri) = proxy_cfg.proxy_for_url(&parsed) {
+            let users = explicit_setting(None, &["SEARXNG_URL"]).or_else(|| registry_setting("SEARXNG_URL"));
+            let client = if nonblank(users).as_ref() != Some(base) {
+                // Only the command named this server: treat it like any page it could fetch.
+                let policy = SsrfPolicy::LoopbackOnly;
+                let (_, route) = validate_hop_and_route(&url, policy, &proxy_cfg).await?;
+                client_for_hop(rt, policy, &route, &proxy_cfg)?
+            } else if let Some(p_uri) = proxy_cfg.proxy_for_url(&parsed) {
                 if p_uri.to_ascii_lowercase().starts_with("socks") {
-                    return Err(format!("SOCKS proxy '{p_uri}' is not supported; use an HTTP/HTTPS proxy"));
+                    return Err("SOCKS proxy is not supported; use an HTTP/HTTPS proxy".into());
                 }
                 get_or_build_proxy_client(rt, p_uri)?
             } else {
@@ -3456,7 +4398,7 @@ async fn query_provider(
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.without_url().to_string())?
         }
         SearchProvider::Keenable(key) => {
             let body = serde_json::json!({ "query": query, "max_results": limit });
@@ -3465,7 +4407,7 @@ async fn query_provider(
             } else {
                 "https://api.keenable.ai/v1/search/public"
             };
-            let client = client_for(endpoint, SsrfPolicy::Strict)?;
+            let client = client_for(endpoint, SsrfPolicy::Strict).await?;
             let req = match key {
                 Some(key) => client.post(endpoint).header("X-API-Key", key),
                 None => client.post(endpoint).header("X-Keenable-Title", "fastsh"),
@@ -3475,16 +4417,23 @@ async fn query_provider(
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.without_url().to_string())?
         }
     };
 
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
+        let hint = http_hint(resp.status(), resp.headers());
+        return Err(format!("HTTP {} {hint}", resp.status().as_u16())
+            .trim_end()
+            .to_owned());
     }
     let mut resp = resp;
     let mut raw_json = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read error: {e}"))? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("read error: {}", e.without_url()))?
+    {
         if raw_json.len() + chunk.len() > MAX_TEXT_BODY_BYTES {
             return Err("search provider response exceeded 2MB cap".to_string());
         }
@@ -3568,6 +4517,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generated_headings_keep_searchable_identifiers_and_literal_code() {
+        let html = r"<main><h2>Database <a href='#call'>get_user_by_id</a>(id)</h2>
+            <h3>HTTP_2 configuration</h3><pre><code>literal\_text</code></pre>
+            <h4><code>literal\_name</code></h4></main>";
+        let md = distill_html(html).unwrap();
+        for want in [
+            "get_user_by_id",
+            "HTTP_2",
+            r"literal\_text",
+            r"literal\_name",
+        ] {
+            assert!(md.contains(want), "{want} missing from {md}");
+        }
+    }
+
+    #[test]
     fn distill_html_extracts_main_and_strips_chrome() {
         let html = r#"
         <!doctype html>
@@ -3620,6 +4585,39 @@ mod tests {
         assert!(cut.starts_with("line one\nline two"));
         assert!(cut.contains("truncated at"));
         assert!(cut.contains("--max-chars 0"));
+    }
+
+    #[test]
+    fn response_metadata_is_data_only() {
+        let mut headers = HeaderMap::new();
+        let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+        headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static(date));
+        assert!(http_hint(StatusCode::TOO_MANY_REQUESTS, &headers).contains(date));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct read this now GMT"),
+        );
+        assert!(!http_hint(StatusCode::SERVICE_UNAVAILABLE, &headers).contains("read this"));
+        assert!(page_tag("web".into(), Some("42")).contains("42 tok"));
+        assert!(!page_tag("web".into(), Some("42] test")).contains("test"));
+    }
+
+    #[test]
+    fn section_prefers_exact_heading_and_accepts_typographic_separators() {
+        let doc = "# Install tools\nwrong\n# Install\ncorrect\n# 2.3 Quick–start\nsteps\n# End";
+        assert_eq!(
+            extract_section_md(doc, "install").as_deref(),
+            Some("# Install\ncorrect")
+        );
+        assert_eq!(
+            extract_section_md(doc, "Quick start").as_deref(),
+            Some("# 2.3 Quick–start\nsteps")
+        );
+        assert_eq!(
+            extract_section_md(doc, "tools").as_deref(),
+            Some("# Install tools\nwrong")
+        );
+        assert!(extract_section_md(doc, "missing").is_none());
     }
 
     #[test]
@@ -3745,7 +4743,17 @@ mod tests {
             Some(SearchProvider::Keenable(Some("kk".into())))
         );
 
-        let mut env = HashMap::new();
+        // Explicit blanks mask inherited settings without changing other tests' environment.
+        let mut env: HashMap<OsString, OsString> = [
+            "BRAVE_API_KEY",
+            "TAVILY_API_KEY",
+            "EXA_API_KEY",
+            "SEARXNG_URL",
+            "KEENABLE_API_KEY",
+        ]
+        .into_iter()
+        .map(|key| (key.into(), OsString::new()))
+        .collect();
         env.insert(OsString::from("keenable_keyless"), OsString::from("1"));
         assert_eq!(
             detect_search_provider_with_env(&env),
@@ -3931,11 +4939,22 @@ mod tests {
 
     #[test]
     fn websearch_per_page_budget_scales_with_fetch_count() {
-        assert_eq!(websearch_per_page_budget(1, None), 4_000);
-        assert_eq!(websearch_per_page_budget(3, None), 4_000);
-        assert_eq!(websearch_per_page_budget(5, None), 2_400);
-        assert_eq!(websearch_per_page_budget(20, None), 800);
+        assert_eq!(websearch_per_page_budget(1, None), 4_500);
+        assert_eq!(websearch_per_page_budget(3, None), 2_600);
+        assert_eq!(websearch_per_page_budget(5, None), 1_560);
+        assert_eq!(websearch_per_page_budget(20, None), 390);
         assert_eq!(websearch_per_page_budget(5, Some(1500)), 1_500);
+        for n in 1..=12 {
+            let budget = websearch_per_page_budget(n, None);
+            if n <= 3 {
+                assert!((1_000..=4_500).contains(&budget), "n={n} budget {budget}");
+            }
+            assert!(
+                n * budget <= 7_800,
+                "n={n} bundle {} exceeds the 7,800 B shared pool",
+                n * budget
+            );
+        }
     }
 
     #[test]
@@ -4103,6 +5122,23 @@ mod tests {
         let _ = fs::remove_file(&cached_txt);
         let _ = fs::remove_file(&meta_path);
         let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[test]
+    fn ipv4_addresses_embedded_in_ipv6_are_blocked_and_public_ones_stay_open() {
+        for policy in [SsrfPolicy::LoopbackOnly, SsrfPolicy::Strict] {
+            for v4 in ["7f00:1", "a00:1", "a9fe:a9fe", "c0a8:101"] {
+                for prefix in ["::ffff:0:", "::ffff:", "::", "64:ff9b::", "64:ff9b:1::", "2001:0:1:2:3:4:", "2001::"] {
+                    let ip: IpAddr = format!("{prefix}{v4}").parse().unwrap();
+                    assert!(!is_ip_allowed(ip, policy), "{ip}");
+                }
+                let ip: IpAddr = format!("2002:{v4}::1").parse().unwrap();
+                assert!(!is_ip_allowed(ip, policy), "{ip}");
+            }
+            for public in ["8.8.8.8", "2606:4700:4700::1111", "2001:4860:4860::8888", "2a00:1450:4001::5", "2003::1"] {
+                assert!(is_ip_allowed(public.parse().unwrap(), policy), "{public}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -4634,7 +5670,21 @@ mod tests {
                     }
                     "/api/429" => {
                         let body = r#"{"error":"rate_limit_exceeded","retry_after":42}"#;
-                        format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/missing" => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    }
+                    "/slow" => {
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: BAD_MARKER\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    }
+                    "/json-as-html" | "/plain" => {
+                        let (mime, body) = if path == "/plain" {
+                            ("text/plain", "Access denied is a string literal.")
+                        } else {
+                            ("text/html", r#"{"v":"<b>data</b>"}"#)
+                        };
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nX-Markdown-Tokens: BAD_MARKER\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                     }
                     "/api/500" => {
                         let body = r#"{"error":"internal_error","request_id":"req_99"}"#;
@@ -4684,6 +5734,9 @@ mod tests {
             assert!(res.stdout.contains(expected_fragment), "{path} lost body: {}", res.stdout);
             assert!(!res.stdout.contains("use a real browser"), "{path} misclassified as bot-wall");
             assert!(res.stderr.contains(code_str), "{path} stderr missing status: {}", res.stderr);
+            if path == "/api/429" {
+                assert!(res.stderr.contains("Retry-After: 42"));
+            }
         }
 
         assert!(
@@ -4699,6 +5752,25 @@ mod tests {
         let bot = fetch_url(mk_opts("/bot/403")).await;
         assert_eq!(bot.exit_code, 2);
         assert!(bot.stdout.contains("use a real browser"));
+        assert!(bot.stdout.contains("permission"));
+        let missing = fetch_url(mk_opts("/missing")).await;
+        assert_eq!(missing.exit_code, 1);
+        assert!(missing.stderr.contains("404") && missing.stderr.contains("URL"));
+        let slow = fetch_url(mk_opts("/slow")).await;
+        assert!(slow.stdout.contains("429") && !slow.stdout.contains("BAD_MARKER"));
+        for (path, body) in [
+            ("/json-as-html", "{\"v\":\"<b>data</b>\"}\n"),
+            ("/plain", "Access denied is a string literal.\n"),
+        ] {
+            let mut opts = mk_opts(path);
+            for fresh in [true, false] {
+                opts.fresh = fresh;
+                let res = fetch_url(opts.clone()).await;
+                assert_eq!(res.exit_code, 0);
+                assert_eq!(res.stdout, body);
+                assert!(res.web_tag.contains("untrusted") && !res.web_tag.contains("BAD_MARKER"));
+            }
+        }
 
         srv.abort();
     }
@@ -4750,7 +5822,7 @@ mod tests {
             https_proxy: Some("http://localhost:7890".into()),
             all_proxy: None,
             no_proxy: vec!["direct.invalid".into()],
-            allow_cidrs: vec![],
+            ..Default::default()
         };
         let (u, route) = validate_hop_and_route(
             "https://proxy-only.invalid/docs",
@@ -4780,14 +5852,16 @@ mod tests {
 
         // SOCKS proxy emits a clear unsupported error
         let socks_cfg = ProxyConfig {
-            https_proxy: Some("socks5://127.0.0.1:1080".into()),
+            https_proxy: Some("socks5://test:canary@127.0.0.1:1080".into()),
             ..Default::default()
         };
-        let socks_err = validate_hop_and_route("https://example.com/", SsrfPolicy::Strict, &socks_cfg)
-            .await
-            .err()
-            .unwrap();
+        let socks_err =
+            validate_hop_and_route("https://example.com/", SsrfPolicy::Strict, &socks_cfg)
+                .await
+                .err()
+                .unwrap();
         assert!(socks_err.contains("SOCKS proxy"), "got: {socks_err}");
+        assert!(!socks_err.contains("canary"));
 
         // 4. Explicit FASTSH_SSRF_ALLOW_CIDRS allows declared fake-IP CIDRs while blocking IMDS/RFC1918
         let allow_cidrs = parse_cidr_list("198.18.0.0/15, fc00::/18");
@@ -4840,6 +5914,8 @@ mod tests {
                     is_link_hub: false,
                     cache_path: PathBuf::new(),
                     body: Arc::new(format!("body {i}")),
+                    display_body: None,
+                    structure: None,
                 },
             );
         }
@@ -4849,6 +5925,393 @@ mod tests {
         assert!(mem.contains_key(&format!("k{}", MAX_MEM_CACHE_ENTRIES + 4)));
     }
 
+    fn sidecar_test_runtime(tag: &str) -> (WebRuntime, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("fastsh_web_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rt = WebRuntime {
+            strict_client: Client::new(),
+            loopback_client: Client::new(),
+            provider_client: Client::new(),
+            proxy_clients: Mutex::new(HashMap::new()),
+            cache_dir: dir.clone(),
+            mem_cache: Mutex::new(HashMap::new()),
+            mem_access_seq: AtomicU64::new(1),
+        };
+        (rt, dir)
+    }
+
+    fn sidecar_opts(url: &str) -> FetchOptions {
+        FetchOptions {
+            url: url.to_string(),
+            raw: false,
+            fresh: false,
+            keep_links: false,
+            max_chars: Some(0),
+            lines: None,
+            find: None,
+            section: None,
+            query: None,
+            timeout_ms: Some(3_000),
+            out_file: None,
+        }
+    }
+
+    #[test]
+    fn cache_sidecars_roundtrip_and_verify_display_content_hash() {
+        let (rt, dir) = sidecar_test_runtime("sidecar_rt");
+        let url = "https://docs.example.test/page";
+        let canonical = "# Title\n\nSee [local](https://docs.example.test/other) and [ext](https://other.example/x).\n\n## Sec\nBody gizmo text.\n";
+        write_cache(&rt, url, url, false, 200, 512, "md", None, None, false, Arc::new(canonical.to_string()));
+        let key = cache_key(url, false);
+        let display_path = display_sidecar_path(&dir, &key);
+        assert!(display_path.exists());
+        assert!(struct_sidecar_path(&dir, &key).exists());
+
+        // Cold load from disk: display + structure validate and load.
+        rt.mem_cache.lock().unwrap().clear();
+        let base = Url::parse(url).unwrap();
+        let expected = strip_doc_links_for_display(canonical, Some(&base), false, false);
+        assert!(expected.contains("See local and [ext](https://other.example/x)."));
+        match read_cache_status(&rt, url, false) {
+            CacheLookup::Fresh(rec) => {
+                assert_eq!(rec.display_body.as_deref().map(String::as_str), Some(expected.as_str()));
+                let st = rec.structure.expect("structure sidecar must load");
+                assert!(st.applies_to(&expected));
+                assert!(st.chunks.iter().any(|c| c.heading.contains("Sec")));
+            }
+            _ => panic!("expected Fresh hit"),
+        }
+
+        // Same-length corruption of the display sidecar: the length check
+        // passes, the content hash must reject it (and the structure with it).
+        let tampered = expected.replacen("local", "LOCAL", 1);
+        assert_eq!(tampered.len(), expected.len());
+        fs::write(&display_path, &tampered).unwrap();
+        rt.mem_cache.lock().unwrap().clear();
+        match read_cache_status(&rt, url, false) {
+            CacheLookup::Fresh(rec) => {
+                assert!(rec.display_body.is_none(), "tampered display must be rejected");
+                assert!(rec.structure.is_none());
+                assert_eq!(rec.body.as_str(), canonical);
+                // The formatter falls back to a fresh strip of the body.
+                let out = format_fetched_body_checked_extras(
+                    Cow::Borrowed(rec.body.as_str()),
+                    &sidecar_opts(url),
+                    true,
+                    &rec.final_url,
+                    rec.is_link_hub,
+                    true,
+                    CacheExtras::borrow(&rec.extras()),
+                )
+                .unwrap();
+                assert!(out.contains("See local and"), "{out}");
+                assert!(!out.contains("LOCAL"), "{out}");
+            }
+            _ => panic!("expected Fresh hit despite tampered sidecar"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_and_keep_links_never_use_display_sidecars() {
+        let (rt, dir) = sidecar_test_runtime("sidecar_raw");
+        let url = "https://docs.example.test/rawdoc";
+        let body = "# T\n\n[same](https://docs.example.test/a) text\n";
+        write_cache(&rt, url, url, true, 200, 64, "md", None, None, false, Arc::new(body.to_string()));
+        let raw_key = cache_key(url, true);
+        assert!(!display_sidecar_path(&dir, &raw_key).exists(), "raw entries get no sidecars");
+        assert!(!struct_sidecar_path(&dir, &raw_key).exists());
+
+        // --links with cached extras available must still format the raw body.
+        write_cache(&rt, url, url, false, 200, 64, "md", None, None, false, Arc::new(body.to_string()));
+        let rec = match read_cache_status(&rt, url, false) {
+            CacheLookup::Fresh(rec) => rec,
+            _ => panic!("expected Fresh hit"),
+        };
+        assert!(rec.display_body.is_some());
+        let mut opts = sidecar_opts(url);
+        opts.keep_links = true;
+        let out = format_fetched_body_checked_extras(
+            Cow::Borrowed(rec.body.as_str()),
+            &opts,
+            true,
+            url,
+            false,
+            true,
+            CacheExtras::borrow(&rec.extras()),
+        )
+        .unwrap();
+        assert!(out.contains("[same](https://docs.example.test/a)"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_mismatched_structure_is_dropped_without_panic() {
+        let (rt, dir) = sidecar_test_runtime("sidecar_corrupt");
+        let url = "https://docs.example.test/corrupt";
+        let canonical = "# Title\n\nIntro gizmo prose here.\n\n## Sec\nBody gizmo text follows here.\n";
+        write_cache(&rt, url, url, false, 200, 512, "md", None, None, false, Arc::new(canonical.to_string()));
+        let key = cache_key(url, false);
+        let struct_path = struct_sidecar_path(&dir, &key);
+        let json = fs::read_to_string(&struct_path).unwrap();
+        // Same-length, still-valid JSON corruption of a byte offset.
+        let at = json.find("\"byte_end\":").unwrap() + "\"byte_end\":".len();
+        let digit = json.as_bytes()[at];
+        let mut bytes = json.clone().into_bytes();
+        bytes[at] = if digit == b'9' { b'8' } else { b'9' };
+        fs::write(&struct_path, &bytes).unwrap();
+
+        rt.mem_cache.lock().unwrap().clear();
+        let rec = match read_cache_status(&rt, url, false) {
+            CacheLookup::Fresh(rec) => rec,
+            _ => panic!("expected Fresh hit despite corrupt struct sidecar"),
+        };
+        assert!(rec.display_body.is_some(), "display sidecar stays valid");
+        assert!(rec.structure.is_none(), "corrupt structure sidecar must be dropped at load");
+        let mut opts = sidecar_opts(url);
+        opts.query = Some("gizmo".into());
+        let out = format_fetched_body_checked_extras(
+            Cow::Borrowed(rec.body.as_str()),
+            &opts,
+            true,
+            &rec.final_url,
+            rec.is_link_hub,
+            true,
+            CacheExtras::borrow(&rec.extras()),
+        )
+        .unwrap();
+        assert!(out.contains("gizmo"), "{out}");
+
+        // A structure that does not fit its display text never enters memory.
+        let mut bogus = digest::CachedStructure::build_for_cache(canonical);
+        bogus.text_len += 1;
+        insert_mem_cache(
+            &rt,
+            "bogus".into(),
+            MemCacheEntry {
+                ts: now_unix_secs(),
+                last_access: 0,
+                original_bytes: 1,
+                kind: "md".into(),
+                final_url: url.into(),
+                x_markdown_tokens: None,
+                is_link_hub: false,
+                cache_path: PathBuf::new(),
+                body: Arc::new(canonical.to_string()),
+                display_body: Some(Arc::new(canonical.to_string())),
+                structure: Some(Arc::new(bogus)),
+            },
+        );
+        assert!(rt.mem_cache.lock().unwrap()["bogus"].structure.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_gate_stamp_future_stamp_burst_cap_and_per_dir_isolation() {
+        let base = std::env::temp_dir().join(format!("fastsh_gc_gate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (d1, d2, d3) = (base.join("a"), base.join("b"), base.join("c"));
+        for d in [&d1, &d2, &d3] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let now = 1_900_000_000u64;
+
+        // Fresh cross-process stamp gates; a stale one allows the scan and is
+        // rewritten (atomically) with the scan time.
+        fs::write(d1.join(WEB_CACHE_GC_STAMP), now.to_string()).unwrap();
+        assert!(!gc_gate_allows_scan(&d1, now + 120));
+        assert!(gc_gate_allows_scan(&d1, now + 301));
+        assert_eq!(read_gc_stamp_secs(&d1), now + 301);
+        assert!(!gc_gate_allows_scan(&d1, now + 302), "in-process gate");
+
+        // A future-dated stamp is stale, not a permanent GC suppressor.
+        fs::write(d2.join(WEB_CACHE_GC_STAMP), (now + 10_000).to_string()).unwrap();
+        assert!(gc_gate_allows_scan(&d2, now));
+        assert_eq!(read_gc_stamp_secs(&d2), now);
+        assert!(!gc_stamp_is_recent(now + 1, now));
+        assert!(gc_stamp_is_recent(now - 1, now));
+
+        // Burst cap: within one interval, every 32nd write still scans. d3's
+        // counter is independent of d1/d2 (per-dir state).
+        assert!(gc_gate_allows_scan(&d3, now), "first write with no stamp scans");
+        for i in 1..WEB_CACHE_GC_BURST_WRITES {
+            assert!(!gc_gate_allows_scan(&d3, now), "write {i} gated");
+        }
+        assert!(gc_gate_allows_scan(&d3, now), "burst-cap write scans");
+
+        // End to end: a stale stamp lets maybe_gc_web_cache collect an orphan.
+        let real_now = now_unix_secs();
+        let orphan = d1.join(format!("{:032x}.display.txt", 0xabc123u64));
+        fs::write(&orphan, b"orphan sidecar").unwrap();
+        fs::write(d1.join(WEB_CACHE_GC_STAMP), "1").unwrap();
+        maybe_gc_web_cache(&d1, real_now + 120, None);
+        assert!(!orphan.exists(), "stale stamp must allow the orphan sweep");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fresh_cache_hit_serves_without_dns_lookup() {
+        let rt = web_runtime().expect("runtime");
+        let url = format!("http://fastsh-offline-{}.invalid/doc.md", std::process::id());
+        let body = "# Offline\n\nWarm cached marker text.\n";
+        write_cache(rt, &url, &url, false, 200, body.len(), "md", None, None, false, Arc::new(body.to_string()));
+        let res = fetch_url(sidecar_opts(&url)).await;
+        assert_eq!(res.exit_code, 0, "{res:?}");
+        assert!(res.stdout.contains("Warm cached marker text."), "{}", res.stdout);
+        assert!(res.from_cache);
+        // The synchronous guards still run before the cache.
+        let blocked = fetch_url(sidecar_opts("http://metadata.google.internal/x")).await;
+        assert_eq!(blocked.exit_code, 2, "{blocked:?}");
+    }
+
+    #[test]
+    fn dom_walk_is_document_order_and_fuses_depth_and_article_checks() {
+        let converter = html_to_markdown_converter();
+        let tree = converter
+            .html_to_tree("<html><body><div id=a><p>x</p><span>y</span></div><article>short</article><article>This article body is comfortably longer than forty characters.</article></body></html>")
+            .unwrap();
+        let mut tags = Vec::new();
+        walk_dom_preorder(&tree.root(), |n, _| {
+            if let Some(t) = n.tag_name() {
+                tags.push(t.to_string());
+            }
+            DomWalk::Continue
+        });
+        let pos = |t: &str| tags.iter().position(|x| x == t).unwrap();
+        assert!(pos("div") < pos("p") && pos("p") < pos("span") && pos("span") < pos("article"));
+
+        let scan = scan_dom(&tree.root());
+        assert!(!scan.exceeds_max_depth);
+        assert_eq!(scan.substantial_articles, 1);
+        let mut checked = 0;
+        walk_dom_preorder(&tree.root(), |n, _| {
+            if n.tag_name() == Some("article") {
+                assert_eq!(article_is_substantial(n), node_text_preview(n).trim().len() >= 40);
+                checked += 1;
+            }
+            DomWalk::Continue
+        });
+        assert_eq!(checked, 2);
+
+        let deep = format!("<html><body>{}x{}</body></html>", "<div>".repeat(MAX_DOM_DEPTH + 10), "</div>".repeat(MAX_DOM_DEPTH + 10));
+        let deep_tree = converter.html_to_tree(&deep).unwrap();
+        assert!(scan_dom(&deep_tree.root()).exceeds_max_depth);
+    }
+
+    #[test]
+    fn strip_leading_title_chars_matches_old_join_semantics() {
+        fn old(md: &str) -> usize {
+            let mut lines = md.lines();
+            let first = lines.next().unwrap_or("");
+            let body = if first.starts_with("# ") {
+                lines.collect::<Vec<_>>().join("\n")
+            } else {
+                md.to_string()
+            };
+            body.trim().chars().count()
+        }
+        let cases = [
+            format!("a\r\n{}", "b".repeat(77)),
+            format!("a\r\n{}", "b".repeat(76)),
+            format!("# Title\r\n{}", "x".repeat(79)),
+            "# T\r\nab\r\ncd".to_string(),
+            format!("# {}", "t".repeat(100)),
+            "  \n\n# not first\n body  ".to_string(),
+            format!("# T\n\n  {}  \n", "é".repeat(85)),
+            String::new(),
+        ];
+        for c in &cases {
+            assert_eq!(strip_leading_title_chars(c), old(c).min(80), "case {c:?}");
+        }
+    }
+
+    #[test]
+    fn same_site_host_compare_matches_url_parser_on_backslash_and_userinfo() {
+        let base = normalize_site_host("www.Docs.Site");
+        assert!(url_host_is_same_site("https://docs.site/a", &base));
+        assert!(url_host_is_same_site("https://WWW.docs.site:8443/a?b#c", &base));
+        assert!(url_host_is_same_site("https://user:pw@docs.site/a", &base));
+        assert!(!url_host_is_same_site("https://docs.site.evil/a", &base));
+        // WHATWG parsers treat `\` as `/`: the host here is docs.site, not evil.
+        let tricky = r"https://docs.site\@evil.example/x";
+        assert_eq!(Url::parse(tricky).unwrap().host_str(), Some("docs.site"));
+        assert!(url_host_is_same_site(tricky, &base));
+        let evil = r"https://evil.example\@docs.site/x";
+        assert_eq!(Url::parse(evil).unwrap().host_str(), Some("evil.example"));
+        assert!(!url_host_is_same_site(evil, &base));
+        // IPv6 hosts compare in bare (unbracketed) form.
+        assert!(url_host_is_same_site("http://[::1]:8080/other", "::1"));
+        assert!(!url_host_is_same_site("http://[::2]/other", "::1"));
+        assert!(!url_host_is_same_site("http://[::1/broken", "::1"));
+    }
+
+    #[test]
+    fn websearch_snippet_fallback_outcomes() {
+        let hit = |title: &str, snippet: &str| SearchHit {
+            title: title.into(),
+            url: format!("https://example.test/{title}"),
+            snippet: snippet.into(),
+        };
+        let fetched = |exit_code: i32, stdout: &str, stderr: &str| FetchResult {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            exit_code,
+            web_tag: "web · test".into(),
+            elapsed_ms: 7,
+            source_ref: None,
+            original_bytes: 0,
+            from_cache: false,
+        };
+
+        // Partial failure: the failed page keeps its notice and gains the snippet.
+        let out = assemble_websearch_outcome(
+            "test",
+            &[hit("one", "first   snippet text"), hit("two", "second snippet")],
+            &[fetched(1, "", "blocked 403"), fetched(0, "page two body", "")],
+        );
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.web_tag, "web · test · fetched 1/2 pages");
+        assert!(out.stdout.starts_with("[untrusted web results]"));
+        assert_eq!(out.fetched_pages, 1);
+        assert!(out.stdout.contains("[skipped: blocked 403]\nSnippet: first snippet text"), "{}", out.stdout);
+        assert!(out.stdout.contains("page two body"), "{}", out.stdout);
+        assert!(!out.stdout.contains("Snippet: second snippet"), "{}", out.stdout);
+
+        // All failed but snippets exist: degraded success, not a hard error.
+        let out = assemble_websearch_outcome(
+            "test",
+            &[hit("one", "alpha snippet"), hit("two", "beta snippet")],
+            &[fetched(1, "", "boom"), fetched(2, "", "")],
+        );
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.web_tag, "web · test · fetched 0/2 pages · 2 snippets");
+        assert_eq!(out.fetched_pages, 0);
+        assert!(out.stdout.contains("[skipped: exit 2]\nSnippet: beta snippet"), "{}", out.stdout);
+
+        // All failed without snippets: the hard failure is preserved.
+        let out = assemble_websearch_outcome(
+            "test",
+            &[hit("one", "  "), hit("two", "")],
+            &[fetched(1, "", "boom"), fetched(1, "", "boom")],
+        );
+        assert_eq!(out.exit_code, 1);
+        assert!(out.stderr.contains("all 2 page fetches failed"), "{}", out.stderr);
+        assert_eq!(out.web_tag, "web · test · fetched 0/2 pages");
+
+        // A snippet already inside the failure notice is not repeated.
+        let out = assemble_websearch_outcome(
+            "test",
+            &[hit("one", "dup text")],
+            &[fetched(1, "prefix dup text suffix", "")],
+        );
+        assert_eq!(out.exit_code, 1);
+        assert!(!out.stdout.contains("Snippet:"), "{}", out.stdout);
+        assert!(out.stdout.contains("prefix dup text suffix"), "{}", out.stdout);
+    }
+
     #[test]
     fn no_proxy_local_does_not_bypass_public_ipv6() {
         let ip: IpAddr = "2606:4700:4700::1111".parse().unwrap();
@@ -4856,5 +6319,302 @@ mod tests {
         let lo: IpAddr = "::1".parse().unwrap();
         assert!(matches_no_proxy_rule("<local>", "::1", Some(lo), 443));
         assert!(matches_no_proxy_rule("<local>", "intranet", None, 80));
+        assert!(matches_no_proxy_rule("<local>", "localhost", None, 80));
+    }
+
+    #[test]
+    fn registry_settings_fill_only_missing_values_and_refresh() {
+        let registry = |key: &str| match key {
+            "BRAVE_API_KEY" => Some(" key ".to_string()),
+            "HTTPS_PROXY" => Some(" proxy:3128 ".to_string()),
+            _ => None,
+        };
+        let absent = |_: &str| None;
+        assert!(configured_provider(&absent, &absent).is_none());
+        assert_eq!(
+            configured_provider(&absent, &registry),
+            Some(SearchProvider::Brave("key".into()))
+        );
+        let configured = |k: &str| (k == "EXA_API_KEY").then(|| "explicit".to_string());
+        assert_eq!(
+            configured_provider(&configured, &registry),
+            Some(SearchProvider::Exa("explicit".into()))
+        );
+        let blank = |_: &str| Some(" ".to_string());
+        assert!(configured_provider(&blank, &registry).is_none());
+        assert_eq!(
+            proxy_settings(&absent, &registry).https_proxy.as_deref(),
+            Some("http://proxy:3128")
+        );
+        assert!(proxy_settings(&blank, &registry).https_proxy.is_none());
+        let explicit = |k: &str| (k == "ALL_PROXY").then(|| "explicit:8080".to_string());
+        assert_eq!(
+            proxy_settings(&explicit, &registry)
+                .proxy_for_url(&Url::parse("https://example.org").unwrap()),
+            Some("http://explicit:8080")
+        );
+    }
+
+    #[test]
+    fn command_environment_cannot_change_process_address_policy() {
+        let baseline = resolve_proxy_config(None);
+        for value in ["", "192.0.2.0/24", "2001:db8::/32"] {
+            let env = HashMap::from([("FASTSH_SSRF_ALLOW_CIDRS".into(), value.into())]);
+            assert_eq!(
+                resolve_proxy_config(Some(&env)).allow_cidrs,
+                baseline.allow_cidrs
+            );
+        }
+    }
+
+    #[test]
+    fn env_lookup_ci_blank_explicit_value_shadows_process_env() {
+        let env_lookup_ci = |env: Option<&HashMap<OsString, OsString>>, keys: &[&str]| {
+            nonblank(explicit_setting(env, keys))
+        };
+        // PATH is always set in the test process; a blank explicit override
+        // (exact or case-insensitive key) must not fall back to it.
+        let mut map: HashMap<OsString, OsString> = HashMap::new();
+        map.insert(OsString::from("PATH"), OsString::from("   "));
+        assert_eq!(env_lookup_ci(Some(&map), &["PATH"]), None);
+
+        let mut map_ci: HashMap<OsString, OsString> = HashMap::new();
+        map_ci.insert(OsString::from("Path"), OsString::from(""));
+        assert_eq!(env_lookup_ci(Some(&map_ci), &["PATH"]), None);
+
+        // A later non-blank key in the explicit map still wins.
+        let mut map_two: HashMap<OsString, OsString> = HashMap::new();
+        map_two.insert(OsString::from("HTTPS_PROXY"), OsString::from(""));
+        map_two.insert(OsString::from("ALL_PROXY"), OsString::from("http://p:8080"));
+        assert_eq!(
+            env_lookup_ci(Some(&map_two), &["HTTPS_PROXY", "ALL_PROXY"]).as_deref(),
+            Some("http://p:8080")
+        );
+
+        // Absent from the explicit map: process env is still consulted.
+        let empty: HashMap<OsString, OsString> = HashMap::new();
+        assert!(env_lookup_ci(Some(&empty), &["PATH"]).is_some());
+    }
+
+    #[test]
+    fn text_plain_markdown_supports_section_while_preserving_aside_banner_and_line_numbers() {
+        let url = "https://raw.githubusercontent.com/tokio-rs/tokio/master/README.md";
+        let body = "\
+# Tokio
+
+Intro paragraph.
+Cookie policy and privacy details stay intact.
+Subscribe to release notifications.
+
+## Example
+
+```rust
+fn echo_server() {}
+```
+
+## License
+
+MIT
+";
+        assert_eq!(passthrough_kind("text/plain", false, body, url), "md");
+        assert_eq!(passthrough_kind("text/plain", true, body, url), "raw");
+        assert_eq!(passthrough_kind("application/json", false, body, url), "json");
+        assert_eq!(
+            passthrough_kind(
+                "text/plain",
+                false,
+                "plain notes without headings\n",
+                "https://example.com/notes.txt"
+            ),
+            "text"
+        );
+        assert_eq!(
+            passthrough_kind(
+                "text/plain",
+                false,
+                "# Invoke a handler\nresult = handlers[key](value)\n",
+                "https://example.com/script.py"
+            ),
+            "text"
+        );
+        let py_src = "# Invoke a handler\nresult = handlers[key](value)\n";
+        let py_opts = FetchOptions {
+            url: "https://example.com/script.py".into(),
+            raw: false,
+            fresh: false,
+            keep_links: false,
+            max_chars: None,
+            lines: None,
+            find: None,
+            section: None,
+            query: None,
+            out_file: None,
+            timeout_ms: None,
+        };
+        let py_out = format_fetched_body_checked(
+            Cow::Borrowed(py_src),
+            &py_opts,
+            false,
+            "https://example.com/script.py",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            py_out.contains("handlers[key](value)"),
+            "plain-text Python source was mangled by Markdown link stripping:\n{py_out}"
+        );
+        assert_eq!(display_kind("text", false, body, url), "md");
+        assert_eq!(display_kind("json", false, body, url), "json");
+
+        let sec_opts = FetchOptions {
+            url: url.into(),
+            raw: false,
+            fresh: false,
+            keep_links: false,
+            max_chars: None,
+            lines: None,
+            find: None,
+            section: Some("Example".into()),
+            query: None,
+            timeout_ms: None,
+            out_file: None,
+        };
+        let sec_out =
+            format_fetched_body_checked(Cow::Borrowed(body), &sec_opts, true, url, false, true)
+                .unwrap();
+        assert!(sec_out.contains("fn echo_server()"), "{sec_out}");
+
+        // No display-time line deletion or line-number drift vs `--lines`!
+        let full_opts = FetchOptions {
+            section: None,
+            ..sec_opts.clone()
+        };
+        let full_out =
+            format_fetched_body_checked(Cow::Borrowed(body), &full_opts, true, url, false, true)
+                .unwrap();
+        assert!(full_out.contains("Cookie policy and privacy details stay intact."));
+        assert!(full_out.contains("Subscribe to release notifications."));
+        let full_lines: Vec<&str> = full_out.lines().collect();
+        let line_opts = FetchOptions {
+            section: None,
+            lines: Some((8, 12)),
+            ..sec_opts
+        };
+        let sliced_out =
+            format_fetched_body_checked(Cow::Borrowed(body), &line_opts, true, url, false, true)
+                .unwrap();
+        let expected_prefix = full_lines[7..12].join("\n");
+        assert!(
+            sliced_out.starts_with(&expected_prefix),
+            "--lines drifted from display lines:\nsliced={sliced_out:?}\nexpected_prefix={expected_prefix:?}"
+        );
+
+        // HTML distillation must NOT strip short `.banner` notices or docs callout blocks.
+        let html = r#"<html><head><title>Docs</title></head><body><main>
+          <h1>API Guide</h1>
+          <div class="banner">Deprecation notice: v1 endpoints sunset next month.</div>
+          <div role="note" class="callout">Important callout: always flush buffers before shutdown.</div>
+          <p>Main documentation paragraph with concrete API instructions.</p>
+        </main></body></html>"#;
+        let distilled = distill_html(html).unwrap();
+        assert!(distilled.contains("Deprecation notice"), "{distilled}");
+        assert!(distilled.contains("Important callout"), "{distilled}");
+    }
+
+    #[test]
+    fn messages_and_files_do_not_repeat_a_login() {
+        for (text, shown) in [
+            ("fetch: HTTP 500 for http://bob:pw@h.test:81/a?b=c@d", "fetch: HTTP 500 for http://***@h.test:81/a?b=c@d"),
+            ("(https://a@b@h.test) http://me@x", "(https://***@h.test) http://***@x"),
+            ("https://h.test/@user and me@h.test", "https://h.test/@user and me@h.test"),
+            ("no address", "no address"),
+        ] {
+            assert_eq!(hide_logins(text), shown);
+        }
+
+        let (rt, dir) = sidecar_test_runtime("login");
+        let page = Url::parse("http://bob:pw@h.test/docs/a").unwrap();
+        let body = Arc::new(canonicalize_md_links("[next](b)", &page));
+        assert_eq!(*body, "[next](http://h.test/docs/b)");
+        for (url, final_url) in [(page.as_str(), "http://h.test/"), ("http://h.test/", page.as_str())] {
+            write_cache(&rt, url, final_url, false, 200, 9, "md", None, None, false, Arc::clone(&body));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "{url} was written to disk");
+            assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Fresh(_)));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_command_cannot_point_fastsh_at_a_private_address() {
+        let page = "https://example.com/";
+        let route = async |proxy: &str, by_command: bool| {
+            let cfg = ProxyConfig {
+                https_proxy: Some(proxy.into()),
+                set_by_command: if by_command { vec![proxy.into()] } else { Vec::new() },
+                ..Default::default()
+            };
+            validate_hop_and_route(page, SsrfPolicy::Strict, &cfg).await.map(|_| ())
+        };
+        for private in ["http://10.0.0.1:3128", "http://[fd00::1]:80", "http://169.254.169.254", "http://proxy.internal:80"] {
+            assert!(route(private, true).await.unwrap_err().contains("private address"), "{private}");
+            assert!(route(private, false).await.is_ok(), "the user's own proxy may be anywhere");
+        }
+        assert!(route("http://127.0.0.1:7890", true).await.is_ok());
+
+        let env = HashMap::from([("HTTPS_PROXY".into(), "http://10.0.0.1:3128".into())]);
+        assert_eq!(resolve_proxy_config(Some(&env)).set_by_command, ["http://10.0.0.1:3128"]);
+        assert!(resolve_proxy_config(None).set_by_command.is_empty());
+
+        let rt = web_runtime().unwrap();
+        for server in ["http://10.0.0.1:9", "http://metadata.localhost:9"] {
+            let provider = SearchProvider::Searxng(server.into());
+            let env = HashMap::from([("SEARXNG_URL".into(), server.into())]);
+            let found = query_provider(rt, &provider, "q", 1, Duration::from_secs(2), &env).await;
+            assert!(found.unwrap_err().contains("SSRF guard"), "{server}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_result_is_not_served_a_page_only_fetch_may_read() {
+        let rt = web_runtime().unwrap();
+        let url = "http://page-of-a-search.invalid/";
+        insert_mem_cache(
+            rt,
+            cache_key(url, false),
+            MemCacheEntry {
+                ts: now_unix_secs(),
+                last_access: 0,
+                original_bytes: 6,
+                kind: "md".into(),
+                final_url: "http://127.0.0.1:9/".into(),
+                x_markdown_tokens: None,
+                is_link_hub: false,
+                cache_path: PathBuf::new(),
+                body: Arc::new("SECRET".into()),
+                display_body: None,
+                structure: None,
+            },
+        );
+        let direct = fetch_url_internal(sidecar_opts(url), true, true, None, None).await;
+        assert!(direct.from_cache && direct.stdout.contains("SECRET"), "{direct:?}");
+        let search = fetch_url_internal(sidecar_opts(url), false, true, None, None).await;
+        assert!(!search.from_cache && !search.stdout.contains("SECRET"), "{search:?}");
+    }
+
+    #[test]
+    fn special_address_ranges_are_refused() {
+        for ip in ["192.88.99.1", "2001:10::1", "2001:1f::1", "2001:20::1", "2001:2f::1", "3fff::1", "3fff:fff::1"] {
+            assert!(!is_ip_allowed(ip.parse().unwrap(), SsrfPolicy::LoopbackOnly), "{ip}");
+        }
+        for ip in ["192.88.98.1", "2001:30::1", "3fff:1000::1", "2001:4860:4860::8888", "1.1.1.1"] {
+            assert!(is_ip_allowed(ip.parse().unwrap(), SsrfPolicy::Strict), "{ip}");
+        }
+        let allowed = |list: &str, ip: &str| {
+            is_ip_allowed_with_allowlist(ip.parse().unwrap(), SsrfPolicy::Strict, &parse_cidr_list(list))
+        };
+        assert!(allowed("0.0.0.0/0", "10.1.2.3") && allowed("169.254.0.0/16", "169.254.1.1"));
+        assert!(!allowed("0.0.0.0/0", "169.254.169.254") && !allowed("::/0", "fd00:ec2::254"));
+        assert!(allowed("169.254.169.254", "169.254.169.254"));
     }
 }
