@@ -396,7 +396,11 @@ pub fn with_interpreter(
         program = words.find(|word| *word != "-S").unwrap_or("bash");
     }
     let name = base(program);
-    let mut found = resolve_executable(OsStr::new(&name), cwd, env);
+    let mut found = match name.as_str() {
+        // The script has a Windows path, which the Bash of WSL cannot open.
+        "bash" => git_bash::resolve(OsStr::new("bash"), env, || false),
+        _ => resolve_executable(OsStr::new(&name), cwd, env),
+    };
     if found.is_err() && name == "python3" {
         found = resolve_executable(OsStr::new("python"), cwd, env);
     }
@@ -503,7 +507,7 @@ pub fn resolve_executable(
     env: &HashMap<OsString, OsString>,
 ) -> Result<PathBuf, String> {
     if cmd_name.eq_ignore_ascii_case("bash") || cmd_name.eq_ignore_ascii_case("bash.exe") {
-        return git_bash::resolve(cmd_name, env);
+        return git_bash::resolve(cmd_name, env, git_bash::has_wsl_distribution);
     }
     resolve_on_path(cmd_name, cwd, env)
 }
@@ -549,7 +553,7 @@ mod git_bash {
         (!units.is_empty() && !units.contains(&0)).then(|| OsString::from_wide(units))
     }
 
-    fn has_wsl_distribution() -> bool {
+    pub(super) fn has_wsl_distribution() -> bool {
         registry_value(
             HKEY_CURRENT_USER,
             r"Software\Microsoft\Windows\CurrentVersion\Lxss",
@@ -715,9 +719,12 @@ mod git_bash {
             .find(|path| path.is_file() && local_file(path))
     }
 
+    /// `use_wsl` tells whether the WSL launcher counts like any other program on PATH. Otherwise
+    /// it is the last choice, after Git for Windows.
     pub(super) fn resolve(
         cmd: &OsStr,
         env: &HashMap<OsString, OsString>,
+        use_wsl: fn() -> bool,
     ) -> Result<PathBuf, String> {
         let dirs: Vec<_> = env
             .iter()
@@ -727,7 +734,7 @@ mod git_bash {
             .filter(|dir| dir.is_absolute())
             .collect();
         let exts = pathext_candidates(env);
-        select(cmd, &dirs, &exts, has_wsl_distribution, discover)
+        select(cmd, &dirs, &exts, use_wsl, discover)
     }
 
     fn select(
@@ -865,6 +872,38 @@ mod git_bash {
             assert_eq!(find("base64").unwrap(), git);
             fs::write(&own, []).unwrap();
             assert_eq!(find("base64").unwrap(), own);
+            fs::remove_dir_all(base).unwrap();
+        }
+
+        #[test]
+        fn a_bash_script_runs_in_git_bash_also_with_wsl_first_on_path() {
+            use super::super::with_interpreter;
+            use std::fs;
+            let Some(git) = discover(&[]) else {
+                eprintln!("skipping live check: Git for Windows not installed");
+                return;
+            };
+            let base = std::env::temp_dir().join(format!("fastsh_script_{}", std::process::id()));
+            let (wsl, own) = (base.join("System32"), base.join("own"));
+            for dir in [&wsl, &own] {
+                fs::create_dir_all(dir).unwrap();
+                fs::write(dir.join("bash.exe"), []).unwrap();
+            }
+            let run_by = |file: &str, line: &str, path: &Path| {
+                let script = base.join(file);
+                fs::write(&script, line).unwrap();
+                let env = HashMap::from([(OsString::from("PATH"), path.into())]);
+                with_interpreter(file, script, vec![], &base, &env).unwrap().0
+            };
+            for (file, line) in [
+                ("tool", "#!/bin/bash\n"),
+                ("tool", "#!/usr/bin/env bash\n"),
+                ("tool.sh", "echo\n"),
+            ] {
+                assert_eq!(run_by(file, line, &wsl), git, "{line}");
+                // Another Bash that the user put on PATH still counts.
+                assert_eq!(run_by(file, line, &own), own.join("bash.exe"), "{line}");
+            }
             fs::remove_dir_all(base).unwrap();
         }
 

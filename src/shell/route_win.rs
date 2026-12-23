@@ -605,7 +605,7 @@ fn is_assignment_word(word: &str) -> bool {
         && (base.len() == lhs.len() || lhs.ends_with(']'))
 }
 
-fn is_powershell_expression(lower: &str, next: &str) -> bool {
+pub(super) fn is_powershell_expression(lower: &str, next: &str) -> bool {
     if let Some(rest) = lower.strip_prefix('[') {
         // [type]::Member, [int]$x, [pscustomobject]@{...}
         return rest.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -626,7 +626,8 @@ fn is_powershell_expression(lower: &str, next: &str) -> bool {
     let target_len = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || "_:.[]{}'\"$".contains(c)))
         .unwrap_or(rest.len());
-    if target_len == 0 {
+    // `$1` is an argument of a Bash script.
+    if target_len == 0 || rest.starts_with(|c: char| c.is_ascii_digit()) {
         return false;
     }
     let is_assign = |op: &str| {
@@ -1474,6 +1475,7 @@ mod tests {
         "date +%Y%m%d",
         "echo %PATH%",
         "$CMD --opt=1",
+        "$1 = 5",
         "$HOME/bin/tool a=b",
         "${CMD} x",
         "npm run copy",

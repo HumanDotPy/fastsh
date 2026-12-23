@@ -2791,6 +2791,7 @@ fn is_cmd_form<'a>(name: &str, mut args: impl Iterator<Item = &'a str>) -> bool 
     }
 }
 
+/// Also true for `$x = 1` and `[Type]::Member`: Bash reads them as the name of a command.
 fn may_be_for_windows(stmts: &[Stmt]) -> bool {
     fn any_cmd_form(stmt: &Stmt) -> bool {
         match stmt {
@@ -2804,7 +2805,13 @@ fn may_be_for_windows(stmts: &[Stmt]) -> bool {
                     SimpleItem::Word(w) => w.as_str(),
                     SimpleItem::ProcSub(_) => "",
                 });
-                words.next().is_some_and(|name| is_cmd_form(name, words))
+                words.next().is_some_and(|name| {
+                    if name.starts_with(['$', '[']) {
+                        let next = words.next().unwrap_or("");
+                        return route_win::is_powershell_expression(&name.to_ascii_lowercase(), next);
+                    }
+                    is_cmd_form(name, words)
+                })
             }
             _ => false,
         }
@@ -4032,20 +4039,26 @@ impl<'a> Preflight<'a> {
 
 /// Whether a literal command is neither built in nor on PATH, or is a built-in used in a way
 /// that only the real program supports, or may be meant for cmd.exe.
-pub(super) fn lacks_command(name: &str, args: &[String], cwd: &Path) -> bool {
+///
+/// The PATH probe walks the file system, so it runs on `spawn_blocking` to avoid blocking the
+/// single-threaded `LocalSet` executor.
+pub(super) async fn lacks_command(name: &str, args: &[String], cwd: &Path) -> bool {
     if is_cmd_form(name, args.iter().map(String::as_str)) || matches!(name, "egrep" | "fgrep") {
         return true;
     }
     if is_builtin_name(name) {
         return has_builtin_gap(name, args);
     }
-    !name.contains(['/', '\\', ':'])
-        && runner_win::resolve_executable(
-            OsStr::new(name),
-            cwd,
-            runner_win::cached_process_env_ref(),
-        )
-        .is_err()
+    if name.contains(['/', '\\', ':']) {
+        return false;
+    }
+    let name = OsString::from(name);
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        runner_win::resolve_executable(&name, &cwd, runner_win::cached_process_env_ref()).is_err()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Whether a built-in would reject these arguments although the real program accepts them.
@@ -13416,6 +13429,10 @@ mod tests {
             ("type sub\\in.txt", "alpha\nbeta\n", "via cmd.exe"),
             ("dir /b sub\\in.txt", "in.txt\n", "via cmd.exe"),
             ("Get-Content sub\\in.txt", "alpha\nbeta\n", "via PowerShell"),
+            ("$x = 'a,b'; $x.Split(',')[1]", "b\n", "via PowerShell"),
+            ("echo hi; $n=1; $n += 4; $n", "hi\n5\n", "via PowerShell"),
+            ("[math]::Max(3, 7)", "7\n", "via PowerShell"),
+            ("[Environment]::NewLine.Length", "2\n", "via PowerShell"),
             (
                 "copy sub\\in.txt b.txt >nul & type b.txt",
                 "alpha\nbeta\n",
@@ -13449,6 +13466,11 @@ mod tests {
             "set a=1",
             "echo x > $null",
             "sort a.txt",
+            "x=echo; $x = 5",
+            "for c in echo; do $c = 5; done",
+            "set -- echo; $1 = 5",
+            "$CMD --opt=1",
+            "[abc]*",
         ] {
             assert!(
                 matches!(route(script, false, None), super::Route::Native(_)),
@@ -16544,5 +16566,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lacks_command_offloads_path_probe_and_preserves_classification() {
+        let cwd = std::env::temp_dir();
+        assert!(!super::lacks_command("echo", &["hi".to_string()], &cwd).await);
+        assert!(!super::lacks_command("C:/Windows/System32/cmd.exe", &[], &cwd).await);
+        assert!(!super::lacks_command("cmd", &[], &cwd).await);
+        assert!(
+            super::lacks_command("fastsh_definitely_nonexistent_cmd_9f8e7d6c", &[], &cwd).await
+        );
     }
 }

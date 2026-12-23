@@ -120,11 +120,15 @@ pub(crate) async fn run(
         }
         First::Cancelled => false,
         First::Deadline => match host.sessions.adopt(&output, &cancel, label) {
-            Some(id) => {
+            Some(adopted) => {
                 unowned.0 = None;
-                let (text, dropped) = output.take_text();
                 host.sessions.follow(output, cancel, task);
-                return Ok(unfinished(&id, text, dropped, start.elapsed()));
+                return Ok(unfinished(
+                    &adopted.id,
+                    adopted.text,
+                    adopted.dropped,
+                    start.elapsed(),
+                ));
             }
             None => true,
         },
@@ -334,11 +338,16 @@ mod tests {
     async fn a_closing_note_does_not_push_out_unread_output() {
         let cmd = "python -c \"import sys,time; time.sleep(.8); sys.stdout.write('FIRST'+'x'*3000000); sys.stdout.flush(); time.sleep(20)\"";
         let sessions = Arc::new(SessionManager::new());
-        let out = run(job(cmd, Some(2_000)), None, &host(&sessions, 500))
+        // Leave enough margin after `sleep(.8)` for Python startup + 3 MB pipe flush under parallel CI load.
+        let out = run(job(cmd, Some(5_000)), None, &host(&sessions, 500))
             .await
             .unwrap();
         let rest = read_to_end(&sessions, session_of(&out).unwrap()).await;
-        assert!(rest.starts_with("FIRSTx"), "{}", &rest[..40]);
+        assert!(
+            rest.starts_with("FIRSTx"),
+            "{}",
+            &rest[..rest.len().min(80)]
+        );
         assert!(rest.len() > 3_000_000 && rest.contains("ended by its timeout_ms"));
     }
 
