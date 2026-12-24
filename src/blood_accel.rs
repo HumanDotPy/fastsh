@@ -1134,6 +1134,8 @@ mod tests {
         run_git(&base, &["init", "-q"]);
         run_git(&base, &["config", "user.name", "BloodParity"]);
         run_git(&base, &["config", "user.email", "blood@test.local"]);
+        run_git(&base, &["config", "core.autocrlf", "false"]);
+        run_git(&base, &["config", "core.excludesfile", ""]);
         std::fs::write(base.join(".gitignore"), b"*.tmp\nignored_dir/\n").unwrap();
         std::fs::write(base.join("alpha.txt"), b"line1\nline2\nline3\n").unwrap();
         std::fs::write(base.join("sub").join("beta.rs"), b"fn a() {}\n").unwrap();
@@ -1162,7 +1164,12 @@ mod tests {
                 4 * 1024 * 1024,
                 None,
             )
-            .unwrap_or_else(|| panic!("expected blood/pool hit for git {:?}", args));
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected blood/pool hit for git {:?} (git={:?}, dir={:?})",
+                    args, git, dir
+                )
+            });
             assert_eq!(
                 res.stdout,
                 expected,
