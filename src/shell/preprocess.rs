@@ -5999,6 +5999,9 @@ pub(super) fn literal_argv_word(word: &parser::Word) -> Option<String> {
             WordPart::Text(t) if !t.bytes().any(|b| matches!(b, b'*' | b'?' | b'[')) => {
                 out.push_str(t)
             }
+            // POSIX tilde expansion only applies at the start of a word; an interior `~`
+            // (e.g. `HEAD~1`, `HEAD~3`) is a literal character.
+            WordPart::Tilde if !out.is_empty() => out.push('~'),
             WordPart::Quoted(inner) => {
                 for p in inner {
                     if let WordPart::Text(t) = p {

@@ -4033,6 +4033,11 @@ impl<'a> Preflight<'a> {
     }
 
     fn on_path(&self, name: &str) -> bool {
+        if name.eq_ignore_ascii_case("git")
+            && crate::git_pool::cached_path_git_exe(self.cwd, self.env).is_some()
+        {
+            return true;
+        }
         runner_win::resolve_executable(OsStr::new(name), self.cwd, self.env).is_ok()
     }
 }
@@ -10182,6 +10187,16 @@ fn eval_simple_expanded(
         let is_stand_in = stand_in.is_some();
         let exe = match stand_in {
             Some(exe) => Ok(exe),
+            None if cmd_name.eq_ignore_ascii_case("git") => {
+                match crate::git_pool::cached_path_git_exe(&frame.cwd, &child_env) {
+                    Some(p) => Ok(p),
+                    None => runner_win::resolve_executable(
+                        OsStr::new(cmd_name),
+                        &frame.cwd,
+                        &child_env,
+                    ),
+                }
+            }
             None => runner_win::resolve_executable(OsStr::new(cmd_name), &frame.cwd, &child_env),
         };
         let exe = match exe {

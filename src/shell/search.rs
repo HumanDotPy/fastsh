@@ -834,6 +834,100 @@ impl WorkspaceWalk {
 
         let cache = workspace_cache::global();
         let cache_active = !ctx.stats.ephemeral && cache.is_enabled();
+        // Multi-root directory searches (e.g. `rg pattern sim client`) can leverage per-root
+        // `workspace_cache` + `trigram_index` whenever roots are disjoint directories.
+        if cache_active
+            && (cfg.standard_filters || cfg.no_ignore)
+            && cfg.roots.len() > 1
+            && cfg.roots.len() <= 8
+            && cfg.roots.iter().all(|r| r.is_dir())
+        {
+            let disjoint = !cfg.roots.iter().enumerate().any(|(i, a)| {
+                cfg.roots
+                    .iter()
+                    .enumerate()
+                    .any(|(j, b)| i != j && (a.starts_with(b) || b.starts_with(a)))
+            });
+            if disjoint {
+                let mut combined = VisitOutcome {
+                    errors: Vec::new(),
+                    skipped_ignored: 0,
+                    aborted: false,
+                };
+                for r in cfg.roots {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        combined.aborted = true;
+                        break;
+                    }
+                    let single = [r.clone()];
+                    let sub_cfg = WalkConfig {
+                        roots: &single,
+                        cwd: cfg.cwd,
+                        standard_filters: cfg.standard_filters,
+                        hidden: cfg.hidden,
+                        no_ignore: cfg.no_ignore,
+                        max_depth: cfg.max_depth,
+                        globs: cfg.globs,
+                        types: cfg.types,
+                        name_filter: cfg.name_filter,
+                    };
+                    let sub = Self::visit_entries_parallel_indexed_inner(
+                        &sub_cfg,
+                        ctx,
+                        ov,
+                        cache_small_bytes,
+                        files_only,
+                        include_root_dir,
+                        trigram_query,
+                        &init_worker,
+                        &visit,
+                        &flush_worker,
+                    )?;
+                    combined.errors.extend(sub.errors);
+                    combined.skipped_ignored += sub.skipped_ignored;
+                    if sub.aborted {
+                        combined.aborted = true;
+                        break;
+                    }
+                }
+                return Ok(combined);
+            }
+        }
+        Self::visit_entries_parallel_indexed_inner(
+            cfg,
+            ctx,
+            ov,
+            cache_small_bytes,
+            files_only,
+            include_root_dir,
+            trigram_query,
+            &init_worker,
+            &visit,
+            &flush_worker,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_entries_parallel_indexed_inner<S, Init, Visit, Flush>(
+        cfg: &WalkConfig<'_>,
+        ctx: &ExecCtx,
+        ov: Option<&Override>,
+        cache_small_bytes: bool,
+        files_only: bool,
+        include_root_dir: bool,
+        trigram_query: Option<&TrigramQuery>,
+        init_worker: &Init,
+        visit: &Visit,
+        flush_worker: &Flush,
+    ) -> Result<VisitOutcome, String>
+    where
+        S: Send,
+        Init: Fn() -> S + Sync,
+        Visit: Fn(&mut S, &WalkedEntryRef<'_>, Option<Arc<Vec<u8>>>) + Sync,
+        Flush: Fn(S) + Sync,
+    {
+        let cache = workspace_cache::global();
+        let cache_active = !ctx.stats.ephemeral && cache.is_enabled();
         // Cache eligibility is decoupled from walk filter semantics: with
         // `no_ignore`, `standard_filters` changes nothing about the walk, so
         // `grep` (always hidden+no_ignore) shares the `(hidden=true,
@@ -5338,12 +5432,92 @@ enum FindExpr {
     True,
     Type(Vec<char>),
     Name { ci: bool, pat: glob::Pattern },
+    NameSuffix { ci: bool, suffix: String },
     Path { exact: bool, pat: glob::Pattern },
     Size(SizeFilter),
     Newer(SystemTime),
     Not(Box<FindExpr>),
     And(Box<FindExpr>, Box<FindExpr>),
     Or(Box<FindExpr>, Box<FindExpr>),
+}
+
+impl FindExpr {
+    fn uses_metadata(&self) -> bool {
+        match self {
+            FindExpr::Size(_) | FindExpr::Newer(_) => true,
+            FindExpr::True
+            | FindExpr::Type(_)
+            | FindExpr::Name { .. }
+            | FindExpr::NameSuffix { .. }
+            | FindExpr::Path { .. } => false,
+            FindExpr::Not(inner) => inner.uses_metadata(),
+            FindExpr::And(lhs, rhs) | FindExpr::Or(lhs, rhs) => {
+                lhs.uses_metadata() || rhs.uses_metadata()
+            }
+        }
+    }
+}
+
+struct CachedFindEvalCtx<'a> {
+    display: &'a FindStart,
+    abs_path: &'a Path,
+    file_name: &'a str,
+    is_file: bool,
+    is_dir: bool,
+    is_symlink: bool,
+    file_name_lower: Option<String>,
+    rel: Option<String>,
+}
+
+impl<'a> CachedFindEvalCtx<'a> {
+    fn rel(&mut self) -> &str {
+        if self.rel.is_none() {
+            let formatted = self
+                .display
+                .prefix
+                .format_walk_entry(&self.display.root, self.abs_path, None)
+                .into_owned();
+            self.rel = Some(formatted);
+        }
+        self.rel.as_deref().unwrap_or("")
+    }
+
+    fn eval(&mut self, expr: &FindExpr) -> bool {
+        match expr {
+            FindExpr::True => true,
+            FindExpr::Type(kinds) => kinds.iter().any(|kind| match kind {
+                'f' => self.is_file,
+                'd' => self.is_dir,
+                _ => self.is_symlink,
+            }),
+            FindExpr::Name { ci: false, pat } => pat.matches(self.file_name),
+            FindExpr::Name { ci: true, pat } => {
+                let lower = self
+                    .file_name_lower
+                    .get_or_insert_with(|| self.file_name.to_ascii_lowercase());
+                pat.matches(lower)
+            }
+            FindExpr::NameSuffix { ci: false, suffix } => self.file_name.ends_with(suffix.as_str()),
+            FindExpr::NameSuffix { ci: true, suffix } => {
+                let lower = self
+                    .file_name_lower
+                    .get_or_insert_with(|| self.file_name.to_ascii_lowercase());
+                lower.ends_with(suffix.as_str())
+            }
+            FindExpr::Path { exact, pat } => {
+                let rel = self.rel();
+                pat.matches(rel)
+                    || (!exact
+                        && rel
+                            .strip_prefix("./")
+                            .is_some_and(|plain| pat.matches(plain)))
+            }
+            FindExpr::Size(_) | FindExpr::Newer(_) => false,
+            FindExpr::Not(inner) => !self.eval(inner),
+            FindExpr::And(lhs, rhs) => self.eval(lhs) && self.eval(rhs),
+            FindExpr::Or(lhs, rhs) => self.eval(lhs) || self.eval(rhs),
+        }
+    }
 }
 
 /// One start point of `find`: where it is, how to print what is below it, and its `-name`.
@@ -5408,6 +5582,13 @@ impl<'a> FindEvalCtx<'a> {
                     .file_name_lower
                     .get_or_insert_with(|| self.file_name.to_ascii_lowercase());
                 pat.matches(lower)
+            }
+            FindExpr::NameSuffix { ci: false, suffix } => self.file_name.ends_with(suffix.as_str()),
+            FindExpr::NameSuffix { ci: true, suffix } => {
+                let lower = self
+                    .file_name_lower
+                    .get_or_insert_with(|| self.file_name.to_ascii_lowercase());
+                lower.ends_with(suffix.as_str())
             }
             FindExpr::Path { exact, pat } => {
                 let rel = self.rel();
@@ -5642,14 +5823,31 @@ impl<'a> FindParser<'a> {
                 let pat =
                     glob::Pattern::new(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
                 self.pos += 1;
+                if let Some(suf) = v.strip_prefix('*') {
+                    if !suf.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b']')) {
+                        return Ok(FindExpr::NameSuffix {
+                            ci: false,
+                            suffix: suf.to_string(),
+                        });
+                    }
+                }
                 Ok(FindExpr::Name { ci: false, pat })
             }
             "-iname" => {
                 self.pos += 1;
                 let v = self.args.get(self.pos).ok_or("-iname requires a pattern")?;
-                let pat = glob::Pattern::new(&v.to_ascii_lowercase())
-                    .map_err(|e| format!("invalid -iname '{v}': {e}"))?;
+                let lower = v.to_ascii_lowercase();
+                let pat =
+                    glob::Pattern::new(&lower).map_err(|e| format!("invalid -iname '{v}': {e}"))?;
                 self.pos += 1;
+                if let Some(suf) = lower.strip_prefix('*') {
+                    if !suf.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b']')) {
+                        return Ok(FindExpr::NameSuffix {
+                            ci: true,
+                            suffix: suf.to_string(),
+                        });
+                    }
+                }
                 Ok(FindExpr::Name { ci: true, pat })
             }
             "-path" => {
@@ -5922,7 +6120,363 @@ pub(super) fn run_find_raw_sync(
 
     // With every start point missing there is nothing to walk (and no first root to seed
     // the walker with): the errors collected above are the whole result.
-    if !roots.is_empty() {
+    let cache = workspace_cache::global();
+    let use_cached_find = !roots.is_empty()
+        && exec_cmd.is_none()
+        && !expr.uses_metadata()
+        && !ctx.stats.ephemeral
+        && cache.is_enabled()
+        && roots.len() <= 8
+        && roots.iter().all(|r| r.is_dir());
+
+    if use_cached_find {
+        let mut matched: Vec<String> = Vec::new();
+        let mut errs_all: Vec<String> = Vec::new();
+        for (root, display) in roots.iter().zip(displays.iter()) {
+            if stats.abort_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let lookup = cache.get_or_lead_tree(
+                root,
+                true,
+                true,
+                max_depth,
+                Some(&stats.abort_flag),
+            );
+            match lookup {
+                TreeLookup::Hit(tree) => {
+                    if min_depth == 0 {
+                        let mut eval_ctx = CachedFindEvalCtx {
+                            display,
+                            abs_path: &display.root,
+                            file_name: display.name.as_str(),
+                            is_file: false,
+                            is_dir: true,
+                            is_symlink: false,
+                            file_name_lower: None,
+                            rel: None,
+                        };
+                        if eval_ctx.eval(&expr) {
+                            matched.push(eval_ctx.rel().to_string());
+                        }
+                    }
+                    let check_depth = min_depth > 0 || max_depth.is_some();
+                    for e in tree.entries.iter() {
+                        if stats.abort_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if check_depth {
+                            let depth = 1 + e.rel_path.bytes().filter(|&b| b == b'/').count();
+                            if depth < min_depth || max_depth.is_some_and(|md| depth > md) {
+                                continue;
+                            }
+                        }
+                        if ctx.root.is_some()
+                            && e.is_symlink
+                            && ctx
+                                .resolve_path(
+                                    &cwd_owned,
+                                    &e.abs_path.to_string_lossy(),
+                                    PathAccess::Read,
+                                )
+                                .is_err()
+                        {
+                            continue;
+                        }
+                        let mut eval_ctx = CachedFindEvalCtx {
+                            display,
+                            abs_path: &e.abs_path,
+                            file_name: &e.file_name,
+                            is_file: e.is_file,
+                            is_dir: e.is_dir,
+                            is_symlink: e.is_symlink,
+                            file_name_lower: None,
+                            rel: None,
+                        };
+                        if eval_ctx.eval(&expr) {
+                            matched.push(eval_ctx.rel().to_string());
+                        }
+                    }
+                }
+                TreeLookup::Lead(guard) => {
+                    let walk_ticket = cache.begin_watched_walk(root);
+                    let (pre_reset, pre_mut) = walk_ticket
+                        .as_ref()
+                        .map(|(dw, _)| dw.snapshot_epochs())
+                        .unwrap_or((0, 0));
+                    let collected_tree = Arc::new(Mutex::new(Vec::<CachedFileEntry>::new()));
+                    let local_matches = Arc::new(Mutex::new(Vec::<String>::new()));
+                    let local_errs = Arc::new(Mutex::new(Vec::<String>::new()));
+                    let single_root = [root.clone()];
+                    let permit = WalkPermit::acquire();
+                    let wb = build_walk(
+                        &single_root,
+                        false,
+                        true,
+                        true,
+                        max_depth,
+                        false,
+                        permit.threads(),
+                    );
+                    let single_display = Arc::new(vec![FindStart {
+                        root: display.root.clone(),
+                        prefix: display.prefix.clone(),
+                        name: display.name.clone(),
+                    }]);
+                    let root_base = root.clone();
+                    wb.build_parallel().run(|| {
+                        let out_m = local_matches.clone();
+                        let out_e = local_errs.clone();
+                        let out_t = collected_tree.clone();
+                        let expr = expr.clone();
+                        let cwd_w = cwd_owned.clone();
+                        let disp_w = single_display.clone();
+                        let ctx_w = ctx.clone();
+                        let base_w = root_base.clone();
+                        let record_t = walk_ticket.is_some();
+
+                        struct LeadFlush {
+                            m: Vec<String>,
+                            sm: Arc<Mutex<Vec<String>>>,
+                            e: Vec<String>,
+                            se: Arc<Mutex<Vec<String>>>,
+                            t: Vec<CachedFileEntry>,
+                            st: Arc<Mutex<Vec<CachedFileEntry>>>,
+                        }
+                        impl Drop for LeadFlush {
+                            fn drop(&mut self) {
+                                if !self.m.is_empty() {
+                                    if let Ok(mut g) = self.sm.lock() {
+                                        g.append(&mut self.m);
+                                    }
+                                }
+                                if !self.e.is_empty() {
+                                    if let Ok(mut g) = self.se.lock() {
+                                        g.append(&mut self.e);
+                                    }
+                                }
+                                if !self.t.is_empty() {
+                                    if let Ok(mut g) = self.st.lock() {
+                                        g.append(&mut self.t);
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut flush = LeadFlush {
+                            m: Vec::new(),
+                            sm: out_m,
+                            e: Vec::new(),
+                            se: out_e,
+                            t: Vec::new(),
+                            st: out_t,
+                        };
+                        Box::new(move |entry| {
+                            if ctx_w.stats.abort_flag.load(Ordering::Relaxed) {
+                                return WalkState::Quit;
+                            }
+                            let e = match entry {
+                                Ok(e) => e,
+                                Err(err) => {
+                                    flush.e.push(err.to_string());
+                                    return WalkState::Continue;
+                                }
+                            };
+                            let path = e.path();
+                            let ft = e.file_type();
+                            let is_d = ft.is_some_and(|f| f.is_dir());
+                            let is_f = ft.is_some_and(|f| f.is_file());
+                            let is_l = ft.is_some_and(|f| f.is_symlink()) || e.path_is_symlink();
+                            let fname = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("");
+                            if record_t && (is_f || is_l || (is_d && e.depth() > 0)) {
+                                let rel_p = if let Ok(r) = path.strip_prefix(&base_w) {
+                                    let s = r.to_string_lossy();
+                                    if s.is_empty() {
+                                        ".".to_string()
+                                    } else if memchr::memchr(b'\\', s.as_bytes()).is_none() {
+                                        s.into_owned()
+                                    } else {
+                                        s.replace('\\', "/")
+                                    }
+                                } else {
+                                    format_path_display(&base_w, path)
+                                };
+                                let ext_lower = if is_f {
+                                    path.extension()
+                                        .and_then(|x| x.to_str())
+                                        .map(|s| s.to_ascii_lowercase())
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                flush.t.push(CachedFileEntry {
+                                    abs_path: path.to_path_buf(),
+                                    rel_path: rel_p,
+                                    file_name: fname.to_string(),
+                                    ext_lower,
+                                    is_dir: is_d,
+                                    is_file: is_f,
+                                    is_symlink: is_l,
+                                });
+                            }
+                            if e.depth() < min_depth {
+                                return WalkState::Continue;
+                            }
+                            if ctx_w.root.is_some()
+                                && e.path_is_symlink()
+                                && ctx_w
+                                    .resolve_path(
+                                        &cwd_w,
+                                        &path.to_string_lossy(),
+                                        PathAccess::Read,
+                                    )
+                                    .is_err()
+                            {
+                                return WalkState::Continue;
+                            }
+                            let file_name = if e.depth() == 0 {
+                                disp_w[0].name.as_str()
+                            } else {
+                                fname
+                            };
+                            let mut eval_ctx = FindEvalCtx {
+                                entry: &e,
+                                cwd: &cwd_w,
+                                displays: &disp_w,
+                                file_name,
+                                file_name_lower: None,
+                                rel: None,
+                                meta: None,
+                            };
+                            if eval_ctx.eval(&expr) {
+                                flush.m.push(eval_ctx.rel().to_string());
+                            }
+                            WalkState::Continue
+                        })
+                    });
+                    if let Ok(mut g) = local_matches.lock() {
+                        matched.append(&mut *g);
+                    }
+                    let had_errs = if let Ok(mut g) = local_errs.lock() {
+                        let empty = g.is_empty();
+                        errs_all.append(&mut *g);
+                        !empty
+                    } else {
+                        true
+                    };
+                    if !had_errs && !stats.abort_flag.load(Ordering::Relaxed) {
+                        if let Ok(mut entries_v) = collected_tree.lock() {
+                            let entries = std::mem::take(&mut *entries_v);
+                            let _ = cache.put_tree_with_index(
+                                root,
+                                true,
+                                true,
+                                max_depth,
+                                entries,
+                                0,
+                                walk_ticket,
+                                Some((pre_reset, pre_mut)),
+                                None,
+                            );
+                        }
+                    }
+                    drop(guard);
+                }
+                TreeLookup::Bypass => {
+                    let single_root = [root.clone()];
+                    let permit = WalkPermit::acquire();
+                    let wb = build_walk(
+                        &single_root,
+                        false,
+                        true,
+                        true,
+                        max_depth,
+                        false,
+                        permit.threads(),
+                    );
+                    let single_display = Arc::new(vec![FindStart {
+                        root: display.root.clone(),
+                        prefix: display.prefix.clone(),
+                        name: display.name.clone(),
+                    }]);
+                    let local_matches = Arc::new(Mutex::new(Vec::<String>::new()));
+                    let local_errs = Arc::new(Mutex::new(Vec::<String>::new()));
+                    wb.build_parallel().run(|| {
+                        let expr = expr.clone();
+                        let cwd_w = cwd_owned.clone();
+                        let disp_w = single_display.clone();
+                        let ctx_w = ctx.clone();
+                        let mut flush = FlushFind {
+                            local: Vec::new(),
+                            shared: local_matches.clone(),
+                            local_errs: Vec::new(),
+                            shared_errs: local_errs.clone(),
+                        };
+                        Box::new(move |entry| {
+                            if ctx_w.stats.abort_flag.load(Ordering::Relaxed) {
+                                return WalkState::Quit;
+                            }
+                            let e = match entry {
+                                Ok(e) => e,
+                                Err(err) => {
+                                    flush.local_errs.push(err.to_string());
+                                    return WalkState::Continue;
+                                }
+                            };
+                            if e.depth() < min_depth {
+                                return WalkState::Continue;
+                            }
+                            if ctx_w.root.is_some()
+                                && e.path_is_symlink()
+                                && ctx_w
+                                    .resolve_path(
+                                        &cwd_w,
+                                        &e.path().to_string_lossy(),
+                                        PathAccess::Read,
+                                    )
+                                    .is_err()
+                            {
+                                return WalkState::Continue;
+                            }
+                            let file_name = if e.depth() == 0 {
+                                disp_w[0].name.as_str()
+                            } else {
+                                e.path().file_name().and_then(|n| n.to_str()).unwrap_or("")
+                            };
+                            let mut eval_ctx = FindEvalCtx {
+                                entry: &e,
+                                cwd: &cwd_w,
+                                displays: &disp_w,
+                                file_name,
+                                file_name_lower: None,
+                                rel: None,
+                                meta: None,
+                            };
+                            if eval_ctx.eval(&expr) {
+                                flush.local.push(eval_ctx.rel().to_string());
+                            }
+                            WalkState::Continue
+                        })
+                    });
+                    if let Ok(mut g) = local_matches.lock() {
+                        matched.append(&mut *g);
+                    };
+                    if let Ok(mut g) = local_errs.lock() {
+                        errs_all.append(&mut *g);
+                    };
+                }
+            }
+        }
+        if let Ok(mut g) = out_paths.lock() {
+            *g = matched;
+        }
+        if let Ok(mut g) = walk_errors.lock() {
+            *g = errs_all;
+        }
+    } else if !roots.is_empty() {
         let permit = WalkPermit::acquire();
         let wb = build_walk(
             &roots,

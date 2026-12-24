@@ -667,6 +667,45 @@ fn prepare_and_run(
         (p.deep, p.reads_input)
     };
 
+    // Blood v0.0.22 AVX2 zero-DOM streaming JSON fast path for simple top-level length/keys/type
+    // queries on a single regular file (preserves `--root` fencing and exact jq error fallbacks).
+    if !o.raw_input
+        && !o.null_input
+        && !o.slurp
+        && !o.exit_status
+        && !o.nul
+        && !o.join
+        && o.bindings.is_empty()
+        && o.positional.is_empty()
+        && o.files.len() == 1
+        && o.files[0] != "-"
+        && !crate::shell::fence::is_null_device(&o.files[0])
+    {
+        let norm: String = filter.split_whitespace().collect();
+        let mode_opt = match norm.as_str() {
+            "length" | ".|length" => Some(crate::blood_accel::JSON_Q_LENGTH),
+            "keys|length" | ".|keys|length" | "keys_unsorted|length" | ".|keys_unsorted|length" => {
+                Some(crate::blood_accel::JSON_Q_KEYS_LENGTH)
+            }
+            "type" | ".|type" => Some(crate::blood_accel::JSON_Q_TYPE),
+            _ => None,
+        };
+        if let Some(mode) = mode_opt {
+            let full = ctx
+                .resolve_path(cwd, &o.files[0], PathAccess::Read)
+                .map_err(|m| fail(1, m))?;
+            if let Some(out) =
+                crate::blood_accel::try_json_query_file(&full, mode, o.raw_out, env)
+            {
+                return Ok(Done {
+                    code: 0,
+                    stdout: out,
+                    stderr: String::new(),
+                });
+            }
+        }
+    }
+
     let mut vars = Vec::new();
     for (kind, name, value) in &o.bindings {
         let source = match *kind {

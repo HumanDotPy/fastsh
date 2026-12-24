@@ -1,0 +1,69 @@
+namespace fastsh_blood
+
+/// Native Win32 bulk directory-stat FFI (`FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH`).
+pub extern service WinDirScan {
+    fn list(dir: [u8], mut out: [u8], mut written: u64) -> i32 = "win_dirscan_list"
+    fn stat_one(path: [u8], mut kind: u8, mut size: u64, mut mtime_s: i64, mut mtime_ns: u32) -> i32 = "win_dirscan_stat_one"
+}
+
+/// One unpacked directory entry from [[WinDirScan.list]], carrying full NTFS/ReFS stat metadata
+/// without any per-file `lstat` syscall.
+pub struct DirStatEntry {
+    pub name: str
+    /// `0` = regular file, `1` = directory, `2` = symlink/reparse point.
+    pub kind: u8
+    pub size: u64
+    pub mtime_s: i64
+    pub mtime_ns: u32
+}
+
+/// Scans one directory using `FindFirstFileExW` into a reusable byte buffer, growing automatically
+/// if the directory exceeds the current buffer capacity.
+/// Returns `0` on success, `-3` if missing, `-4` if access denied, `-5` if not a dir, `-1` on error.
+pub fn scan_dir_entries(
+    abs_dir: str,
+    mut raw_buf: Vec<u8>,
+    mut out: Vec<DirStatEntry>,
+) -> i32 needs { WinDirScan } {
+    out.clear()
+    if raw_buf.len() < 16_384u64 {
+        raw_buf = Vec.filled<u8>(16_384u64, 0u8)
+    }
+    let written: u64 = 0u64
+    let rc: i32 = WinDirScan.list(abs_dir, mut raw_buf.items.slice_mut(0u64, raw_buf.len()), mut written)
+    if rc == -2i32 {
+        if written == 0u64 || written > 67_108_864u64 { return -1i32 }
+        let grow: u64 = if written + 4096u64 > raw_buf.len() * 2u64 { written + 4096u64 } else { raw_buf.len() * 2u64 }
+        raw_buf = Vec.filled<u8>(grow, 0u8)
+        written = 0u64
+        rc = WinDirScan.list(abs_dir, mut raw_buf.items.slice_mut(0u64, raw_buf.len()), mut written)
+    }
+    if rc != 0i32 { return rc }
+
+    let slice: [u8] = raw_buf.view_of()
+    let pos: u64 = 0u64
+    while pos + 24u64 <= written {
+        let kind: u8 = slice[pos]
+        let name_len: u64 = std.bytes.load_u16_le(slice, pos + 2u64).to_u64()
+        let size: u64 = std.bytes.load_u64_le(slice, pos + 4u64)
+        let mtime_s: i64 = std.bytes.load_u64_le(slice, pos + 12u64).to_i64()
+        let mtime_ns: u32 = std.bytes.load_u32_le(slice, pos + 20u64)
+        let name_start: u64 = pos + 24u64
+        let name_end: u64 = name_start + name_len
+        if name_end > written { return -1i32 }
+        let name: str = try {
+            std.text.from_utf8_slice(slice[name_start..name_end])?
+        } catch {
+            std.Malformed { .. } => return -1i32,
+        }
+        out.push(DirStatEntry {
+            name: name,
+            kind: kind,
+            size: size,
+            mtime_s: mtime_s,
+            mtime_ns: mtime_ns,
+        })
+        pos = name_end
+    }
+    0i32
+}

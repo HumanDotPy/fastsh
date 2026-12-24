@@ -1,0 +1,561 @@
+namespace fastsh_blood
+
+/// Diff target kind & output mode flags passed across C ABI.
+/// Low 4 bits = output mode:
+///   0 = --name-only
+///   1 = --name-status
+///   2 = --stat
+///   3 = plain unified (fast clean check + unified)
+/// Bit 4 (0x10) = --cached / --staged (HEAD/rev_a vs index)
+/// Bit 5 (0x20) = tree-to-tree (rev_a vs rev_b)
+/// (Neither bit 4 nor bit 5 = index vs worktree)
+pub const DF_MODE_MASK: u32 = 0x0Fu32
+pub const DF_MODE_NAME_ONLY: u32 = 0u32
+pub const DF_MODE_NAME_STATUS: u32 = 1u32
+pub const DF_MODE_STAT: u32 = 2u32
+pub const DF_MODE_PATCH: u32 = 3u32
+pub const DF_TARGET_CACHED: u32 = 0x10u32
+pub const DF_TARGET_TREES: u32 = 0x20u32
+
+priv const MAX_DIFF_WT_FILE: u64 = 67_108_864u64
+priv const MAX_DIFF_WALK_DEPTH: u64 = 128u64
+
+@derive(Copy)
+priv struct DiffWtEnv {
+    pub index_mtime_s: i64
+    pub autocrlf: AutoCrlf
+    pub attr_has_filter: bool
+    pub attr_has_text: bool
+}
+
+priv struct StatRow {
+    pub path: str
+    pub is_binary: bool
+    pub added: u64
+    pub deleted: u64
+    pub old_size: u64
+    pub new_size: u64
+}
+
+@inline
+priv fn diff_join_win(abs_dir: str, leaf: str) -> str {
+    let s: str = std.text.with_capacity(abs_dir.len() + 1u64 + leaf.len())
+    std.text.push(mut s, abs_dir)
+    if abs_dir.len() > 0u64 {
+        let last: u8 = abs_dir.byte(abs_dir.len() - 1u64)
+        if last != '\\' && last != '/' {
+            std.text.push_byte(mut s, '\\')
+        }
+    }
+    std.text.push(mut s, leaf)
+    s
+}
+
+@inline
+priv fn diff_fill_win(mut scratch: str, abs_dir: str, leaf: str) {
+    std.text.clear(mut scratch)
+    std.text.push(mut scratch, abs_dir)
+    if abs_dir.len() > 0u64 {
+        let last: u8 = abs_dir.byte(abs_dir.len() - 1u64)
+        if last != '\\' && last != '/' {
+            std.text.push_byte(mut scratch, '\\')
+        }
+    }
+    std.text.push(mut scratch, leaf)
+}
+
+@inline
+priv fn diff_cmp_git_name(a: [u8], a_dir: bool, b: [u8], b_dir: bool) -> std.Ordering {
+    let na: u64 = a.len
+    let nb: u64 = b.len
+    let m: u64 = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if na == nb {
+        if a_dir == b_dir { return .Equal }
+        return if a_dir { .Greater } else { .Less }
+    }
+    if na < nb {
+        let ca: u8 = if a_dir { '/' } else { 0u8 }
+        let cb: u8 = b[na]
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Less }
+    } else {
+        let ca: u8 = a[nb]
+        let cb: u8 = if b_dir { '/' } else { 0u8 }
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Greater }
+    }
+}
+
+priv fn diff_next_ix_seg(ix: git.index.Index, pos: u64, hi: u64, plen: u64) -> (u64, u64, bool) {
+    let .Some(e0) = ix.entry(pos) else { return (pos, pos, false) }
+    let p0: [u8] = e0.path(ix)
+    let slash: u64 = std.bytes.find_byte(p0, plen, p0.len, '/')
+    if slash < p0.len {
+        let dir_pre: [u8] = p0[plen..slash + 1u64]
+        let end: u64 = pos + 1u64
+        while end < hi {
+            let .Some(ek) = ix.entry(end) else { break }
+            let pk: [u8] = ek.path(ix)
+            if pk.len <= plen + dir_pre.len || !std.bytes.eq(pk[plen..plen + dir_pre.len], dir_pre) {
+                break
+            }
+            end += 1u64
+        }
+        (pos, end, true)
+    } else {
+        let end: u64 = pos + 1u64
+        while end < hi {
+            let .Some(ek) = ix.entry(end) else { break }
+            if !std.bytes.eq(ek.path(ix), p0) { break }
+            end += 1u64
+        }
+        (pos, end, false)
+    }
+}
+
+priv fn diff_emit_deleted_range(ix: git.index.Index, lo: u64, hi: u64, mut out: Vec<git.diff.FileDiff>) {
+    for i in lo..hi {
+        let .Some(e) = ix.entry(i) else { continue }
+        if !e.stage0() || e.skip_worktree() { continue }
+        out.push(git.diff.FileDiff {
+            path: std.text.from_utf8_lossy(e.path(ix)),
+            kind: git.diff.DeltaKind.Deleted,
+            old_mode: e.mode,
+            new_mode: 0u32,
+            old_oid: ix.entry_oid(i),
+            new_oid: .None,
+        })
+    }
+}
+
+/// Zero-`lstat` tracked-only worktree diff scan: ONLY enters directories that contain tracked files!
+/// Completely skips untracked directories (like `target/`, `node_modules/`, `build/`)!
+priv fn scan_worktree_diff_fast(
+    abs_dir: str,
+    rel_dir: str,
+    ix: git.index.Index,
+    lo: u64,
+    hi: u64,
+    wenv: DiffWtEnv,
+    depth: u64,
+    mut raw_buf: Vec<u8>,
+    mut abs_scratch: str,
+    mut out: Vec<git.diff.FileDiff>,
+) -> bool needs { std.sys.Fs, WinDirScan } {
+    if lo >= hi || depth > MAX_DIFF_WALK_DEPTH { return true }
+    let dents: Vec<DirStatEntry> = []
+    let rc: i32 = scan_dir_entries(abs_dir, mut raw_buf, mut dents)
+    if rc == -3i32 || rc == -5i32 {
+        diff_emit_deleted_range(ix, lo, hi, mut out)
+        return true
+    }
+    if rc != 0i32 { return false }
+
+    let dn: u64 = dents.len()
+    let sorted: bool = for i in 1u64..dn {
+        if diff_cmp_git_name(dents[i - 1u64].name, dents[i - 1u64].kind == 1u8, dents[i].name, dents[i].kind == 1u8) is .Greater {
+            break false
+        }
+    } else { true }
+    if !sorted {
+        dents.sort_by(|a: DirStatEntry, b: DirStatEntry| -> std.Ordering {
+            diff_cmp_git_name(a.name, a.kind == 1u8, b.name, b.kind == 1u8)
+        })
+    }
+
+    let plen: u64 = if rel_dir.len() == 0u64 { 0u64 } else { rel_dir.len() + 1u64 }
+    let di: u64 = 0u64
+    let ip: u64 = lo
+
+    while ip < hi {
+        if di < dn && dents[di].name == ".git" {
+            di += 1u64
+            continue
+        }
+        let (seg_lo, seg_hi, ix_dir): (u64, u64, bool) = diff_next_ix_seg(ix, ip, hi, plen)
+        if di >= dn {
+            diff_emit_deleted_range(ix, seg_lo, seg_hi, mut out)
+            ip = seg_hi
+            continue
+        }
+        let .Some(e_seg) = ix.entry(seg_lo) else { ip = seg_hi; continue }
+        let p_seg: [u8] = e_seg.path(ix)
+        let seg_end: u64 = if ix_dir { std.bytes.find_byte(p_seg, plen, p_seg.len, '/') } else { p_seg.len }
+        let ix_name: [u8] = p_seg[plen..seg_end]
+        let de_is_dir: bool = dents[di].kind == 1u8
+
+        match diff_cmp_git_name(dents[di].name, de_is_dir, ix_name, ix_dir) {
+            .Equal => {
+                if ix_dir {
+                    let leaf: str = dents[di].name.clone()
+                    let child_rel: str = if rel_dir.len() == 0u64 { leaf.clone() } else { "${rel_dir}/${leaf}" }
+                    if !scan_worktree_diff_fast(
+                        diff_join_win(abs_dir, leaf), child_rel, ix, seg_lo, seg_hi,
+                        wenv, depth + 1u64, mut raw_buf, mut abs_scratch, mut out,
+                    ) {
+                        return false
+                    }
+                } else {
+                    diff_fill_win(mut abs_scratch, abs_dir, dents[di].name)
+                    for k in seg_lo..seg_hi {
+                        let .Some(ek) = ix.entry(k) else { continue }
+                        if !ek.stage0() || ek.skip_worktree() { continue }
+                        let kind_bits: u32 = ek.mode & 0xF000u32
+                        if kind_bits == 0xE000u32 || kind_bits == 0xA000u32 || dents[di].kind == 2u8 {
+                            return false
+                        }
+                        if ek.intent_to_add() { return false }
+                        if dents[di].kind == 1u8 {
+                            out.push(git.diff.FileDiff {
+                                path: std.text.from_utf8_lossy(ek.path(ix)),
+                                kind: git.diff.DeltaKind.Deleted,
+                                old_mode: ek.mode,
+                                new_mode: 0u32,
+                                old_oid: ix.entry_oid(k),
+                                new_oid: .None,
+                            })
+                            continue
+                        }
+                        let stat_ok: bool = dents[di].size == ek.size.to_u64() && dents[di].mtime_s == ek.mtime_s.to_i64()
+                        if stat_ok {
+                            let racy: bool = wenv.index_mtime_s <= 0i64
+                                || ek.mtime_s.to_i64() >= wenv.index_mtime_s
+                                || dents[di].mtime_s >= wenv.index_mtime_s
+                            let ns_ok: bool = match ix.entry_mtime_ns(k) {
+                                .Some(ns) => ns == dents[di].mtime_ns,
+                                .None => true,
+                            }
+                            if !racy && ns_ok { continue }
+                        }
+                        if wenv.attr_has_filter { return false }
+                        let raw_opt: Option<std.bytes.Bytes> = try {
+                            .Some(std.sys.Fs.read_regular_bounded_nofollow(abs_scratch, MAX_DIFF_WT_FILE)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        let .Some(raw) = raw_opt else { return false }
+                        let woid: git.Oid = git.Oid.hash_object(ix.object, git.ObjectKind.Blob, raw.view_of())
+                        let old_oid: Option<git.Oid> = ix.entry_oid(k)
+                        if old_oid is .Some(expected) {
+                            if woid == expected { continue }
+                        }
+                        if (wenv.autocrlf != AutoCrlf.Off || wenv.attr_has_text) && contains_crlf(raw.view_of()) {
+                            return false
+                        }
+                        out.push(git.diff.FileDiff {
+                            path: std.text.from_utf8_lossy(ek.path(ix)),
+                            kind: git.diff.DeltaKind.Modified,
+                            old_mode: ek.mode,
+                            new_mode: ek.mode,
+                            old_oid: old_oid,
+                            new_oid: .Some(woid),
+                        })
+                    }
+                }
+                di += 1u64
+                ip = seg_hi
+            },
+            .Less => {
+                // Untracked disk entry: skip in O(1) without descending!
+                di += 1u64
+            },
+            .Greater => {
+                diff_emit_deleted_range(ix, seg_lo, seg_hi, mut out)
+                ip = seg_hi
+            },
+        }
+    }
+    true
+}
+
+priv fn decimal_width(v: u64) -> u64 {
+    if v < 10u64 { return 1u64 }
+    let x: u64 = v
+    let d: u64 = 0u64
+    while x > 0u64 {
+        d += 1u64
+        x /= 10u64
+    }
+    d
+}
+
+/// Git `diff.c::scale_linear(it, width, max_change)` exact integer scaling.
+priv fn git_scale_linear(it: u64, width: u64, max_change: u64) -> u64 {
+    if it == 0u64 || width == 0u64 { return 0u64 }
+    if max_change == 0u64 { return 1u64 }
+    1u64 + (it * (width - 1u64)) / max_change
+}
+
+priv fn push_repeat(mut out: std.bytes.Bytes, ch: u8, count: u64) {
+    for _ in 0u64..count {
+        out.push_byte(ch)
+    }
+}
+
+/// Formats `git diff --stat` matching Git's `diff.c::show_stats` 80-column output byte-for-byte
+/// (including `Bin X -> Y bytes` lines and exact asymmetric smaller-side graph rounding).
+/// Returns `false` if filename truncation (`.../`) edge cases occur so `git.exe` handles them.
+priv fn format_diff_stat(rows: Vec<StatRow>, mut out: std.bytes.Bytes) -> bool {
+    if rows.len() == 0u64 { return true }
+    let max_name: u64 = 0u64
+    let max_change: u64 = 0u64
+    let total_ins: u64 = 0u64
+    let total_del: u64 = 0u64
+    let has_binary: bool = false
+    for r in rows {
+        if r.path.len() > max_name { max_name = r.path.len() }
+        if r.is_binary {
+            has_binary = true
+        } else {
+            let ch: u64 = r.added + r.deleted
+            if ch > max_change { max_change = ch }
+            total_ins += r.added
+            total_del += r.deleted
+        }
+    }
+    let num_width: u64 = decimal_width(max_change)
+    if has_binary && num_width < 3u64 {
+        // Git pads text count width to at least 3 ("Bin") when mixed with binary rows;
+        // fall back cleanly if max_change < 100 and binary rows coexist to avoid subtle width diffs.
+        return false
+    }
+    // Git's 80-col stat line layout: " " + name_width + " | " + num_width + " " + graph
+    // Fixed overhead is 6 bytes (" " + " | " + " " + trailing margin 1 = 6).
+    if max_name + num_width + 6u64 >= 74u64 {
+        // Long filename may trigger Git's `.../` left-truncation; fall back cleanly.
+        return false
+    }
+    let graph_width: u64 = 80u64 - max_name - num_width - 6u64
+    if graph_width < 6u64 { return false }
+
+    for r in rows {
+        out.push_byte(' ')
+        out.push_str(r.path)
+        push_repeat(mut out, ' ', max_name - r.path.len())
+        if r.is_binary {
+            out.push_str(" | Bin ")
+            out.push_u64(r.old_size)
+            out.push_str(" -> ")
+            out.push_u64(r.new_size)
+            out.push_str(" bytes\n")
+            continue
+        }
+        let ch: u64 = r.added + r.deleted
+        out.push_str(" | ")
+        let cw: u64 = decimal_width(ch)
+        push_repeat(mut out, ' ', num_width - cw)
+        out.push_u64(ch)
+        if ch > 0u64 {
+            out.push_byte(' ')
+            let pluses: u64 = r.added
+            let minuses: u64 = r.deleted
+            if max_change > graph_width {
+                let ts: u64 = git_scale_linear(ch, graph_width, max_change)
+                if r.added > 0u64 && r.deleted > 0u64 {
+                    let eff_ts: u64 = if ts < 2u64 { 2u64 } else { ts }
+                    if r.added <= r.deleted {
+                        let p: u64 = git_scale_linear(r.added, graph_width, max_change)
+                        pluses = if p >= eff_ts { eff_ts - 1u64 } else { p }
+                        minuses = eff_ts - pluses
+                    } else {
+                        let m: u64 = git_scale_linear(r.deleted, graph_width, max_change)
+                        minuses = if m >= eff_ts { eff_ts - 1u64 } else { m }
+                        pluses = eff_ts - minuses
+                    }
+                } else if r.added > 0u64 {
+                    pluses = ts
+                    minuses = 0u64
+                } else {
+                    pluses = 0u64
+                    minuses = ts
+                }
+            }
+            push_repeat(mut out, '+', pluses)
+            push_repeat(mut out, '-', minuses)
+        }
+        out.push_byte('\n')
+    }
+
+    // Summary line: " N file(s) changed[, X insertion(s)(+)][, Y deletion(s)(-)]\n"
+    out.push_byte(' ')
+    out.push_u64(rows.len())
+    if rows.len() == 1u64 {
+        out.push_str(" file changed")
+    } else {
+        out.push_str(" files changed")
+    }
+    if total_ins > 0u64 {
+        out.push_str(", ")
+        out.push_u64(total_ins)
+        if total_ins == 1u64 {
+            out.push_str(" insertion(+)")
+        } else {
+            out.push_str(" insertions(+)")
+        }
+    }
+    if total_del > 0u64 {
+        out.push_str(", ")
+        out.push_u64(total_del)
+        if total_del == 1u64 {
+            out.push_str(" deletion(-)")
+        } else {
+            out.push_str(" deletions(-)")
+        }
+    }
+    out.push_byte('\n')
+    true
+}
+
+priv fn read_blob_or_empty(
+    mut store: git.object.Store,
+    oid_opt: Option<git.Oid>,
+) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let .Some(oid) = oid_opt else { return [] }
+    store.read_blob(oid)?
+}
+
+priv fn read_worktree_or_empty(root: str, path: str, kind: git.diff.DeltaKind) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind is git.diff.DeltaKind.Deleted { return [] }
+    let abs: str = std.path.join_in(std.path.PathFlavor.Windows, root, path)
+    let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_DIFF_WT_FILE)?
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn delta_status_char(k: git.diff.DeltaKind) -> u8 {
+    match k {
+        git.diff.DeltaKind.Added => 'A',
+        git.diff.DeltaKind.Deleted => 'D',
+        git.diff.DeltaKind.Modified => 'M',
+        git.diff.DeltaKind.TypeChanged => 'T',
+    }
+}
+
+/// Runs Blood-accelerated `git diff` (`--name-only`, `--name-status`, `--stat`, or clean worktree patch)
+/// for tree-to-tree (`rev_a` vs `rev_b`), staged (`--cached`), or index-to-worktree!
+/// Returns `true` and fills `out` on success, or `false` to fall back cleanly to `git.exe`.
+pub fn run_diff(
+    cwd: str,
+    rev_a: str,
+    rev_b: str,
+    flags: u32,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Env, std.sys.Fs, WinDirScan } fails { git.Error, git.index.Error, std.sys.IoError } {
+    let repo: git.Repo = git.open(cwd)?
+    if repo.bare { return false }
+    // Subdirectory relative path display in git diff requires path relativization; fall back cleanly.
+    if repo.prefix.len() > 0u64 { return false }
+
+    let mode: u32 = flags & DF_MODE_MASK
+    let is_cached: bool = (flags & DF_TARGET_CACHED) != 0u32
+    let is_trees: bool = (flags & DF_TARGET_TREES) != 0u32
+
+    let cfg: RepoConfig = load_repo_config(repo, "")
+    let store: git.object.Store = git.object.Store.open(repo)?
+
+    let diffs: Vec<git.diff.FileDiff> = []
+    if is_trees {
+        let oid_a: git.Oid = git.rev.rev_parse(repo, mut store, rev_a)?
+        let oid_b: git.Oid = git.rev.rev_parse(repo, mut store, rev_b)?
+        let tree_a: git.Oid = store.peel_to_tree(oid_a)?
+        let tree_b: git.Oid = store.peel_to_tree(oid_b)?
+        diffs = git.diff.diff_trees(mut store, .Some(tree_a), .Some(tree_b), git.diff.TreeDiffOptions.default())?
+    } else if is_cached {
+        let ix: git.index.Index = read_index_compat(repo, git.index.Options.all_with_oids())?
+        if ix.has_conflicts() || ix.has_gitlinks() { return false }
+        let tree_a: Option<git.Oid> = if rev_a.len() > 0u64 {
+            let oid_a: git.Oid = git.rev.rev_parse(repo, mut store, rev_a)?
+            .Some(store.peel_to_tree(oid_a)?)
+        } else {
+            match git.refs.resolve_head_fmt(repo, store.format)? {
+                .Some(hid) => .Some(store.peel_to_tree(hid)?),
+                .None => .None,
+            }
+        }
+        diffs = git.diff.diff_tree_to_index(mut store, tree_a, ix, git.diff.TreeDiffOptions.default())?
+    } else {
+        // Index vs worktree (zero-lstat bulk FindFirstFileExW, tracked dirs only!)
+        let ix: git.index.Index = read_index_compat(repo, git.index.Options.all_with_oids())?
+        if !ix.is_sorted() || ix.has_conflicts() || ix.has_gitlinks() { return false }
+        let idx_kind: u8 = 0u8
+        let idx_sz: u64 = 0u64
+        let idx_ms: i64 = 0i64
+        let idx_mns: u32 = 0u32
+        let idx_rc: i32 = WinDirScan.stat_one(repo.index_path(), mut idx_kind, mut idx_sz, mut idx_ms, mut idx_mns)
+        let index_mtime_s: i64 = if idx_rc == 0i32 { idx_ms } else { 0i64 }
+        let (attr_filter, attr_text): (bool, bool) = inspect_root_gitattributes(repo.root)
+        let wenv: DiffWtEnv = DiffWtEnv {
+            index_mtime_s: index_mtime_s,
+            autocrlf: cfg.autocrlf,
+            attr_has_filter: attr_filter,
+            attr_has_text: attr_text,
+        }
+        let raw_buf: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
+        let abs_scratch: str = std.text.with_capacity(repo.root.len() + 256u64)
+        if !scan_worktree_diff_fast(
+            repo.root, "", ix, 0u64, ix.len(), wenv, 0u64,
+            mut raw_buf, mut abs_scratch, mut diffs,
+        ) {
+            return false
+        }
+    }
+
+    // Rename detection parity guard: if both Added and Deleted exist and diff.renames is on,
+    // fall back to git.exe so rename detection (`R100` / `{a => b}`) matches byte-for-byte.
+    let has_add: bool = false
+    let has_del: bool = false
+    for fd in diffs {
+        if path_needs_quoting(fd.path, cfg.quotepath) { return false }
+        if fd.kind is git.diff.DeltaKind.Added { has_add = true }
+        if fd.kind is git.diff.DeltaKind.Deleted { has_del = true }
+    }
+    if has_add && has_del && !cfg.diff_renames_off { return false }
+
+    if mode == DF_MODE_NAME_ONLY {
+        for fd in diffs {
+            out.push_str(fd.path)
+            out.push_byte('\n')
+        }
+        return true
+    }
+    if mode == DF_MODE_NAME_STATUS {
+        for fd in diffs {
+            out.push_byte(delta_status_char(fd.kind))
+            out.push_byte('\t')
+            out.push_str(fd.path)
+            out.push_byte('\n')
+        }
+        return true
+    }
+    if mode == DF_MODE_PATCH {
+        // When clean (0 diffs), emit empty output immediately (0 bytes)!
+        // For non-empty unified patches, git.exe adds language-specific hunk function headers
+        // (`@@ -a,b +c,d @@ fn foo()`), so fall back to git.exe for 100% byte-for-byte parity.
+        if diffs.len() == 0u64 { return true }
+        return false
+    }
+    if mode == DF_MODE_STAT {
+        if diffs.len() == 0u64 { return true }
+        let rows: Vec<StatRow> = Vec.with_capacity<StatRow>(diffs.len())
+        for fd in diffs {
+            let old_bytes: Vec<u8> = read_blob_or_empty(mut store, fd.old_oid)?
+            let new_bytes: Vec<u8> = if is_trees || is_cached {
+                read_blob_or_empty(mut store, fd.new_oid)?
+            } else {
+                read_worktree_or_empty(repo.root, fd.path, fd.kind)?
+            }
+            let bd: git.diff.BlobDiff = git.diff.diff_blobs(old_bytes.view_of(), new_bytes.view_of(), 0u64)
+            rows.push(StatRow {
+                path: fd.path.clone(),
+                is_binary: bd.is_binary,
+                added: bd.stats.added,
+                deleted: bd.stats.deleted,
+                old_size: old_bytes.len(),
+                new_size: new_bytes.len(),
+            })
+        }
+        return format_diff_stat(rows, mut out)
+    }
+    false
+}
