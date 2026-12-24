@@ -61,6 +61,7 @@ jobs:
           Push-Location blood_accel
           try {
             blood --version
+            blood pkg fetch; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood lint lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood

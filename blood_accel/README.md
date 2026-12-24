@@ -22,10 +22,11 @@ If `fastsh_blood.dll` is absent (e.g., on CI runners or ARM64 builds without Blo
 Ensure `blood` and LLVM (`clang`, `lld-link`) are on `PATH`, then run inside `blood_accel/`:
 
 ```powershell
+blood pkg fetch
 blood check
 blood test
 blood lint lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood
-blood build fastsh_blood --emit cdylib --emit-header fastsh_blood.h -o fastsh_blood.dll
+blood build fastsh_blood --release --emit cdylib --emit-header fastsh_blood.h -o fastsh_blood.dll
 ```
 
 Copy `fastsh_blood.dll` alongside `fastsh.exe` (e.g. `target\release\fastsh_blood.dll` or `%LOCALAPPDATA%\fastsh\fastsh_blood.dll`).
