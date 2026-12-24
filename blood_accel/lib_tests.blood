@@ -125,3 +125,8 @@ test "streaming json simd query computes length, keys length, and type accuratel
     assert !eval_json_streaming("{\"a\": 1,}", JSON_Q_LENGTH, false, mut bad)
     assert !eval_json_streaming("{\"a\": 1} {\"b\": 2}", JSON_Q_LENGTH, false, mut bad)
 }
+
+test "unspecified autocrlf leaves CRLF decisions to Git" {
+    let cfg: RepoConfig = RepoConfig {}
+    assert cfg.autocrlf == AutoCrlf.Unknown
+}

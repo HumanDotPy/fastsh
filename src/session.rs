@@ -3011,6 +3011,7 @@ pub async fn run_doctor(json: bool) -> String {
             }),
         };
         let git_accel_json = serde_json::json!({
+            "configuration_policy": crate::git_pool::configuration_policy(&cwd, runner_win::cached_process_env_ref()),
             "active": git_diag.git_pool_ready,
             "blood_git_active": git_diag.blood_git_ready,
             "git_pool_active": git_diag.git_pool_ready,

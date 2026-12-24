@@ -20,6 +20,14 @@ See [Windows measurements](docs/windows-benchmark.md) for the earlier comparison
 
 ---
 
+### Git configuration and caching
+
+Fastsh 3.2 checks disk configuration separately for each supported Git query. For example, setting `status.showUntrackedFiles` sends status requests to Git while `ls-files` can still use Blood. A custom `core.abbrev` sends implicit short hashes and one-line logs to Git, while an explicit `rev-parse --short=12` can still accelerate.
+
+On standard Git for Windows installations, a strict fail-closed in-process scanner reads key names from local, user, XDG, and system config files without spawning `git.exe`, falling back to authoritative `git config` on non-standard layouts, active worktree overrides, oversized files, or any syntax ambiguity. Fastsh retains the resulting policy flags for up to 64 worktree and environment combinations, shares concurrent first lookups, and revalidates permanent global/system config directories via non-blocking Windows `FindFirstChangeNotificationW` checks alongside `.git/config` existence, size, and modification time. Any change increments the profile generation and invalidates cached Git answers and abbreviated hash lengths.
+
+Fastsh defers to Git for includes, populated worktree overrides, unsupported repository layouts, and configuration it cannot read reliably. A failed config probe stays in fallback until the inputs change or the profile is evicted. Environment and command-line overrides are checked separately on every call. Run `fastsh doctor --json` inside a repository and inspect `git_acceleration.configuration_policy`. Eligibility describes the configuration check for example commands; other checks, including DLL availability and argument support, can still require Git.
+
 ### Automatic updates on Windows x64
 
 Use PowerShell 7.2+ with the installed copy at `%LOCALAPPDATA%\fastsh\fastsh.exe`. Run `./scripts/update-fork.ps1` manually or schedule it as a regular user (or run `fastsh update`). Keep `verify-release.ps1` alongside `update-fork.ps1`. Use `./scripts/update-fork.ps1 -Rollback` to restore both the previous `fastsh.exe` and `fastsh_blood.dll` and hold that release until a newer version is available.

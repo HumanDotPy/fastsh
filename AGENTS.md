@@ -45,6 +45,8 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 ## 3. Checks & Engineering Invariants
 
+When extending a Git query, cover command-line and environment overrides in `src/git_pool.rs` and file-based restrictions in `src/git_pool/profile.rs`. Test a warm hit, a configuration change and a return to the original settings. Keep Git configuration values out of diagnostics.
+
 ```powershell
 cargo test --locked
 cargo clippy --all-targets -- -D warnings

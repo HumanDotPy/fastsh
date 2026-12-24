@@ -6403,6 +6403,17 @@ async fn run_script(
 
 /// Shared implementation of every `run_*` entry point. `stdin` is the reader the
 /// command sees (CLI forwarding); `None` connects `NUL`.
+fn is_unc_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(p))
+            if matches!(
+                p.kind(),
+                std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)
+            )
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_command_core(
     cmd: &str,
@@ -6532,14 +6543,16 @@ async fn run_command_core(
     }
     let allowed_read_files = Arc::new(allowed_read_files);
     let mut stdin = stdin;
-    // Ultra-fast inline path for simple read-only `git` commands when pure metadata or a warm
-    // watcher-validated BloodGitCache entry is ready (avoids two `spawn_blocking` roundtrips).
+    // Ultra-fast inline path for simple read-only `git` commands on local drives when
+    // pure metadata or a warm watcher-validated BloodGitCache entry is ready (avoids
+    // `spawn_blocking` roundtrips). UNC/network paths stay on the blocking worker pool.
     if !has_background_job
         && root_owned.is_none()
         && extra_env.is_none_or(|env| env.is_empty())
         && stdin.is_none()
         && timeout_ms != Some(0)
         && !cancel.as_ref().is_some_and(CancelHandle::is_cancelled)
+        && !is_unc_path(&resolved_cwd)
     {
         if let Some((name, args)) = literal_simple_command(&list) {
             if name.eq_ignore_ascii_case("git") {

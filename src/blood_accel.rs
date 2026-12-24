@@ -437,6 +437,7 @@ fn stat_sig(path: &Path) -> StatSig {
 
 #[derive(Clone, PartialEq, Eq)]
 struct GitMetaStamp {
+    config_generation: u64,
     head_bytes: Vec<u8>,
     index_sig: StatSig,
     config_sig: StatSig,
@@ -460,7 +461,9 @@ fn capture_git_meta_stamp(repo: &GitRepoDirs, include_remotes_dir: bool) -> Opti
         None
     };
     let index_sig = stat_sig(&repo.git_dir.join("index"));
-    let config_sig = stat_sig(&repo.common_git_dir.join("config"));
+    let config_sig = repo
+        .config_sig
+        .unwrap_or_else(|| stat_sig(&repo.common_git_dir.join("config")));
     let packed_refs_sig = stat_sig(&repo.common_git_dir.join("packed-refs"));
     let pack_dir_sig = stat_sig(&repo.common_git_dir.join("objects").join("pack"));
     let extra_ref_sig = if include_remotes_dir {
@@ -469,6 +472,7 @@ fn capture_git_meta_stamp(repo: &GitRepoDirs, include_remotes_dir: bool) -> Opti
         None
     };
     Some(GitMetaStamp {
+        config_generation: repo.config_generation,
         head_bytes,
         index_sig,
         config_sig,

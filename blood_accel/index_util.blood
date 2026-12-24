@@ -8,6 +8,8 @@ priv const MAX_GITATTR_FILE_BYTES: u64 = 1_048_576u64
 /// `core.autocrlf` configuration mode.
 @derive(Eq, Copy)
 pub enum AutoCrlf {
+    // Git may inherit normalization from system or XDG config outside this reader.
+    Unknown
     Off
     On
     Input
@@ -15,7 +17,7 @@ pub enum AutoCrlf {
 
 /// Parsed repository config knobs relevant to 100% `git.exe` output parity.
 pub struct RepoConfig {
-    pub autocrlf: AutoCrlf = AutoCrlf.Off
+    pub autocrlf: AutoCrlf = AutoCrlf.Unknown
     pub quotepath: bool = true
     pub has_excludesfile: bool = false
     pub diff_renames_off: bool = false
@@ -158,8 +160,10 @@ priv fn parse_config_bytes(data: [u8], want_branch: str, mut cfg: RepoConfig) {
                     cfg.autocrlf = AutoCrlf.On
                 } else if std.bytes.eq_ignore_ascii_case(val, 0u64, val.len, "input") {
                     cfg.autocrlf = AutoCrlf.Input
-                } else {
+                } else if std.bytes.eq_ignore_ascii_case(val, 0u64, val.len, "false") {
                     cfg.autocrlf = AutoCrlf.Off
+                } else {
+                    cfg.autocrlf = AutoCrlf.Unknown
                 }
             } else if std.bytes.eq_ignore_ascii_case(key, 0u64, key.len, "quotepath") {
                 cfg.quotepath = !std.bytes.eq_ignore_ascii_case(val, 0u64, val.len, "false")

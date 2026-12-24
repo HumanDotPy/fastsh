@@ -2,6 +2,8 @@
 
 > Standalone Windows 10/11 Rust binary (`x86_64-pc-windows-msvc`) providing zero-spawn POSIX built-ins, parallel/DAG batching, 64 MB RAM workspace caching, Job Object pipe cleanup, and smart web/output distillation over a 3-tool MCP server.
 
+In a repository, inspect `fastsh doctor --json` under `git_acceleration.configuration_policy` for per-command eligibility. Fastsh validates disk Git configuration in-process (falling back to `git config` on non-standard/ambiguous files) and revalidates config directories and metadata before reusing cached answers.
+
 ## Docs
 
 - [README.md](README.md): Problem overview, showcase, benchmarks, utilities, and 5-second install
