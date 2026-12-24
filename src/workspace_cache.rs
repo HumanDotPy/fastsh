@@ -1848,16 +1848,25 @@ impl WorkspaceCache {
 
     /// Snapshot active, clean `(root_lkey, root_lkey_slash, Arc<WorkspaceTrigramIndex>)`
     /// where each tree's own covering watcher is active and matches `rec.watcher_epoch`.
-    fn snapshot_clean_line_count_indexes(
+    fn snapshot_clean_line_count_indexes_for(
         &self,
+        target_keys: &[&str],
     ) -> Vec<(String, String, Arc<crate::trigram_index::WorkspaceTrigramIndex>)> {
-        if !self.is_enabled() {
+        if !self.is_enabled() || target_keys.is_empty() {
             return Vec::new();
         }
+        // Only ping watchers whose watched subtree actually covers at least one requested
+        // path, avoiding unnecessary cross-thread wakeups for unrelated repositories.
         let active_watchers: Vec<(String, u64, u64)> = {
             let watchers = self.watchers.read();
             watchers
                 .iter()
+                .filter(|wr| {
+                    let wl_slash = format!("{}\\", wr.lkey);
+                    target_keys
+                        .iter()
+                        .any(|k| lkey_is_under(k, &wr.lkey, &wl_slash))
+                })
                 .filter(|wr| wr.watcher.current())
                 .map(|wr| {
                     (
@@ -1931,12 +1940,12 @@ impl WorkspaceCache {
 
     /// Fast zero-syscall lookup of cached `(line_count, byte_size)` for a single path.
     pub fn get_cached_line_count(&self, path: &Path) -> Option<(usize, usize)> {
-        let indexes = self.snapshot_clean_line_count_indexes();
-        if indexes.is_empty() {
-            return None;
-        }
         with_lru_key(path, |raw_key| {
             let clean = raw_key.trim_end_matches('\\');
+            let indexes = self.snapshot_clean_line_count_indexes_for(&[clean]);
+            if indexes.is_empty() {
+                return None;
+            }
             for (rl, rl_slash, idx) in &indexes {
                 if lkey_is_under(clean, rl, rl_slash) {
                     if let Some(res) = idx.get_clean_line_count(raw_key) {
@@ -1949,26 +1958,35 @@ impl WorkspaceCache {
     }
 
     /// Lock-free batch lookup of cached `(line_count, byte_size)` for many paths in ONE
-    /// snapshot (zero per-file RwLock acquisitions, zero per-file heap allocations).
+    /// snapshot, pinging only the watcher(s) covering the requested paths.
     pub fn batch_get_cached_line_counts(
         &self,
         paths: &[Result<PathBuf, String>],
     ) -> Vec<Option<(usize, usize)>> {
         let mut results = vec![None; paths.len()];
-        let indexes = self.snapshot_clean_line_count_indexes();
+        if !self.is_enabled() || paths.is_empty() {
+            return results;
+        }
+        let mut raw_keys: Vec<Option<String>> = Vec::with_capacity(paths.len());
+        for path_res in paths {
+            raw_keys.push(path_res.as_ref().ok().map(|p| lru_key(p)));
+        }
+        let clean_refs: Vec<&str> = raw_keys
+            .iter()
+            .filter_map(|k| k.as_deref().map(|s| s.trim_end_matches('\\')))
+            .collect();
+        let indexes = self.snapshot_clean_line_count_indexes_for(&clean_refs);
         if indexes.is_empty() {
             return results;
         }
-        let mut key_buf = String::with_capacity(256);
-        for (i, path_res) in paths.iter().enumerate() {
-            let Ok(path) = path_res else {
+        for (i, raw_opt) in raw_keys.iter().enumerate() {
+            let Some(raw_key) = raw_opt.as_deref() else {
                 continue;
             };
-            lru_key_into(path, &mut key_buf);
-            let clean = key_buf.trim_end_matches('\\');
+            let clean = raw_key.trim_end_matches('\\');
             for (rl, rl_slash, idx) in &indexes {
                 if lkey_is_under(clean, rl, rl_slash) {
-                    if let Some(res) = idx.get_clean_line_count(&key_buf) {
+                    if let Some(res) = idx.get_clean_line_count(raw_key) {
                         results[i] = Some(res);
                         break;
                     }

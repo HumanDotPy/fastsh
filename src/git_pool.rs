@@ -1231,6 +1231,7 @@ fn is_real_git_binary(program: &Path) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct GitRepoDirs {
     pub(crate) config_generation: u64,
+    pub(crate) config_sig: Option<Option<(u64, Option<u128>)>>,
     pub(crate) worktree_root: PathBuf,
     pub(crate) git_dir: PathBuf,
     pub(crate) common_git_dir: PathBuf,
@@ -1294,6 +1295,7 @@ pub(crate) fn discover_git_repo(start_dir: &Path) -> Option<GitRepoDirs> {
             };
             let resolved = GitRepoDirs {
                 config_generation: 0,
+                config_sig: None,
                 worktree_root,
                 git_dir,
                 common_git_dir,
@@ -1337,8 +1339,167 @@ fn read_head_state(git_dir: &Path) -> Option<HeadState> {
     None
 }
 
+/// Parses a Git `multi-pack-index` (v1, non-incremental) file to extract its exact
+/// `OIDF[255]` object count and the lowercased set of `.idx` basenames listed in its
+/// `PNAM` chunk. Fails closed (`None`) on incremental MIDX chains (`num_base_midx > 0`),
+/// unrecognized versions, or truncated/malformed chunk tables.
+fn read_midx_packed_count(midx_path: &Path) -> Option<(u64, HashSet<String>)> {
+    let mut f = std::fs::File::open(midx_path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len < 12 + 12 {
+        return None;
+    }
+    // Header (12 bytes) + chunk table ((num_chunks + 1) * 12 bytes, max 256 chunks -> <= 3100 bytes).
+    let mut hdr = [0u8; 12];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"MIDX" || hdr[4] != 1 {
+        return None;
+    }
+    let hash_ver = hdr[5];
+    if hash_ver != 1 && hash_ver != 2 {
+        return None;
+    }
+    let num_chunks = hdr[6] as usize;
+    let num_base_midx = hdr[7];
+    if num_chunks == 0 || num_base_midx != 0 {
+        return None;
+    }
+    let table_bytes = (num_chunks + 1) * 12;
+    if 12 + table_bytes as u64 > file_len {
+        return None;
+    }
+    let mut table = vec![0u8; table_bytes];
+    f.read_exact(&mut table).ok()?;
+
+    let mut pnam_span: Option<(u64, u64)> = None;
+    let mut oidf_span: Option<(u64, u64)> = None;
+    for idx in 0..num_chunks {
+        let base = idx * 12;
+        let id = &table[base..base + 4];
+        let start = u64::from_be_bytes(table[base + 4..base + 12].try_into().ok()?);
+        let next_start = u64::from_be_bytes(table[base + 16..base + 24].try_into().ok()?);
+        if next_start < start || next_start > file_len {
+            return None;
+        }
+        let len = next_start - start;
+        if id == b"PNAM" {
+            pnam_span = Some((start, len));
+        } else if id == b"OIDF" {
+            oidf_span = Some((start, len));
+        }
+    }
+
+    let (oidf_off, oidf_len) = oidf_span?;
+    if oidf_len != 1024 {
+        return None;
+    }
+    let (pnam_off, pnam_len) = pnam_span?;
+    if pnam_len > 1024 * 1024 {
+        return None;
+    }
+
+    use std::io::Seek;
+    f.seek(std::io::SeekFrom::Start(oidf_off + 1020)).ok()?;
+    let mut oidf_last = [0u8; 4];
+    f.read_exact(&mut oidf_last).ok()?;
+    let midx_objects = u32::from_be_bytes(oidf_last) as u64;
+
+    f.seek(std::io::SeekFrom::Start(pnam_off)).ok()?;
+    let mut pnam = vec![0u8; pnam_len as usize];
+    f.read_exact(&mut pnam).ok()?;
+    let mut covered = HashSet::new();
+    for entry in pnam.split(|&b| b == 0) {
+        if entry.is_empty() {
+            break;
+        }
+        let name = std::str::from_utf8(entry).ok()?;
+        covered.insert(name.to_ascii_lowercase());
+    }
+    Some((midx_objects, covered))
+}
+
+/// Computes Git's exact `odb_find_abbrev_len` auto length (`core.abbrev = auto`) in-process
+/// from `multi-pack-index` (`OIDF[255]`) + uncovered `objects/pack/*.idx` `fanout[255]`
+/// object counts (matching Git's `odb.c` + `odb/source-packed.c` `ODB_COUNT_OBJECTS_APPROXIMATE`).
+/// Fails closed (`None`) whenever alternates, incremental MIDX chains, or unrecognized headers exist.
+fn compute_auto_abbrev_len_native(common_git_dir: &Path) -> Option<usize> {
+    let objects_dir = common_git_dir.join("objects");
+    // Fail closed if alternates exist (external ODBs may contribute objects).
+    if fast_stat_path(&objects_dir.join("info").join("alternates")).is_some() {
+        return None;
+    }
+    let pack_dir = objects_dir.join("pack");
+    let midx_path = pack_dir.join("multi-pack-index");
+    let (mut total_packed, covered_idx): (u64, HashSet<String>) =
+        if fast_stat_path(&midx_path).is_some() {
+            read_midx_packed_count(&midx_path)?
+        } else {
+            (0, HashSet::new())
+        };
+    match std::fs::read_dir(&pack_dir) {
+        Ok(entries) => {
+            let mut hdr = [0u8; 1032];
+            for entry in entries {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                let is_idx = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("idx"));
+                if !is_idx {
+                    continue;
+                }
+                if !covered_idx.is_empty() {
+                    if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                        if covered_idx.contains(&fname.to_ascii_lowercase()) {
+                            continue;
+                        }
+                    }
+                }
+                // Match Git: ignore stray `.idx` without a corresponding `.pack` file.
+                let pack_path = path.with_extension("pack");
+                if fast_stat_path(&pack_path).is_none() {
+                    continue;
+                }
+                let mut f = std::fs::File::open(&path).ok()?;
+                let mut read_n = 0usize;
+                while read_n < hdr.len() {
+                    let n = f.read(&mut hdr[read_n..]).ok()?;
+                    if n == 0 {
+                        break;
+                    }
+                    read_n += n;
+                }
+                if read_n < 1024 {
+                    return None;
+                }
+                let count = if &hdr[0..4] == b"\xfftOc" {
+                    if read_n < 1032 || u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) != 2 {
+                        return None;
+                    }
+                    u32::from_be_bytes([hdr[1028], hdr[1029], hdr[1030], hdr[1031]]) as u64
+                } else {
+                    u32::from_be_bytes([hdr[1020], hdr[1021], hdr[1022], hdr[1023]]) as u64
+                };
+                total_packed = total_packed.checked_add(count)?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let msb = if total_packed == 0 {
+        0u32
+    } else {
+        63 - total_packed.leading_zeros()
+    };
+    let len = (msb + 1).div_ceil(2).max(7) as usize;
+    Some(len)
+}
+
 /// Caches Git's exact authoritative short-hash length for a repository, invalidated whenever
-/// `objects/pack` or `config` changes. Populated once per repo via `git rev-parse --short HEAD`.
+/// `objects/pack` or `config` changes. Since `profile::admit` already verifies `core.abbrev`
+/// is not customized in any config file, computes Git's `auto` formula directly from pack
+/// `.idx` headers (~0.08 ms) and falls back to `git rev-parse --short HEAD` on alternates/MIDX.
 fn repo_abbrev_len(git_exe: &Path, repo: &GitRepoDirs, load: bool) -> Option<usize> {
     type AbbrevCache = HashMap<PathBuf, (Option<u128>, u64, usize)>;
     static CACHE: OnceLock<RwLock<AbbrevCache>> = OnceLock::new();
@@ -1354,28 +1515,32 @@ fn repo_abbrev_len(git_exe: &Path, repo: &GitRepoDirs, load: bool) -> Option<usi
     if !load {
         return None;
     }
-    let git_dir_arg = strip_verbatim_prefix(&repo.git_dir);
-    let out = Command::new(git_exe)
-        .arg("--git-dir")
-        .arg(&git_dir_arg)
-        .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(std::env::temp_dir())
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = std::str::from_utf8(&out.stdout).ok()?.trim();
-    if s.len() < 4 || s.len() > 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let abbrev = s.len();
+    let abbrev = if let Some(native_len) = compute_auto_abbrev_len_native(&repo.common_git_dir) {
+        native_len
+    } else {
+        let git_dir_arg = strip_verbatim_prefix(&repo.git_dir);
+        let out = Command::new(git_exe)
+            .arg("--git-dir")
+            .arg(&git_dir_arg)
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(std::env::temp_dir())
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = std::str::from_utf8(&out.stdout).ok()?.trim();
+        if s.len() < 4 || s.len() > 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        s.len()
+    };
     let mut guard = cache.write();
     if guard.len() >= 64 {
         guard.clear();
@@ -2283,6 +2448,7 @@ pub(crate) fn try_run_pooled_git(
     // child `git.exe` spawns; falls back cleanly to `git_pool` workers or `git.exe`.
     let repo_dirs = GitRepoDirs {
         config_generation: repo.config_generation,
+        config_sig: repo.config_sig,
         worktree_root: repo.worktree_root,
         git_dir: git_dir.clone(),
         common_git_dir: common_git_dir.clone(),
@@ -3642,5 +3808,96 @@ mod tests {
         global_pool().clear_all();
         crate::blood_accel::clear_cache_for_tests();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn native_auto_abbrev_len_matches_git_rev_parse_short() {
+        let Some(git) = cached_path_git_exe(Path::new("."), crate::runner_win::cached_process_env_ref()) else {
+            return;
+        };
+        let cwd = std::env::current_dir().unwrap();
+        if let Some(repo) = discover_git_repo(&cwd) {
+            if let Some(native_len) = compute_auto_abbrev_len_native(&repo.common_git_dir) {
+                let out = Command::new(&git)
+                    .arg("--git-dir")
+                    .arg(strip_verbatim_prefix(&repo.git_dir))
+                    .args(["-c", "core.abbrev=auto", "rev-parse", "--short", "HEAD"])
+                    .env_remove("GIT_CONFIG_COUNT")
+                    .env_remove("GIT_CONFIG_PARAMETERS")
+                    .creation_flags(DETACHED_PROCESS)
+                    .output()
+                    .unwrap();
+                if out.status.success() {
+                    let s = std::str::from_utf8(&out.stdout).unwrap().trim();
+                    assert_eq!(native_len, s.len());
+                }
+            }
+        }
+        // Verify fail-closed behavior when alternates or multi-pack-index are present.
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_abbrev_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("objects/pack")).unwrap();
+        std::fs::create_dir_all(dir.join("objects/info")).unwrap();
+        assert_eq!(compute_auto_abbrev_len_native(&dir), Some(7));
+        // Synthetic v2 .idx with 31,816 objects (matches ThothTerminal -> 8 hex chars)
+        let mut idx = vec![0u8; 1032];
+        idx[0..4].copy_from_slice(b"\xfftOc");
+        idx[4..8].copy_from_slice(&2u32.to_be_bytes());
+        idx[1028..1032].copy_from_slice(&31_816u32.to_be_bytes());
+        std::fs::write(dir.join("objects/pack/pack-test.idx"), &idx).unwrap();
+        std::fs::write(dir.join("objects/pack/pack-test.pack"), b"").unwrap();
+        assert_eq!(compute_auto_abbrev_len_native(&dir), Some(8));
+        // Valid synthetic MIDX covering pack-test.idx (31,816 objs) + an extra uncovered pack (100,000 objs -> 131,816 -> 9 hex chars)
+        let pnam_bytes = b"pack-test.idx\0\0\0"; // 16 bytes
+        let header_and_table = 12u64 + 3 * 12; // 48 bytes
+        let pnam_off = header_and_table;
+        let oidf_off = pnam_off + pnam_bytes.len() as u64;
+        let end_off = oidf_off + 1024;
+        let mut midx = Vec::with_capacity(end_off as usize);
+        midx.extend_from_slice(b"MIDX");
+        midx.push(1); // version
+        midx.push(1); // SHA-1
+        midx.push(2); // num_chunks (PNAM, OIDF)
+        midx.push(0); // num_base_midx
+        midx.extend_from_slice(&1u32.to_be_bytes()); // num_packs
+        midx.extend_from_slice(b"PNAM");
+        midx.extend_from_slice(&pnam_off.to_be_bytes());
+        midx.extend_from_slice(b"OIDF");
+        midx.extend_from_slice(&oidf_off.to_be_bytes());
+        midx.extend_from_slice(&[0u8; 4]);
+        midx.extend_from_slice(&end_off.to_be_bytes());
+        midx.extend_from_slice(pnam_bytes);
+        let mut oidf = vec![0u8; 1024];
+        oidf[1020..1024].copy_from_slice(&31_816u32.to_be_bytes());
+        midx.extend_from_slice(&oidf);
+        std::fs::write(dir.join("objects/pack/multi-pack-index"), &midx).unwrap();
+        // pack-test.idx is covered by MIDX so it must not be double-counted (still 31,816 -> 8)
+        assert_eq!(compute_auto_abbrev_len_native(&dir), Some(8));
+        // Add an uncovered second pack with 100,000 objects -> total 131,816 (2^17 -> msb=17 -> 9)
+        let mut idx2 = vec![0u8; 1032];
+        idx2[0..4].copy_from_slice(b"\xfftOc");
+        idx2[4..8].copy_from_slice(&2u32.to_be_bytes());
+        idx2[1028..1032].copy_from_slice(&100_000u32.to_be_bytes());
+        std::fs::write(dir.join("objects/pack/pack-extra.idx"), &idx2).unwrap();
+        std::fs::write(dir.join("objects/pack/pack-extra.pack"), b"").unwrap();
+        assert_eq!(compute_auto_abbrev_len_native(&dir), Some(9));
+        // Incremental MIDX (num_base_midx > 0) must fail closed to None
+        midx[7] = 1;
+        std::fs::write(dir.join("objects/pack/multi-pack-index"), &midx).unwrap();
+        assert_eq!(compute_auto_abbrev_len_native(&dir), None);
+        std::fs::remove_file(dir.join("objects/pack/multi-pack-index")).unwrap();
+        std::fs::remove_file(dir.join("objects/pack/pack-extra.idx")).unwrap();
+        std::fs::remove_file(dir.join("objects/pack/pack-extra.pack")).unwrap();
+        assert_eq!(compute_auto_abbrev_len_native(&dir), Some(8));
+        // Presence of alternates must fail closed to None
+        std::fs::write(dir.join("objects/info/alternates"), b"/other/objects\n").unwrap();
+        assert_eq!(compute_auto_abbrev_len_native(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

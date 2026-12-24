@@ -98,6 +98,25 @@ Key injected-environment deltas (`v3.1.0` → `v3.1.1` default / uncached Blood)
 
 Run `fastsh doctor` (or `fastsh doctor --json`) inside any agent shell to verify both `Blood: active (ABI 30002, ...)` and `Git accel: active (...)` without exposing credential values or URL subsections.
 
+## Validated disk config & v3.2.0 speedups
+
+Fastsh v3.2.0 adds per-operation disk Git configuration validation (local, worktree, global, XDG, and system files) without slowing down cold or warm queries — and improves both cold and warm totals over v3.1.1 via strict fail-closed native config scanning, Windows `FindFirstChangeNotificationW` global config watching, in-process Git `DEFAULT_ABBREV` with `multi-pack-index` (`MIDX`) support, compiled `RegexMatcher` LRU caching, and scoped `wc -l` watcher pings.
+
+3-round interleaved A/B comparison across the same 22 MCP workloads (`max_output_bytes: 0`, 5 warm repeats after 1 first call, 2,376 total calls, **0 SHA-256 parity mismatches** across all 18 runs):
+
+| Mode | v3.1.1 First calls / Warm p50 (ms) | v3.2.0 First calls / Warm p50 (ms) | Delta (cold / warm) |
+|---|---:|---:|---:|
+| Clean env, default | 332.80 / 30.00 | **280.72 / 25.53** | **−52.08 ms / −4.47 ms** |
+| Clean env, Git cache off (fresh Blood) | 329.13 / 136.03 | **253.21 / 131.65** | **−75.92 ms / −4.38 ms** |
+| 10-entry Codex-style injected, default | 345.79 / 32.45 | **271.54 / 26.62** | **−74.25 ms / −5.83 ms** |
+
+Headline per-workload improvements (`v3.1.1` → `v3.2.0`):
+- `ThothTerminal` `git log -n 10 --oneline` (cold, `MIDX` repo): `50.05 ms` → **`9.43 ms`** (`5.3×`) | warm: `1.03 ms` → **`0.78 ms`**
+- `fastsh` compound Git loop (cold): `42.33 ms` → **`4.74 ms`** (`8.9×`)
+- `SpaceRTS` `rg -n "class\s+[A-Z]\w+" sim client` (warm): `7.65 ms` → **`2.93 ms`** (`2.6×`)
+- `fastsh` `wc -l src/git_pool.rs src/runner_win.rs src/shell/plan.rs` (warm): `1.73 ms` → **`1.21 ms`** (`1.4×`)
+- Overall warm speedup vs upstream `v2.0.3` (`1,328.44 ms`): **`52.0×`** (`25.53 ms`).
+
 ## Earlier fork comparison
 
 The original v3.0.0 experiment used this fork’s [v2.3.0](https://github.com/HumanDotPy/fastsh/tree/v2.3.0) as its baseline. It used a dirty fastsh working tree and the default MCP output budget. It recorded a 16-hex-digit SHA-256 prefix for the final normalized response text per workload after stripping footer lines. All 22 matched across modes. Large responses can be truncated under that budget, so this check covers only the text returned to the client.

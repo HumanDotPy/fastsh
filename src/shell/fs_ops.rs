@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deno_task_shell::{
@@ -2107,6 +2107,33 @@ fn count_wc_file(
         return count_wc(&cached, need_words, need_chars, need_max, abort_flag)
             .ok_or_else(|| "wc: aborted".to_string());
     }
+    // Stat-validated cache for line/byte-only `wc` on larger files (> 64 KiB) that
+    // sit outside `workspace_cache`'s per-file cap (e.g. large source files > 512 KiB).
+    let lines_only = need_lines && !need_words && !need_chars && !need_max;
+    type WcStatCache = HashMap<PathBuf, (u64, u128, usize)>;
+    static WC_LINE_CACHE: OnceLock<parking_lot::RwLock<WcStatCache>> = OnceLock::new();
+    let pre_stat = if lines_only && workspace_cache::global().is_enabled() {
+        crate::runner_win::fast_stat_path(full).and_then(|(len, mt, is_dir)| {
+            (!is_dir && len >= 64 * 1024).then_some((len, mt?))
+        })
+    } else {
+        None
+    };
+    if let Some((len, mt)) = pre_stat {
+        if let Some(&(c_len, c_mt, c_lines)) = WC_LINE_CACHE
+            .get_or_init(Default::default)
+            .read()
+            .get(full)
+        {
+            if c_len == len && c_mt == mt {
+                return Ok(WcCounts {
+                    lines: c_lines,
+                    bytes: len as usize,
+                    ..Default::default()
+                });
+            }
+        }
+    }
     let mut file = match File::open(full) {
         Ok(file) => file,
         Err(_) if full.is_dir() => {
@@ -2117,8 +2144,18 @@ fn count_wc_file(
         }
         Err(e) => return Err(format!("wc: {display}: {e}")),
     };
-    count_wc_reader(&mut file, display, need_words, need_chars, need_max, abort_flag)?
-        .ok_or_else(|| "wc: aborted".to_string())
+    let counts = count_wc_reader(&mut file, display, need_words, need_chars, need_max, abort_flag)?
+        .ok_or_else(|| "wc: aborted".to_string())?;
+    if let Some((len, mt)) = pre_stat {
+        if counts.bytes as u64 == len {
+            let mut guard = WC_LINE_CACHE.get_or_init(Default::default).write();
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(full.to_path_buf(), (len, mt, counts.lines));
+        }
+    }
+    Ok(counts)
 }
 
 fn count_wc(

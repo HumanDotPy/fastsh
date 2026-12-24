@@ -55,7 +55,10 @@ pub fn run_log_oneline(
     let entries: Vec<git.rev.Entry> = w.walk(mut store)?
     let slen: u64 = short_len.to_u64()
     for e in entries {
-        out.push_str(e.oid.short_hex(slen))
+        let prefix: str = e.oid.short_hex(slen)
+        let resolved: git.Oid = store.resolve_prefix(prefix)?
+        if resolved != e.oid { return false }
+        out.push_str(prefix)
         out.push_byte(' ')
         out.push_str(e.commit.summary)
         out.push_byte('\n')

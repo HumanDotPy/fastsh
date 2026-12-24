@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek as _};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aho_corasick::AhoCorasick;
@@ -2724,7 +2724,7 @@ fn search_exit_code(found: bool, quiet: bool, had_error: bool) -> i32 {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CaseMode {
     Sensitive,
     Insensitive,
@@ -3136,55 +3136,148 @@ pub(super) fn run_search_sync(
         );
     }
 
-    let mut builder = RegexMatcherBuilder::new();
-    builder.fixed_strings(fixed_strings);
-    if multiline {
-        // Multiline mode (`-U`/`--multiline`): leave `line_terminator` unset and
-        // skip `crlf(true)` so `matcher.line_terminator()` stays `None` (required
-        // by `grep-searcher` to activate multiline search) and `\s`/`[\s\S]` can
-        // match across `\n` and `\r\n`.
-        builder.dot_matches_new_line(multiline_dotall);
-    } else if matcher_patterns
-        .iter()
-        .any(|p| pattern_mentions_cr(p, fixed_strings))
-    {
-        // CRLF mode removes CR from character classes without reporting an
-        // error, so select LF up front for patterns such as [ \r].
-        builder.line_terminator(Some(b'\n'));
-    } else {
-        builder.crlf(true);
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct MatcherCacheKey {
+        patterns: Vec<String>,
+        fixed_strings: bool,
+        case_mode: CaseMode,
+        word_regexp: bool,
+        line_regexp: bool,
+        multiline: bool,
+        multiline_dotall: bool,
     }
-    // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
-    builder.multi_line(true);
-    case_mode.apply(&mut builder);
-    if word_regexp {
-        builder.word(true);
-    }
-    if line_regexp {
-        // `-x`: each pattern must cover the whole line; with CRLF mode on, the line ends
-        // before `\r\n` as well as before `\n`.
-        builder.whole_line(true);
-    }
-    // Default to Windows line endings. If the expression explicitly matches CR,
-    // the searcher and any second pass (-o, replacement) must leave it in the line.
-    let matcher = builder
-        .build_many(matcher_patterns)
-        .or_else(|e| {
-            if matches!(e.kind(), grep_regex::ErrorKind::NotAllowed(lit) if lit == "\r") {
-                builder
-                    .crlf(false)
-                    .line_terminator(Some(b'\n'))
-                    .build_many(matcher_patterns)
+    static MATCHER_CACHE: OnceLock<
+        parking_lot::RwLock<HashMap<MatcherCacheKey, Arc<grep_regex::RegexMatcher>>>,
+    > = OnceLock::new();
+    let cache_eligible = matcher_patterns.len() <= 8
+        && matcher_patterns.iter().map(String::len).sum::<usize>() <= 4096;
+    let cache_key = cache_eligible.then(|| MatcherCacheKey {
+        patterns: matcher_patterns.to_vec(),
+        fixed_strings,
+        case_mode,
+        word_regexp,
+        line_regexp,
+        multiline,
+        multiline_dotall,
+    });
+    let matcher: Arc<grep_regex::RegexMatcher> = if let Some(ref key) = cache_key {
+        let cached_hit = MATCHER_CACHE
+            .get_or_init(Default::default)
+            .read()
+            .get(key)
+            .cloned();
+        if let Some(hit) = cached_hit {
+            hit
+        } else {
+            let mut builder = RegexMatcherBuilder::new();
+            builder.fixed_strings(fixed_strings);
+            if multiline {
+                // Multiline mode (`-U`/`--multiline`): leave `line_terminator` unset and
+                // skip `crlf(true)` so `matcher.line_terminator()` stays `None` (required
+                // by `grep-searcher` to activate multiline search) and `\s`/`[\s\S]` can
+                // match across `\n` and `\r\n`.
+                builder.dot_matches_new_line(multiline_dotall);
+            } else if matcher_patterns
+                .iter()
+                .any(|p| pattern_mentions_cr(p, fixed_strings))
+            {
+                // CRLF mode removes CR from character classes without reporting an
+                // error, so select LF up front for patterns such as [ \r].
+                builder.line_terminator(Some(b'\n'));
             } else {
-                Err(e)
+                builder.crlf(true);
             }
-        })
-        .map_err(|e| {
-            (
-                2,
-                invalid_pattern_message(&format!("{cmd_name}: invalid pattern"), &e, fixed_strings),
-            )
-        })?;
+            // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
+            builder.multi_line(true);
+            case_mode.apply(&mut builder);
+            if word_regexp {
+                builder.word(true);
+            }
+            if line_regexp {
+                // `-x`: each pattern must cover the whole line; with CRLF mode on, the line ends
+                // before `\r\n` as well as before `\n`.
+                builder.whole_line(true);
+            }
+            // Default to Windows line endings. If the expression explicitly matches CR,
+            // the searcher and any second pass (-o, replacement) must leave it in the line.
+            let built = Arc::new(
+                builder
+                    .build_many(matcher_patterns)
+                    .or_else(|e| {
+                        if matches!(e.kind(), grep_regex::ErrorKind::NotAllowed(lit) if lit == "\r") {
+                            builder
+                                .crlf(false)
+                                .line_terminator(Some(b'\n'))
+                                .build_many(matcher_patterns)
+                        } else {
+                            Err(e)
+                        }
+                    })
+                    .map_err(|e| {
+                        (
+                            2,
+                            invalid_pattern_message(
+                                &format!("{cmd_name}: invalid pattern"),
+                                &e,
+                                fixed_strings,
+                            ),
+                        )
+                    })?,
+            );
+            let mut guard = MATCHER_CACHE.get_or_init(Default::default).write();
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key.clone(), built.clone());
+            built
+        }
+    } else {
+        let mut builder = RegexMatcherBuilder::new();
+        builder.fixed_strings(fixed_strings);
+        if multiline {
+            builder.dot_matches_new_line(multiline_dotall);
+        } else if matcher_patterns
+            .iter()
+            .any(|p| pattern_mentions_cr(p, fixed_strings))
+        {
+            builder.line_terminator(Some(b'\n'));
+        } else {
+            builder.crlf(true);
+        }
+        builder.multi_line(true);
+        case_mode.apply(&mut builder);
+        if word_regexp {
+            builder.word(true);
+        }
+        if line_regexp {
+            builder.whole_line(true);
+        }
+        Arc::new(
+            builder
+                .build_many(matcher_patterns)
+                .or_else(|e| {
+                    if matches!(e.kind(), grep_regex::ErrorKind::NotAllowed(lit) if lit == "\r") {
+                        builder
+                            .crlf(false)
+                            .line_terminator(Some(b'\n'))
+                            .build_many(matcher_patterns)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(|e| {
+                    (
+                        2,
+                        invalid_pattern_message(
+                            &format!("{cmd_name}: invalid pattern"),
+                            &e,
+                            fixed_strings,
+                        ),
+                    )
+                })?,
+        )
+    };
+    let matcher = matcher.as_ref();
 
     let explicit_grep_enc = match encoding_mode {
         EncodingMode::Explicit(enc) => to_grep_encoding(enc),
@@ -3218,7 +3311,7 @@ pub(super) fn run_search_sync(
                 let as_read = super::text_ops::stands_alone(lines, text_mode)
                     && fallback_enc.is_none_or(|page| page.is_ascii_compatible() && data.is_ascii());
                 let end = wanted.filter(|_| as_read).and_then(|wanted| {
-                    end_of_nth_match(&matcher, lines, invert_match, wanted)
+                    end_of_nth_match(matcher, lines, invert_match, wanted)
                 });
                 end.is_some_and(|end| {
                     let after = &lines[end as usize..];
@@ -3249,7 +3342,7 @@ pub(super) fn run_search_sync(
             explicit_grep_enc.clone()
         };
         let mut searcher = build_searcher(
-            &matcher,
+            matcher,
             bin_det,
             invert_match,
             before_ctx,
@@ -3263,7 +3356,7 @@ pub(super) fn run_search_sync(
         let show_label = force_heading.unwrap_or(!path_args.is_empty());
         let (match_count, mut out, binary_offset) = search_slice_matches(
             &mut searcher,
-            &matcher,
+            matcher,
             &buf,
             invert_match,
             only_matching,
@@ -3278,7 +3371,7 @@ pub(super) fn run_search_sync(
         // After the last line that `grep -m` wanted, the input belongs to the next command.
         if let (Some(max), Some((Ok(file), start))) = (max_count, rewind) {
             if !is_rg && !use_fb && !quiet && !files_with_matches {
-                if let Some(used) = end_of_nth_match(&matcher, &buf, invert_match, max) {
+                if let Some(used) = end_of_nth_match(matcher, &buf, invert_match, max) {
                     let _ = (&file).seek(io::SeekFrom::Start(start + used));
                 }
             }
@@ -3395,7 +3488,7 @@ pub(super) fn run_search_sync(
                 BinaryDetection::quit(b'\x00')
             };
             let walk_searcher = build_searcher(
-                &matcher,
+                matcher,
                 walk_bin_det.clone(),
                 invert_match,
                 before_ctx,
@@ -3407,7 +3500,7 @@ pub(super) fn run_search_sync(
             );
             let explicit_searcher = if !text_mode && !explicit_files.is_empty() {
                 Some(build_searcher(
-                    &matcher,
+                    matcher,
                     BinaryDetection::convert(b'\x00'),
                     invert_match,
                     before_ctx,
@@ -3423,7 +3516,7 @@ pub(super) fn run_search_sync(
             let fallback_walk_searcher = if encoding_mode == EncodingMode::Auto {
                 fallback_enc.and_then(to_grep_encoding).map(|ge| {
                     build_searcher(
-                        &matcher,
+                        matcher,
                         walk_bin_det,
                         invert_match,
                         before_ctx,
@@ -3463,7 +3556,7 @@ pub(super) fn run_search_sync(
                 preloaded,
                 is_explicit,
                 entry.watched,
-                &matcher,
+                matcher,
                 active_searcher,
                 ws.fallback_walk_searcher.as_mut(),
                 invert_match,
