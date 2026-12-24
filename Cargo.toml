@@ -1,11 +1,11 @@
 [package]
 name = "fastsh"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 description = "Fast native Windows 10/11 command runner, web distiller, and MCP server"
-repository = "https://github.com/QwinkleTee/fastsh"
+repository = "https://github.com/HumanDotPy/fastsh"
 readme = "README.md"
 keywords = ["windows", "mcp", "shell", "cli", "ai"]
 categories = ["command-line-utilities", "development-tools"]

@@ -39,6 +39,43 @@ jobs:
           targets: ${{ matrix.target }}
           components: clippy
 
+      - name: Install pinned Blood v0.0.22 & build fastsh_blood.dll (x86_64)
+        if: matrix.arch == 'amd64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bloodUrl = 'https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip'
+          $expectedSha = '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'blood-0.0.22-windows-x86_64.zip'
+          $bloodRoot = Join-Path $env:RUNNER_TEMP 'blood-0.0.22'
+          Invoke-WebRequest -Uri $bloodUrl -OutFile $zipPath -TimeoutSec 180
+          $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Blood v0.0.22 SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $bloodRoot -Force
+          $bloodExe = Get-ChildItem -LiteralPath $bloodRoot -Recurse -Filter 'blood.exe' | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found inside $bloodRoot" }
+          $bloodBin = $bloodExe.DirectoryName
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          $env:PATH = "$llvmBin;$bloodBin;$env:PATH"
+
+          Push-Location blood_accel
+          try {
+            blood --version
+            blood pkg fetch; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood lint lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood build fastsh_blood --release --emit cdylib -o fastsh_blood.dll
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
       - name: Run unit & integration tests
         run: cargo test --locked
 
@@ -48,19 +85,40 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package release asset, THIRD_PARTY_LICENSES & SHA256SUMS
+      - name: Package release assets, THIRD_PARTY_LICENSES & SHA256SUMS
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
           $asset = '${{ matrix.asset }}'
           $target = '${{ matrix.target }}'
+          $arch = '${{ matrix.arch }}'
           Copy-Item target\release\fastsh.exe "dist\$asset"
 
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          $hash = (Get-FileHash "dist\$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $shaPath = Join-Path (Get-Location).Path "dist\SHA256SUMS-${{ matrix.arch }}.txt"
-          [System.IO.File]::WriteAllText($shaPath, "$hash  $asset`n", $utf8NoBom)
+          $shaEntries = New-Object System.Collections.Generic.List[string]
+          $exeHash = (Get-FileHash "dist\$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaEntries.Add("$exeHash  $asset")
+
+          if ($arch -eq 'amd64') {
+            $bloodAsset = 'fastsh_blood-windows-x86_64.dll'
+            Copy-Item blood_accel\fastsh_blood.dll "dist\$bloodAsset"
+            $bloodHash = (Get-FileHash "dist\$bloodAsset" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $shaEntries.Add("$bloodHash  $bloodAsset")
+
+            $bundleDir = Join-Path $env:RUNNER_TEMP 'fastsh-bundle-x86_64'
+            if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
+            New-Item -ItemType Directory -Force $bundleDir | Out-Null
+            Copy-Item target\release\fastsh.exe (Join-Path $bundleDir 'fastsh.exe')
+            Copy-Item blood_accel\fastsh_blood.dll (Join-Path $bundleDir 'fastsh_blood.dll')
+            $zipAsset = 'fastsh-windows-x86_64.zip'
+            Compress-Archive -Path (Join-Path $bundleDir '*') -DestinationPath "dist\$zipAsset" -Force
+            $zipHash = (Get-FileHash "dist\$zipAsset" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $shaEntries.Add("$zipHash  $zipAsset")
+          }
+
+          $shaPath = Join-Path (Get-Location).Path "dist\SHA256SUMS-$arch.txt"
+          [System.IO.File]::WriteAllText($shaPath, (($shaEntries -join "`n") + "`n"), $utf8NoBom)
           Get-Content $shaPath
 
           $meta = cargo metadata --filter-platform $target --format-version 1 --locked | ConvertFrom-Json
@@ -71,10 +129,13 @@ jobs:
             $repo = if ($p.repository) { " - $($p.repository)" } else { "" }
             $licLines += "$($p.name) $($p.version) | $lic$repo"
           }
-          $licPath = Join-Path (Get-Location).Path "dist\THIRD_PARTY_LICENSES-${{ matrix.arch }}.txt"
+          if ($arch -eq 'amd64') {
+            $licLines += "blood 0.0.22 (runtime & pkg/git, pkg/walk, pkg/diff) | Apache-2.0 OR MIT - https://github.com/anomalyco/blood"
+          }
+          $licPath = Join-Path (Get-Location).Path "dist\THIRD_PARTY_LICENSES-$arch.txt"
           [System.IO.File]::WriteAllText($licPath, (($licLines -join "`n") + "`n"), $utf8NoBom)
 
-      - name: Verify release binary, SHA256SUMS, tag & live MCP
+      - name: Verify release binary, Blood accelerator, SHA256SUMS, tag & live MCP
         shell: pwsh
         env:
           GITHUB_REF: ${{ github.ref }}
@@ -89,6 +150,9 @@ jobs:
             '-ShaSumsPath', 'dist\SHA256SUMS-${{ matrix.arch }}.txt',
             '-ExpectedArch', '${{ matrix.arch }}'
           )
+          if ('${{ matrix.arch }}' -eq 'amd64') {
+            $argsList += '-ExpectBlood'
+          }
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $argsList += @('-CheckTag', $env:GITHUB_REF_NAME)
           }
@@ -101,9 +165,11 @@ jobs:
           name: fastsh-windows-${{ matrix.arch }}
           path: |
             dist/${{ matrix.asset }}
+            dist/fastsh_blood-windows-x86_64.dll
+            dist/fastsh-windows-x86_64.zip
             dist/SHA256SUMS-${{ matrix.arch }}.txt
             dist/THIRD_PARTY_LICENSES-${{ matrix.arch }}.txt
-          if-no-files-found: error
+          if-no-files-found: ignore
 
   release:
     name: Publish GitHub Release
@@ -124,11 +190,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test -f dist/fastsh-windows-x86_64.exe
+          test -f dist/fastsh_blood-windows-x86_64.dll
+          test -f dist/fastsh-windows-x86_64.zip
+          test -f dist/fastsh-windows-arm64.exe
           cat dist/SHA256SUMS-amd64.txt dist/SHA256SUMS-arm64.txt | sort -k2 > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
           {
-            echo "Third-Party Crate Licenses bundled in fastsh (Windows x86_64 & ARM64 MSVC)"
-            echo "=========================================================================="
+            echo "Third-Party Licenses bundled in fastsh (Windows x86_64 + Blood v0.0.22 & ARM64 MSVC)"
+            echo "===================================================================================="
             echo ""
             cat dist/THIRD_PARTY_LICENSES-amd64.txt dist/THIRD_PARTY_LICENSES-arm64.txt | LC_ALL=C sort -u
           } > dist/THIRD_PARTY_LICENSES.txt
@@ -139,6 +209,8 @@ jobs:
         with:
           files: |
             dist/fastsh-windows-x86_64.exe
+            dist/fastsh_blood-windows-x86_64.dll
+            dist/fastsh-windows-x86_64.zip
             dist/fastsh-windows-arm64.exe
             dist/SHA256SUMS.txt
             dist/THIRD_PARTY_LICENSES.txt
@@ -146,7 +218,8 @@ jobs:
           body: |
             ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64` & `ARM64`)
 
-            Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum before running, or build locally from source with `cargo build --release --locked`.
+            **Windows `x86_64` (Intel/AMD — includes embedded Blood `v0.0.22` native accelerator out of the box):**
+            Download **`fastsh-windows-x86_64.exe`** (single-file installer that automatically installs both `fastsh.exe` and `fastsh_blood.dll` to `%LOCALAPPDATA%\fastsh\`) or **`fastsh-windows-x86_64.zip`** (turnkey zip with both binaries). Prebuilt binaries compile directly on GitHub Actions (`+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt once.
 
             ```powershell
             # 1. Verify SHA-256 against SHA256SUMS.txt (replace x86_64 with arm64 on Snapdragon/ARM64)
@@ -155,6 +228,12 @@ jobs:
             # 2. Preview detected AI agents without editing anything
             .\fastsh-windows-x86_64.exe install --dry-run
 
-            # 3. Install to %LOCALAPPDATA%\fastsh\fastsh.exe and wire MCP configs (.fastsh.bak backups)
+            # 3. Install fastsh.exe + fastsh_blood.dll to %LOCALAPPDATA%\fastsh\ and wire MCP configs (.fastsh.bak backups)
             .\fastsh-windows-x86_64.exe install --with-rules
+
+            # 4. Confirm the Blood v0.0.22 native accelerator is active (look for: Blood: active (ABI 30002, ...))
+            & "$env:LOCALAPPDATA\fastsh\fastsh.exe" doctor
             ```
+
+            - **Self-updates:** `fastsh update` and `./scripts/update-fork.ps1` verify SHA-256 and update both `fastsh.exe` and `fastsh_blood.dll` atomically from `HumanDotPy/fastsh`.
+            - **Escape hatches:** set `FASTSH_NO_BLOOD=1` to disable the Blood accelerator, or `FASTSH_NO_GIT_CACHE=1` to bypass Git result caching while keeping fresh Blood execution.

@@ -22,9 +22,10 @@ use serde::Deserialize;
 
 use crate::{hash_ops, web};
 
-const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/QwinkleTee/fastsh/releases/latest";
+const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/HumanDotPy/fastsh/releases/latest";
 const MAX_METADATA_BYTES: usize = 512 * 1024;
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BLOOD_DLL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const UPDATE_TIMEOUT_SECS: u64 = 60;
 
@@ -53,6 +54,14 @@ fn current_asset_name() -> Result<&'static str, String> {
             "unsupported CPU architecture '{}' for prebuilt Windows release assets",
             std::env::consts::ARCH
         ))
+    }
+}
+
+fn current_blood_asset_name() -> Option<&'static str> {
+    if cfg!(target_arch = "x86_64") {
+        Some("fastsh_blood-windows-x86_64.dll")
+    } else {
+        None
     }
 }
 
@@ -411,7 +420,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
 
     if check_only {
         let link = if release.html_url.is_empty() {
-            format!("https://github.com/QwinkleTee/fastsh/releases/tag/{}", release.tag_name)
+            format!("https://github.com/HumanDotPy/fastsh/releases/tag/{}", release.tag_name)
         } else {
             release.html_url
         };
@@ -475,11 +484,101 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         ));
     }
 
+    // If this release also ships the matching Blood native accelerator DLL, download and verify
+    // its SHA-256 BEFORE swapping either binary so updates stay consistent and verified.
+    let staged_blood: Option<(PathBuf, String)> = if let Some(blood_asset_name) =
+        current_blood_asset_name()
+    {
+        if let Some(blood_asset) = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(blood_asset_name))
+        {
+            let expected_blood_sha = match parse_sha256_for_asset(&sums_text, blood_asset_name) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_exe);
+                    return Err(e);
+                }
+            };
+            let target_dll = exe_path.with_file_name("fastsh_blood.dll");
+            let tmp_dll = target_dll.with_file_name(format!(
+                "fastsh_blood.dll.tmp.{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&tmp_dll);
+            let blood_resp = match pinned_get(
+                &blood_asset.browser_download_url,
+                "application/octet-stream",
+                false,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_exe);
+                    return Err(e);
+                }
+            };
+            if let Err(e) =
+                stream_download_to_file(blood_resp, &tmp_dll, MAX_BLOOD_DLL_BYTES).await
+            {
+                let _ = fs::remove_file(&tmp_exe);
+                return Err(e);
+            }
+            let actual_blood_sha = match hash_ops::sha256_file(&tmp_dll) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_dll);
+                    let _ = fs::remove_file(&tmp_exe);
+                    return Err(format!("failed to hash downloaded Blood DLL: {e}"));
+                }
+            };
+            if !actual_blood_sha.eq_ignore_ascii_case(&expected_blood_sha) {
+                let _ = fs::remove_file(&tmp_dll);
+                let _ = fs::remove_file(&tmp_exe);
+                return Err(format!(
+                    "SHA-256 verification failed for {blood_asset_name} (expected {expected_blood_sha}, got {actual_blood_sha}) — aborted without modifying {}",
+                    exe_path.display()
+                ));
+            }
+            Some((tmp_dll, actual_blood_sha))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if let Err(e) = replace_exe_atomic(&tmp_exe, &exe_path) {
         let _ = fs::remove_file(&tmp_exe);
+        if let Some((ref tmp_dll, _)) = staged_blood {
+            let _ = fs::remove_file(tmp_dll);
+        }
         return Err(e);
     }
     cleanup_stale_exe_artifacts(&exe_path);
+
+    let mut blood_line = String::new();
+    if let Some((tmp_dll, blood_sha)) = staged_blood {
+        let target_dll = exe_path.with_file_name("fastsh_blood.dll");
+        match crate::install::install_blood_dll_from_file(&tmp_dll, &exe_path) {
+            Ok(_) => {
+                let _ = fs::remove_file(&tmp_dll);
+                blood_line = format!(
+                    "Blood DLL: {} (SHA-256 verified: {blood_sha})\n",
+                    target_dll.display()
+                );
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_dll);
+                blood_line = format!(
+                    "Warning: updated fastsh.exe, but failed to update {}: {e}\n",
+                    target_dll.display()
+                );
+            }
+        }
+    }
     // The program was replaced without running `install`, so fix configs that older versions wrote.
     let repairs: String = crate::install::repair_known_bad_configs()
         .into_iter()
@@ -487,7 +586,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         .collect();
 
     Ok(format!(
-        "Updated fastsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n{repairs}",
+        "Updated fastsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\n{blood_line}Note: restart any running MCP clients/sessions to load the updated binary.\n{repairs}",
         exe_path.display()
     ))
 }
@@ -508,22 +607,35 @@ mod tests {
             &Url::parse("https://release-assets.githubusercontent.com/fastsh.exe").unwrap()
         ));
         assert!(!is_pinned_github_url(
-            &Url::parse("http://api.github.com/repos/QwinkleTee/fastsh/releases/latest").unwrap()
+            &Url::parse("http://api.github.com/repos/HumanDotPy/fastsh/releases/latest").unwrap()
         ));
         assert!(!is_pinned_github_url(
             &Url::parse("https://evil.example.com/fastsh.exe").unwrap()
         ));
 
         let sha_good = "a".repeat(64);
+        let sha_dll = "c".repeat(64);
         let sums = format!(
-            "{sha_good}  fastsh-windows-x86_64.exe\n{}  fastsh-windows-arm64.exe\n",
+            "{sha_good}  fastsh-windows-x86_64.exe\n{sha_dll}  fastsh_blood-windows-x86_64.dll\n{}  fastsh-windows-arm64.exe\n",
             "b".repeat(64)
         );
         assert_eq!(
             parse_sha256_for_asset(&sums, "fastsh-windows-x86_64.exe").unwrap(),
             sha_good
         );
+        assert_eq!(
+            parse_sha256_for_asset(&sums, "fastsh_blood-windows-x86_64.dll").unwrap(),
+            sha_dll
+        );
         assert!(parse_sha256_for_asset(&sums, "missing.exe").is_err());
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(
+                current_blood_asset_name(),
+                Some("fastsh_blood-windows-x86_64.dll")
+            );
+        } else {
+            assert_eq!(current_blood_asset_name(), None);
+        }
 
         assert!(check_updatable_exe_path(Path::new(r"C:\repo\target\release\fastsh.exe")).is_err());
         assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\scoop\apps\fastsh\fastsh.exe")).is_err());

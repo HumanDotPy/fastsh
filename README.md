@@ -1,16 +1,20 @@
 # fastsh
 
-This Windows fork tracks [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh). Build it with `cargo build --release --locked` and run `target\release\fastsh.exe mcp`. The upstream downloads and `fastsh update` still point to the original project and can replace this build.
+This Windows edition (`HumanDotPy/fastsh`, diverged from [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh)) ships with an embedded **Blood `v0.0.22` native SIMD accelerator** (`blood_accel/` → `fastsh_blood.dll`) for Windows `x86_64` — accelerating read-only Git queries (`status`, `diff`, `ls-files`, `rev-parse`, `log --oneline`), multi-root `rg`/`find`, and streaming AVX2 `jq` by **up to `22×` warm (`4.7×` pure fresh with zero caching)** over stock `v2.3.0`, with 100% byte-for-byte parity and fail-closed fallbacks.
 
-See [Windows measurements](docs/windows-benchmark.md) for the local comparison with PowerShell and the original release.
+- **Single-command turnkey install (Windows `x86_64`):** Download `fastsh-windows-x86_64.exe` (or `fastsh-windows-x86_64.zip`) from [GitHub Releases](../../releases) and run `.\fastsh-windows-x86_64.exe install --with-rules`. `fastsh install` automatically installs **both** `fastsh.exe` and `fastsh_blood.dll` to `%LOCALAPPDATA%\fastsh\` — zero Blood/LLVM runtime dependencies required. Run `fastsh doctor` to verify `Blood: active (ABI 30002, ...)`.
+- **Self-updates:** `fastsh update [--check]` and `./scripts/update-fork.ps1` track `HumanDotPy/fastsh` releases, verify SHA-256 checksums, and atomically update both `fastsh.exe` and `fastsh_blood.dll` (with rollback).
+- **Kill-switches:** Set `FASTSH_NO_BLOOD=1` to disable the Blood accelerator, or `FASTSH_NO_GIT_CACHE=1` to bypass Git result caching while keeping fresh Blood execution. See [`blood_accel/README.md`](blood_accel/README.md) to rebuild `fastsh_blood.dll` from source.
+
+See [Windows measurements](docs/windows-benchmark.md) for the earlier comparison with PowerShell and the original release.
 
 ---
 
-### Fork updates on Windows x64
+### Automatic updates on Windows x64
 
-Use PowerShell 7.2+ with the installed copy at `%LOCALAPPDATA%\fastsh\fastsh.exe`. Run `./scripts/update-fork.ps1` manually or schedule it as a regular user. Keep `verify-release.ps1` alongside the updater. Use `-Rollback` to restore the last backup and hold that release until a newer version is available.
+Use PowerShell 7.2+ with the installed copy at `%LOCALAPPDATA%\fastsh\fastsh.exe`. Run `./scripts/update-fork.ps1` manually or schedule it as a regular user (or run `fastsh update`). Keep `verify-release.ps1` alongside `update-fork.ps1`. Use `./scripts/update-fork.ps1 -Rollback` to restore both the previous `fastsh.exe` and `fastsh_blood.dll` and hold that release until a newer version is available.
 
-The updater accepts newer stable `vX.Y.Z` releases from `HumanDotPy/fastsh`. It checks GitHub asset digests and the release checksum, then runs the release verifier before and after replacement. A failed activation restores the previous file. Interrupted updates recover on the next check. Existing MCP processes keep their running image until they reconnect. The log is at `%LOCALAPPDATA%\fastsh\update.log`.
+The updater accepts newer stable `vX.Y.Z` releases from `HumanDotPy/fastsh`. It checks GitHub asset digests and `SHA256SUMS.txt` for both `fastsh-windows-x86_64.exe` and `fastsh_blood-windows-x86_64.dll`, then runs the release verifier (including live `Blood: active` checks) before and after replacement. A failed activation restores the previous files. Existing MCP processes keep their running image until they reconnect. The log is at `%LOCALAPPDATA%\fastsh\update.log`.
 
 ## Why AI Agents Are Slow on Windows
 
@@ -95,7 +99,7 @@ Built-in `grep` uses basic-regexp operator escaping. Use `\(...\)` for groups in
 
 ## 5-Second Install (Previewable & Reversible)
 
-Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
+Download `fastsh-windows-x86_64.exe` (Intel/AMD — includes embedded `fastsh_blood.dll`), `fastsh-windows-x86_64.zip` (turnkey bundle), or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
 
 ```powershell
 Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
@@ -103,7 +107,7 @@ Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
 .\fastsh-windows-x86_64.exe install --with-rules
 ```
 
-Restart your agent (or reload MCP servers), then run `fastsh doctor` to benchmark your own PC in 1 second.
+Restart your agent (or reload MCP servers), then run `& "$env:LOCALAPPDATA\fastsh\fastsh.exe" doctor` to benchmark your PC in 1 second and confirm `Blood: active (ABI 30002, ...)`.
 
 - **Works with 24 AI clients:** Antigravity, Claude Code, Claude Desktop, Cursor, Devin, Windsurf, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Muse, Oh-My-Pi, Pi, OpenClaw, MiniMax Code, Kimi Code, Copilot CLI, CodeBuddy (incl. WorkBuddy Code), Qoder CLI, Strata, AtomCode, and Crush (saves `.fastsh.bak` backups, preserves JSONC comments, leaves existing MCP servers untouched, resolves physical paths across MSIX virtualization, discovers all DSH profiles including `desktop`/`web`/`tui`/`headless` or targets one via `DSH_PROFILE` / `--profile <name>`, and adds a Windows Start Menu shortcut; pass `--only <id,...>` to configure a subset).
 - **Enforced by default (`--with-rules`):** Writes task-based usage and output-budget rules for Antigravity (`always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Oh-My-Pi, Pi, OpenClaw, MiniMax Code, Kimi Code, Copilot CLI, CodeBuddy (incl. WorkBuddy Code), Qoder CLI, Strata, AtomCode, and Crush — plus lightweight `PreToolUse` enforcement hooks/guards for Antigravity, Claude Code (`Bash|PowerShell`), ZCode, DSH, OpenCode (`shell`/`bash`), Oh-My-Pi, Pi, Strata, and AtomCode (`bash`) — gated strictly on `fastsh` MCP being detected and configured for that host (`--no-hooks` installs rules without hooks or `# allow-shell` guidance; add `# allow-shell` or set `FASTSH_DISABLE_HOOK=1` to bypass active hooks).

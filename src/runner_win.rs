@@ -3264,10 +3264,11 @@ fn unwrap_known_windows_shim(resolved: PathBuf) -> PathBuf {
         return resolved;
     };
 
-    // 1. Git for Windows `<GitRoot>\cmd\git.exe` (~44 KB wrapper) -> real `ucrt64\bin\git.exe` (etc.).
+    // 1. Git for Windows `<GitRoot>\cmd\git.exe` or `<GitRoot>\bin\git.exe` (~44 KB wrapper)
+    //    -> real `ucrt64\bin\git.exe` / `mingw64\bin\git.exe` / `clangarm64\bin\git.exe` / `mingw32\bin\git.exe`.
     if meta.len() <= MAX_GIT_WRAPPER_BYTES
         && file_name.eq_ignore_ascii_case("git.exe")
-        && parent_name.eq_ignore_ascii_case("cmd")
+        && (parent_name.eq_ignore_ascii_case("cmd") || parent_name.eq_ignore_ascii_case("bin"))
     {
         for sub in [
             r"ucrt64\bin\git.exe",
@@ -5841,15 +5842,17 @@ mod tests {
         let base = std::env::temp_dir().join(format!("fastsh_shim_unwrap_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let git_cmd = base.join(r"Git\cmd\git.exe");
+        let git_bin = base.join(r"Git\bin\git.exe");
         let git_real = base.join(r"Git\ucrt64\bin\git.exe");
         let custom_git = base.join(r"Custom\git.exe");
         let choco_rg = base.join(r"chocolatey\bin\rg.exe");
         let real_rg = base.join(r"chocolatey\lib\ripgrep\tools\ripgrep-14\rg.exe");
 
-        for p in [&git_cmd, &git_real, &custom_git, &choco_rg, &real_rg] {
+        for p in [&git_cmd, &git_bin, &git_real, &custom_git, &choco_rg, &real_rg] {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         }
         std::fs::write(&git_cmd, vec![0u8; 44_000]).unwrap();
+        std::fs::write(&git_bin, vec![0u8; 44_000]).unwrap();
         std::fs::write(&git_real, vec![0u8; 400_000]).unwrap();
         std::fs::write(&custom_git, vec![0u8; 50_000]).unwrap();
         std::fs::write(&choco_rg, vec![0u8; 393_000]).unwrap();
@@ -5865,9 +5868,16 @@ mod tests {
         );
         env.insert(OsString::from("PATHEXT"), OsString::from(".EXE"));
 
-        // Bare PATH lookup unwraps both Git wrapper and Chocolatey rg shim.
+        // Bare PATH lookup unwraps both Git cmd/bin wrappers and Chocolatey rg shim.
         assert_eq!(resolve_executable(OsStr::new("git"), &cwd, &env).unwrap(), git_real);
         assert_eq!(resolve_executable(OsStr::new("rg"), &cwd, &env).unwrap(), real_rg);
+
+        let mut env_bin = env.clone();
+        env_bin.insert(
+            OsString::from("PATH"),
+            std::env::join_paths([git_bin.parent().unwrap()]).unwrap(),
+        );
+        assert_eq!(resolve_executable(OsStr::new("git"), &cwd, &env_bin).unwrap(), git_real);
 
         // Explicit path invocation is never unwrapped.
         assert_eq!(

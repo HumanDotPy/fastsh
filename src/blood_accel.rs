@@ -28,7 +28,44 @@ use crate::git_pool::GitRepoDirs;
 use crate::runner_win::{fast_stat_path, to_wide_null};
 use crate::workspace_cache::{self, DirWatcher};
 
-const EXPECTED_ABI_VERSION: u32 = 30002;
+pub(crate) const EXPECTED_ABI_VERSION: u32 = 30002;
+
+/// Embedded `fastsh_blood.dll` payload (compiled in by `build.rs` on x86_64 builds when
+/// `blood_accel/fastsh_blood.dll` is present) so `fastsh install` materializes the accelerator
+/// automatically from a single standalone `.exe`.
+pub(crate) fn embedded_dll_bytes() -> Option<&'static [u8]> {
+    #[cfg(fastsh_embedded_blood)]
+    {
+        Some(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/embedded_fastsh_blood.dll"
+        )))
+    }
+    #[cfg(not(fastsh_embedded_blood))]
+    {
+        None
+    }
+}
+
+/// Returns true if this host CPU supports the ISA required by `fastsh_blood.dll` (x86_64 AVX2).
+pub(crate) fn cpu_supports_blood() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BloodStatus {
+    Active { abi: u32, path: PathBuf },
+    DisabledByEnv,
+    UnsupportedCpu,
+    NotFound { has_embedded: bool },
+}
 const INITIAL_BUF_BYTES: usize = 64 * 1024;
 const MAX_BLOOD_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 64;
@@ -138,6 +175,7 @@ fn candidate_dll_paths() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             out.push(dir.join("fastsh_blood.dll"));
+            out.push(dir.join("fastsh_blood-windows-x86_64.dll"));
             // Dev / cargo test layout (target/debug/build/fastsh/<hash>/out -> repo_root/blood_accel)
             let mut ancestor = dir;
             for _ in 0..8 {
@@ -174,7 +212,7 @@ unsafe fn load_sym<T: Copy>(module: *mut c_void, name: &'static [u8]) -> Option<
 }
 
 fn load_blood_lib() -> Option<BloodLib> {
-    if env_truthy_global("FASTSH_NO_BLOOD") {
+    if env_truthy_global("FASTSH_NO_BLOOD") || !cpu_supports_blood() {
         return None;
     }
     for path in candidate_dll_paths() {
@@ -289,6 +327,25 @@ fn is_cache_disabled(env: &HashMap<OsString, OsString>) -> bool {
 pub(crate) fn status_info() -> Option<(u32, &'static Path)> {
     let lib = global_lib()?;
     Some((lib.abi_version, lib.dll_path.as_path()))
+}
+
+/// Returns structured diagnostic status for `fastsh doctor`.
+pub(crate) fn status_detail() -> BloodStatus {
+    if env_truthy_global("FASTSH_NO_BLOOD") {
+        return BloodStatus::DisabledByEnv;
+    }
+    if !cpu_supports_blood() {
+        return BloodStatus::UnsupportedCpu;
+    }
+    match global_lib() {
+        Some(lib) => BloodStatus::Active {
+            abi: lib.abi_version,
+            path: lib.dll_path.clone(),
+        },
+        None => BloodStatus::NotFound {
+            has_embedded: embedded_dll_bytes().is_some(),
+        },
+    }
 }
 
 fn ensure_thread_attached(lib: &BloodLib) -> bool {
@@ -1077,6 +1134,8 @@ mod tests {
         run_git(&base, &["init", "-q"]);
         run_git(&base, &["config", "user.name", "BloodParity"]);
         run_git(&base, &["config", "user.email", "blood@test.local"]);
+        run_git(&base, &["config", "core.autocrlf", "false"]);
+        run_git(&base, &["config", "core.excludesfile", ""]);
         std::fs::write(base.join(".gitignore"), b"*.tmp\nignored_dir/\n").unwrap();
         std::fs::write(base.join("alpha.txt"), b"line1\nline2\nline3\n").unwrap();
         std::fs::write(base.join("sub").join("beta.rs"), b"fn a() {}\n").unwrap();
@@ -1105,7 +1164,12 @@ mod tests {
                 4 * 1024 * 1024,
                 None,
             )
-            .unwrap_or_else(|| panic!("expected blood/pool hit for git {:?}", args));
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected blood/pool hit for git {:?} (git={:?}, dir={:?})",
+                    args, git, dir
+                )
+            });
             assert_eq!(
                 res.stdout,
                 expected,

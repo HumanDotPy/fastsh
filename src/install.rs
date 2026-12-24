@@ -2736,6 +2736,9 @@ pub fn run_install_request(
                         ));
                     }
                 }
+                if let Some(blood_note) = install_blood_dll(source_exe, &appdata_exe, dry_run)? {
+                    out.push_str(&blood_note);
+                }
                 (appdata_exe.clone(), None)
             }
         }
@@ -3685,12 +3688,143 @@ pub(crate) fn swap_binary(tmp_exe: &Path, target_exe: &Path) -> Result<Option<Pa
     Err(format!("failed to install {}: {e}; {outcome}", target_exe.display()))
 }
 
-/// `fastsh.exe.<kind>.<digits>` next to `target_exe`, not in use yet. Only all-digit suffixes are
+/// Installs `fastsh_blood.dll` next to `target_exe` when either a sibling DLL sits alongside
+/// `source_exe` or this binary carries an embedded Blood accelerator payload (`build.rs`).
+/// Skips redundant copies when the installed DLL already matches SHA-256.
+fn install_blood_dll(
+    source_exe: &Path,
+    target_exe: &Path,
+    dry_run: bool,
+) -> Result<Option<String>, String> {
+    if !crate::blood_accel::cpu_supports_blood() {
+        return Ok(None);
+    }
+    let target_dll = target_exe.with_file_name("fastsh_blood.dll");
+    let sibling_src = source_exe.parent().and_then(|dir| {
+        ["fastsh_blood.dll", "fastsh_blood-windows-x86_64.dll"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|p| p.is_file())
+    });
+
+    enum BloodSource<'a> {
+        File(PathBuf),
+        Embedded(&'a [u8]),
+    }
+
+    let source = if let Some(src_path) = sibling_src {
+        if same_file_path(&src_path, &target_dll) {
+            return Ok(Some(format!(
+                "Blood:  {} (already installed here, ABI {})\n",
+                target_dll.display(),
+                crate::blood_accel::EXPECTED_ABI_VERSION
+            )));
+        }
+        BloodSource::File(src_path)
+    } else if let Some(bytes) = crate::blood_accel::embedded_dll_bytes() {
+        BloodSource::Embedded(bytes)
+    } else {
+        return Ok(None);
+    };
+
+    let desired_hash = match &source {
+        BloodSource::File(p) => crate::hash_ops::sha256_file(p).ok(),
+        BloodSource::Embedded(bytes) => crate::hash_ops::sha256_bytes(bytes).ok(),
+    };
+    if let Some(ref want) = desired_hash {
+        if target_dll.is_file() {
+            if let Ok(have) = crate::hash_ops::sha256_file(&target_dll) {
+                if have.eq_ignore_ascii_case(want) {
+                    return Ok(Some(format!(
+                        "Blood:  {} (already up to date, ABI {})\n",
+                        target_dll.display(),
+                        crate::blood_accel::EXPECTED_ABI_VERSION
+                    )));
+                }
+            }
+        }
+    }
+
+    let abi = crate::blood_accel::EXPECTED_ABI_VERSION;
+    if dry_run {
+        let src_desc = match &source {
+            BloodSource::File(p) => format!("{} -> ", p.display()),
+            BloodSource::Embedded(_) => "embedded Blood v0.0.22 -> ".to_string(),
+        };
+        return Ok(Some(format!(
+            "Blood:  would install {src_desc}{} (ABI {abi})\n",
+            target_dll.display()
+        )));
+    }
+
+    let retained_old = match source {
+        BloodSource::File(src_path) => install_blood_dll_from_file(&src_path, target_exe)?,
+        BloodSource::Embedded(bytes) => install_blood_dll_from_bytes(bytes, target_exe)?,
+    };
+    let mut msg = format!(
+        "Blood:  installed -> {} (Blood v0.0.22 native accelerator, ABI {abi})\n",
+        target_dll.display()
+    );
+    if let Some(old_path) = retained_old {
+        msg.push_str(&format!(
+            "Note: locked previous Blood DLL retained as {} (reload MCP servers; the next install/update cleans it up)\n",
+            old_path.display()
+        ));
+    }
+    Ok(Some(msg))
+}
+
+/// Atomically installs a verified `fastsh_blood.dll` from disk next to `target_exe`.
+pub(crate) fn install_blood_dll_from_file(
+    src_dll: &Path,
+    target_exe: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let target_dll = target_exe.with_file_name("fastsh_blood.dll");
+    if let Some(parent) = target_dll.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let _lock = lock_binary_dir(target_exe)?;
+    let tmp_dll = unused_exe_sibling(&target_dll, "tmp");
+    if let Err(e) = fs::copy(src_dll, &tmp_dll) {
+        let _ = fs::remove_file(&tmp_dll);
+        return Err(format!("failed to copy to {}: {e}", tmp_dll.display()));
+    }
+    let old_dll = swap_binary(&tmp_dll, &target_dll)?;
+    crate::update::cleanup_stale_exe_artifacts(&target_dll);
+    Ok(old_dll.filter(|old| old.exists()))
+}
+
+fn install_blood_dll_from_bytes(
+    bytes: &[u8],
+    target_exe: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let target_dll = target_exe.with_file_name("fastsh_blood.dll");
+    if let Some(parent) = target_dll.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let _lock = lock_binary_dir(target_exe)?;
+    let tmp_dll = unused_exe_sibling(&target_dll, "tmp");
+    if let Err(e) = fs::write(&tmp_dll, bytes) {
+        let _ = fs::remove_file(&tmp_dll);
+        return Err(format!("failed to write {}: {e}", tmp_dll.display()));
+    }
+    let old_dll = swap_binary(&tmp_dll, &target_dll)?;
+    crate::update::cleanup_stale_exe_artifacts(&target_dll);
+    Ok(old_dll.filter(|old| old.exists()))
+}
+
+/// `<file>.<kind>.<digits>` next to `target`, not in use yet. Only all-digit suffixes are
 /// swept by [`crate::update::cleanup_stale_exe_artifacts`].
-fn unused_exe_sibling(target_exe: &Path, kind: &str) -> PathBuf {
+fn unused_exe_sibling(target: &Path, kind: &str) -> PathBuf {
     let pid = u64::from(std::process::id());
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("fastsh.exe");
     (0u64..)
-        .map(|n| target_exe.with_extension(format!("exe.{kind}.{}", pid + (n << 32))))
+        .map(|n| target.with_file_name(format!("{base_name}.{kind}.{}", pid + (n << 32))))
         .find(|path| !path.exists() || fs::remove_file(path).is_ok())
         .expect("an unused file name exists")
 }
@@ -12070,6 +12204,63 @@ console.log("GUARD_TRUTH_TABLE_OK");
             json!({"command":r"D:\mine\fastsh.exe","args":["mcp","--root","C:/r"]})
         );
         assert!(repair_known_bad_configs_in(&homes).is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_blood_dll_copies_sibling_skips_identical_and_swaps_atomically() {
+        if !crate::blood_accel::cpu_supports_blood() {
+            return;
+        }
+        let (base, _homes) = temp_homes("blood_dll_install");
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_exe = src_dir.join("fastsh.exe");
+        let dst_exe = dst_dir.join("fastsh.exe");
+        let src_dll = src_dir.join("fastsh_blood.dll");
+        let dst_dll = dst_dir.join("fastsh_blood.dll");
+        fs::write(&src_exe, b"exe_stub").unwrap();
+        fs::write(&src_dll, b"blood_dll_v1").unwrap();
+
+        // Dry run previews install without creating destination DLL.
+        let dry = install_blood_dll(&src_exe, &dst_exe, true)
+            .unwrap()
+            .expect("dry-run blood line");
+        assert!(dry.contains("would install"), "{dry}");
+        assert!(!dst_dll.exists());
+
+        // Real install materializes sibling DLL atomically.
+        let inst = install_blood_dll(&src_exe, &dst_exe, false)
+            .unwrap()
+            .expect("install blood line");
+        assert!(inst.contains("installed ->"), "{inst}");
+        assert_eq!(fs::read(&dst_dll).unwrap(), b"blood_dll_v1");
+
+        // Re-running with identical content skips redundant rewrite.
+        let same = install_blood_dll(&src_exe, &dst_exe, false)
+            .unwrap()
+            .expect("up-to-date blood line");
+        assert!(same.contains("already up to date"), "{same}");
+
+        // Updating sibling swaps atomically and leaves no temp/old residue.
+        fs::write(&src_dll, b"blood_dll_v2").unwrap();
+        let upd = install_blood_dll(&src_exe, &dst_exe, false)
+            .unwrap()
+            .expect("updated blood line");
+        assert!(upd.contains("installed ->"), "{upd}");
+        assert_eq!(fs::read(&dst_dll).unwrap(), b"blood_dll_v2");
+
+        // Without sibling, embedded payload (when present in this build) materializes too.
+        fs::remove_file(&src_dll).unwrap();
+        fs::remove_file(&dst_dll).unwrap();
+        let emb_res = install_blood_dll(&src_exe, &dst_exe, false).unwrap();
+        if let Some(embedded) = crate::blood_accel::embedded_dll_bytes() {
+            let line = emb_res.expect("embedded blood line");
+            assert!(line.contains("installed ->"), "{line}");
+            assert_eq!(fs::read(&dst_dll).unwrap().len(), embedded.len());
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }
