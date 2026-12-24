@@ -1,0 +1,111 @@
+# Fastsh on Windows with Blood
+
+What happens when a coding agent asks for the same Git information twice? On SpaceRTS, the first `git status --porcelain=v1 -b` in the default configuration took about 12 ms. A repeat took **0.74 ms**. With Git result caching disabled, a warm query still took just **11.50 ms**, down from **50.39 ms** with Blood disabled.
+
+## Why Blood fit
+
+A status query needs directory metadata, the Git index and a comparison of the two. Starting a separate Git process for each request adds overhead before that work begins. [Blood](https://github.com/anomalyco/blood) gave us Git, directory traversal and diff libraries that compile into a native DLL with a C interface. We could keep the Rust MCP server running and pass it the answer directly.
+
+- [Status](../blood_accel/status_fast.blood) merges sorted index entries with a worktree walk. A [small C helper](../blood_accel/c/win_dirscan.c) gets file metadata in batches from Windows directory listings, saving a separate lookup for each file.
+- [JSON summaries](../blood_accel/json_fast.blood) use AVX2 to scan input in 32-byte chunks. Counting top-level keys skips building a full object tree. This query went from 10.99 to 1.83 ms with the Git cache off.
+- The [Rust host](../src/blood_accel.rs) checks the DLL interface and falls back to existing Git or Rust paths for unsupported cases. It checks filesystem watcher events and Git metadata before reusing results. Rust also handles search and dispatch. The large `find` gain was already present with Blood disabled.
+
+Thanks to [QwinkleTee and the fastsh contributors](https://github.com/QwinkleTee/fastsh), and to [Kit Langton](https://kitlangton.com/) and the [Blood contributors](https://github.com/anomalyco/blood/graphs/contributors).
+
+## Upstream comparison
+
+Windows 11 Home, Intel Core i7-9700K, NTFS. We compared the checksum-verified [upstream v2.0.3 x64 release](https://github.com/QwinkleTee/fastsh/releases/tag/v2.0.3) with a local [v3.1.0 candidate](https://github.com/HumanDotPy/fastsh/pull/7) and Blood v0.0.22 (ABI 30002). The fastsh checkout was clean at `db0e47a`. The other two repositories were a large application (ThothTerminal) and a C++ game (SpaceRTS).
+
+| Configuration | First calls (ms) | Warm (ms) | Warm speedup vs upstream |
+|---|---:|---:|---:|
+| Upstream v2.0.3 | 1,375.73 | 1,328.44 | 1.00× |
+| Fork v3.1.0, Blood off | 910.60 | 594.00 | 2.24× |
+| Fork v3.1.0, Blood on, Git result cache off | 328.84 | 132.60 | 10.02× |
+| Fork v3.1.0, default | 345.51 | 31.10 | 42.72× |
+
+**The closest comparison for Blood itself is the middle pair.** Switching on the accelerator with Git result caching disabled reduced warm time by a factor of **4.48**. Enabling result reuse gave another **4.26×** on repeated queries, with a higher first-call total. These numbers measure the implementations, including the Windows helper. They cannot isolate language or compiler speed.
+
+Git dominates this mix (14 Git commands plus one compound command). Repeating each command immediately favors cache hits. File edits, branch changes and different command mixes can change the result substantially. For example, in a separate shell with injected Git configuration (`GIT_CONFIG_COUNT`), Fastsh bypassed the Git fast path and the default warm total was 532 ms versus 1,066 ms upstream.
+
+### All 22 workloads
+
+Warm milliseconds per call. Speedup divides the first timing column by the last before rounding. Values below 1 mean a slowdown.
+
+| Repository | Command | Upstream | Blood off | Git cache off | Default | Warm speedup |
+|---|---|---:|---:|---:|---:|---:|
+| fastsh | <code>git ls-files</code> | 70.25 | 40.10 | 3.87 | 0.81 | 86.7× |
+| ThothTerminal | <code>git ls-files</code> | 72.91 | 44.19 | 5.53 | 1.48 | 49.3× |
+| SpaceRTS | <code>git ls-files</code> | 69.47 | 40.08 | 4.20 | 0.90 | 77.6× |
+| fastsh | <code>git status --porcelain=v1 -b</code> | 75.84 | 46.61 | 6.92 | 0.75 | 101.1× |
+| ThothTerminal | <code>git status --porcelain=v1 -b</code> | 90.11 | 58.31 | 21.67 | 0.76 | 119.4× |
+| SpaceRTS | <code>git status --porcelain=v1 -b</code> | 81.03 | 50.39 | 11.50 | 0.74 | 110.3× |
+| fastsh | <code>git status -sb</code> | 76.52 | 45.95 | 6.90 | 0.69 | 110.9× |
+| fastsh | <code>git diff --stat HEAD~1 HEAD</code> | 74.94 | 45.06 | 8.20 | 0.76 | 98.6× |
+| fastsh | <code>git diff --name-only HEAD~3 HEAD</code> | 75.35 | 45.40 | 10.67 | 0.66 | 114.2× |
+| fastsh | <code>git diff --name-status HEAD~3 HEAD</code> | 74.89 | 44.87 | 10.43 | 0.69 | 109.3× |
+| fastsh | <code>git diff --stat</code> | 70.89 | 40.81 | 5.65 | 0.64 | 111.6× |
+| ThothTerminal | <code>git log -n 10 --oneline</code> | 76.95 | 7.54 | 8.83 | 1.10 | 70.3× |
+| ThothTerminal | <code>git branch --show-current</code> | 71.53 | 0.61 | 0.70 | 0.57 | 125.5× |
+| ThothTerminal | <code>git rev-parse --short HEAD</code> | 71.34 | 4.49 | 6.67 | 0.71 | 100.5× |
+| fastsh | <code>rg -n "SessionManager" src</code> | 2.20 | 2.20 | 2.27 | 2.31 | 1.0× |
+| ThothTerminal | <code>rg -n "BaseContainer" native</code> | 1.85 | 1.96 | 1.71 | 1.83 | 1.0× |
+| SpaceRTS | <code>rg -n "class&#92;s+[A-Z]&#92;w+" sim client</code> | 14.96 | 7.54 | 7.65 | 7.91 | 1.9× |
+| ThothTerminal | <code>find native -name "&#42;.rs"</code> | 33.99 | 1.46 | 1.46 | 1.50 | 22.6× |
+| SpaceRTS | <code>find sim client -name "&#42;.cpp"</code> | 4.58 | 1.10 | 1.18 | 1.21 | 3.8× |
+| fastsh | <code>wc -l src/git_pool.rs src/runner_win.rs src/shell/plan.rs</code> | 1.03 | 1.39 | 1.50 | 1.69 | 0.6× |
+| ThothTerminal | <code>jq -r 'keys &#124; length' ty-baseline.json</code> | 10.96 | 10.99 | 1.83 | 1.81 | 6.1× |
+| fastsh | <code>git branch --show-current && git rev-parse --short HEAD && git ls-files &#124; wc -l</code> | 206.42 | 53.20 | 4.06 | 1.92 | 107.2× |
+
+### Measurement procedure
+
+1. Start a fresh `fastsh mcp` process for each configuration in each round. Use `FASTSH_NO_BLOOD=1` for Blood off or `FASTSH_NO_GIT_CACHE=1` for fresh Git results. Keep workspace search caching enabled. Reverse the configuration order on alternate rounds.
+2. Initialize JSON-RPC over stdio. Execute the table in order via `tools/call` → `run`, passing the command, repository working directory and `max_output_bytes: 0`. Time each round trip from the client. First calls share a process and OS caches. Server startup and model time are excluded.
+3. For each command, take the first call and the median of five immediate repeats. Round each to 0.01 ms, then sum each column within the round. Report the median of four round totals. Individual rows are medians across rounds and need not add up to the overall median.
+4. Check every response for MCP errors, spills and changes between repetitions. Compare SHA-256 hashes of full response text excluding the timing footer across all configurations and rounds. All 22 commands matched across 2,112 calls. This covers the tested inputs only.
+
+| Round | Upstream | Blood off | Git cache off | Default |
+|---|---:|---:|---:|---:|
+| 1 | 1362.20 / 1327.07 | 923.72 / 595.70 | 330.29 / 141.67 | 328.07 / 30.62 |
+| 2 | 1365.78 / 1319.34 | 914.78 / 602.04 | 336.20 / 131.91 | 336.04 / 31.57 |
+| 3 | 1394.32 / 1340.49 | 901.29 / 590.84 | 318.28 / 129.32 | 381.52 / 30.20 |
+| 4 | 1385.68 / 1329.80 | 906.42 / 592.29 | 327.38 / 133.28 | 354.98 / 33.58 |
+
+Each cell shows first-call total / warm total in milliseconds. To repeat on another machine, substitute local repositories, paths, commit ranges and search terms. Check `fastsh doctor` for an active accelerator on compatible x64 hardware. The original working trees are required for an exact replay.
+
+## Earlier fork comparison
+
+The original v3.0.0 experiment used this fork’s [v2.3.0](https://github.com/HumanDotPy/fastsh/tree/v2.3.0) as its baseline. It used a dirty fastsh working tree and the default MCP output budget. It recorded a 16-hex-digit SHA-256 prefix for the final normalized response text per workload after stripping footer lines. All 22 matched across modes. Large responses can be truncated under that budget, so this check covers only the text returned to the client.
+
+| Build | First calls (ms) | Warm (ms) | Warm speedup vs fork v2.3.0 |
+|---|---:|---:|---:|
+| Fork v2.3.0 | 955.58 | 723.05 | 1.00× |
+| v3.0.0, Blood off | 958.05 | 626.51 | 1.15× |
+| v3.0.0, Blood on, Git result cache off | 355.67 | 154.78 | 4.67× |
+| v3.0.0, default | 375.81 | 32.62 | 22.17× |
+
+One run per mode, with five warm calls after each first call. The uncached Git path helped less on small metadata requests. For example, `git rev-parse --short HEAD` went from 3.95 to 6.47 ms before caching brought it down to 0.70 ms. The three-file `wc` command stayed slower even with caching.
+
+| Repository | Command | Fork v2.3.0 | Blood off | Git cache off | Default | Warm speedup |
+|---|---|---:|---:|---:|---:|---:|
+| fastsh | <code>git ls-files</code> | 39.83 | 43.41 | 3.69 | 0.77 | 51.7× |
+| ThothTerminal | <code>git ls-files</code> | 43.71 | 43.30 | 5.52 | 1.89 | 23.1× |
+| SpaceRTS | <code>git ls-files</code> | 40.55 | 40.36 | 4.36 | 1.45 | 28.0× |
+| fastsh | <code>git status --porcelain=v1 -b</code> | 46.84 | 46.48 | 10.20 | 0.79 | 59.3× |
+| ThothTerminal | <code>git status --porcelain=v1 -b</code> | 57.25 | 57.99 | 21.67 | 0.84 | 68.2× |
+| SpaceRTS | <code>git status --porcelain=v1 -b</code> | 50.43 | 50.39 | 11.15 | 0.68 | 74.2× |
+| fastsh | <code>git status -sb</code> | 46.37 | 47.60 | 10.99 | 0.75 | 61.8× |
+| fastsh | <code>git diff --stat HEAD~1 HEAD</code> | 62.52 | 45.70 | 7.95 | 0.81 | 77.2× |
+| fastsh | <code>git diff --name-only HEAD~3 HEAD</code> | 59.89 | 45.02 | 9.39 | 0.78 | 76.8× |
+| fastsh | <code>git diff --name-status HEAD~3 HEAD</code> | 59.95 | 43.31 | 10.18 | 0.74 | 81.0× |
+| fastsh | <code>git diff --stat</code> | 67.57 | 67.47 | 21.66 | 0.70 | 96.5× |
+| ThothTerminal | <code>git log -n 10 --oneline</code> | 6.74 | 7.09 | 8.98 | 1.05 | 6.4× |
+| ThothTerminal | <code>git branch --show-current</code> | 2.90 | 0.62 | 0.64 | 0.63 | 4.6× |
+| ThothTerminal | <code>git rev-parse --short HEAD</code> | 3.95 | 4.26 | 6.47 | 0.70 | 5.6× |
+| fastsh | <code>rg -n "SessionManager" src</code> | 2.32 | 2.54 | 2.16 | 2.22 | 1.0× |
+| ThothTerminal | <code>rg -n "BaseContainer" native</code> | 1.72 | 2.04 | 1.87 | 1.75 | 1.0× |
+| SpaceRTS | <code>rg -n "class&#92;s+[A-Z]&#92;w+" sim client</code> | 13.29 | 8.03 | 8.14 | 7.96 | 1.7× |
+| ThothTerminal | <code>find native -name "&#42;.rs"</code> | 33.77 | 1.43 | 1.48 | 1.44 | 23.5× |
+| SpaceRTS | <code>find sim client -name "&#42;.cpp"</code> | 4.64 | 1.27 | 1.16 | 1.16 | 4.0× |
+| fastsh | <code>wc -l src/git_pool.rs src/runner_win.rs src/shell/plan.rs</code> | 1.13 | 1.51 | 1.34 | 1.75 | 0.6× |
+| ThothTerminal | <code>jq -r 'keys &#124; length' ty-baseline.json</code> | 10.84 | 11.64 | 1.78 | 1.78 | 6.1× |
+| fastsh | <code>git branch --show-current && git rev-parse --short HEAD && git ls-files &#124; wc -l</code> | 66.84 | 55.05 | 4.00 | 1.98 | 33.8× |

@@ -1,6 +1,16 @@
 # fastsh
 
-This Windows edition (`HumanDotPy/fastsh`, diverged from [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh)) ships with an embedded **Blood `v0.0.22` native SIMD accelerator** (`blood_accel/` → `fastsh_blood.dll`) for Windows `x86_64` — accelerating read-only Git queries (`status`, `diff`, `ls-files`, `rev-parse`, `log --oneline`), multi-root `rg`/`find`, and streaming AVX2 `jq` by **up to `22×` warm (`4.7×` pure fresh with zero caching)** over stock `v2.3.0`, with 100% byte-for-byte parity and fail-closed fallbacks.
+Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) keeps the Rust server and uses [Blood v0.0.22](https://github.com/anomalyco/blood) for selected read-only Git commands and JSON summaries on x64 CPUs with AVX2.
+
+## What changed with Blood
+
+Instead of launching Git for every status check, Fastsh can read the index and scan directories inside the server. Blood’s Git libraries compile into a DLL that Rust can call directly. A small Windows helper collects file metadata in batches. Rust checks for changes before reusing an answer and handles search and command dispatch.
+
+Across **22 Git-heavy MCP workloads** on three Windows repositories, enabling Blood with Git result caching disabled cut the warm total from **594.00 to 132.60 ms (4.48×)**. With caching, repeated requests took **31.10 ms**. Upstream v2.0.3 took **1,328.44 ms** on the same suite. That **42.7×** comparison includes all fork changes and favors repeated queries.
+
+[See all 22 commands, first-call results, slower cases and the earlier v2.3.0 comparison](docs/blood-benchmarks.md). Thanks to [Kit Langton](https://kitlangton.com/) and the [Blood team](https://github.com/anomalyco/blood) for the language and libraries.
+
+## Install on Windows x64
 
 - **Single-command turnkey install (Windows `x86_64`):** Download `fastsh-windows-x86_64.exe` (or `fastsh-windows-x86_64.zip`) from [GitHub Releases](../../releases) and run `.\fastsh-windows-x86_64.exe install --with-rules`. `fastsh install` automatically installs **both** `fastsh.exe` and `fastsh_blood.dll` to `%LOCALAPPDATA%\fastsh\` — zero Blood/LLVM runtime dependencies required. Run `fastsh doctor` to verify `Blood: active (ABI 30002, ...)`.
 - **Self-updates:** `fastsh update [--check]` and `./scripts/update-fork.ps1` track `HumanDotPy/fastsh` releases, verify SHA-256 checksums, and atomically update both `fastsh.exe` and `fastsh_blood.dll` (with rollback).
