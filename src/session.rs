@@ -2805,7 +2805,11 @@ pub async fn run_doctor(json: bool) -> String {
     report.push_str(&format!("CWD:      {}\n", cwd.display()));
     report.push_str(&format!("Web search: {}\n", crate::web::search_provider_status()));
 
-    let blood_status = crate::blood_accel::status_detail();
+    let git_diag = crate::git_pool::diagnose_git_acceleration(
+        &cwd,
+        runner_win::cached_process_env_ref(),
+    );
+    let blood_status = git_diag.blood_status.clone();
     match &blood_status {
         crate::blood_accel::BloodStatus::Active { abi, path } => {
             report.push_str(&format!(
@@ -2829,6 +2833,37 @@ pub async fn run_doctor(json: bool) -> String {
                     "Blood:    inactive (fastsh_blood.dll not found — pure Rust fallback)\n",
                 );
             }
+        }
+    }
+
+    if let Some(ref reason) = git_diag.bypass_reason {
+        if reason.is_partial_scope() && git_diag.git_pool_ready {
+            report.push_str(&format!("Git accel: partial ({})\n", reason.summary()));
+        } else {
+            report.push_str(&format!("Git accel: bypassed ({})\n", reason.summary()));
+        }
+    } else {
+        let git_disp = git_diag
+            .resolved_git
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let env_note = if git_diag.benign_injected_config_count > 0 {
+            format!(
+                "; {} benign remote/auth GIT_CONFIG entries tolerated",
+                git_diag.benign_injected_config_count
+            )
+        } else {
+            String::new()
+        };
+        if let crate::blood_accel::BloodStatus::Active { abi, .. } = &blood_status {
+            report.push_str(&format!(
+                "Git accel: active (Blood ABI {abi} + git_pool{env_note}; git -> {git_disp})\n"
+            ));
+        } else {
+            report.push_str(&format!(
+                "Git accel: partial (git_pool active; Blood inactive{env_note}; git -> {git_disp})\n"
+            ));
         }
     }
 
@@ -2975,6 +3010,18 @@ pub async fn run_doctor(json: bool) -> String {
                 "status": "not_found",
             }),
         };
+        let git_accel_json = serde_json::json!({
+            "active": git_diag.git_pool_ready,
+            "blood_git_active": git_diag.blood_git_ready,
+            "git_pool_active": git_diag.git_pool_ready,
+            "benign_injected_config_count": git_diag.benign_injected_config_count,
+            "git_exe_usable": git_diag.resolved_git.is_some() && !matches!(
+                git_diag.bypass_reason,
+                Some(crate::git_pool::GitAccelBypassReason::GitExecutableNotFound)
+                    | Some(crate::git_pool::GitAccelBypassReason::GitExecutableUnsupported { .. })
+            ),
+            "bypass_reason": git_diag.bypass_reason.as_ref().map(|r| r.json_reason()),
+        });
         let payload = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "os": "windows",
@@ -2982,6 +3029,7 @@ pub async fn run_doctor(json: bool) -> String {
             "total_ms": total_ms,
             "storage": storage_json,
             "blood_accelerator": blood_json,
+            "git_acceleration": git_accel_json,
             "checks": {
                 "builtin_echo": { "ok": builtin_ok, "median_ms": (builtin_med * 100.0).round() / 100.0 },
                 "builtin_parallel_burst": { "ok": burst_out.results.iter().all(passed), "elapsed_ms": burst_out.total_elapsed_ms },

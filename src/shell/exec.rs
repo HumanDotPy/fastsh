@@ -6540,7 +6540,6 @@ async fn run_command_core(
         && stdin.is_none()
         && timeout_ms != Some(0)
         && !cancel.as_ref().is_some_and(CancelHandle::is_cancelled)
-        && std::env::var_os("FASTSH_NO_BUILTIN").is_none()
     {
         if let Some((name, args)) = literal_simple_command(&list) {
             if name.eq_ignore_ascii_case("git") {

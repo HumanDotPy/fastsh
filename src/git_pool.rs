@@ -434,9 +434,498 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// Checks whether `env` sets any Git repository-override variable that alters repo/object lookup.
-fn has_custom_git_env(env: &HashMap<OsString, OsString>) -> bool {
-    const SENSITIVE_KEYS: &[&str] = &[
+const MAX_GIT_CONFIG_COUNT_INSPECT: usize = 256;
+
+/// Typed acceleration decision shared by inline fast-git, pooled/Blood dispatch, and `fastsh doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitAccelDecision {
+    Allow { benign_injected_config_count: usize },
+    Bypass(GitAccelBypassReason),
+}
+
+/// Why local read-only Git acceleration (`fastsh_blood.dll` + `git_pool`) is bypassed in a given
+/// environment or for a specific query. Every variant is credential-safe (never includes config
+/// values or subsection URLs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitAccelBypassReason {
+    PoolDisabledByEnv,
+    SensitiveGitEnvVar(String),
+    MalformedGitConfigCount,
+    NonBenignGitConfigKey(String),
+    ScopedGitConfigKey { key: String, scope: &'static str },
+    MalformedGitConfigParameters,
+    NonBenignGitConfigParameter(String),
+    ScopedGitConfigParameter { key: String, scope: &'static str },
+    GitExecutableNotFound,
+    GitExecutableUnsupported { path: PathBuf, reason: &'static str },
+}
+
+impl GitAccelBypassReason {
+    /// Human-readable, credential-safe summary for `fastsh doctor`.
+    pub(crate) fn summary(&self) -> String {
+        match self {
+            Self::PoolDisabledByEnv => "disabled via FASTSH_NO_GIT_POOL=1".to_string(),
+            Self::SensitiveGitEnvVar(var) => {
+                format!("sensitive Git env var set ({var}) — fail-closed fallback to git.exe")
+            }
+            Self::MalformedGitConfigCount => {
+                "malformed or incomplete GIT_CONFIG_COUNT/KEY/VALUE env — fail-closed fallback to git.exe"
+                    .to_string()
+            }
+            Self::NonBenignGitConfigKey(key) => {
+                format!("unproven or global-impact GIT_CONFIG key ({key}) — fail-closed fallback to git.exe")
+            }
+            Self::ScopedGitConfigKey { key, scope } => {
+                format!("scoped GIT_CONFIG key ({key}) bypasses {scope} queries (other read-only queries still accelerate)")
+            }
+            Self::MalformedGitConfigParameters => {
+                "malformed GIT_CONFIG_PARAMETERS env — fail-closed fallback to git.exe".to_string()
+            }
+            Self::NonBenignGitConfigParameter(key) => format!(
+                "unproven or global-impact GIT_CONFIG_PARAMETERS key ({key}) — fail-closed fallback to git.exe"
+            ),
+            Self::ScopedGitConfigParameter { key, scope } => format!(
+                "scoped GIT_CONFIG_PARAMETERS key ({key}) bypasses {scope} queries (other read-only queries still accelerate)"
+            ),
+            Self::GitExecutableNotFound => "git.exe not found on PATH".to_string(),
+            Self::GitExecutableUnsupported { reason, .. } => {
+                format!("git executable rejected ({reason}) — fallback to git.exe")
+            }
+        }
+    }
+
+    /// Stable, path-free diagnostic code for `fastsh doctor --json` (omits personal paths).
+    pub(crate) fn json_reason(&self) -> String {
+        match self {
+            Self::PoolDisabledByEnv => "disabled_by_env:FASTSH_NO_GIT_POOL".to_string(),
+            Self::SensitiveGitEnvVar(var) => format!("sensitive_git_env:{var}"),
+            Self::MalformedGitConfigCount => "malformed_git_config_count".to_string(),
+            Self::NonBenignGitConfigKey(key) => format!("non_benign_git_config_key:{key}"),
+            Self::ScopedGitConfigKey { key, scope } => {
+                format!("scoped_git_config_key:{key}:{scope}")
+            }
+            Self::MalformedGitConfigParameters => "malformed_git_config_parameters".to_string(),
+            Self::NonBenignGitConfigParameter(key) => {
+                format!("non_benign_git_config_parameter:{key}")
+            }
+            Self::ScopedGitConfigParameter { key, scope } => {
+                format!("scoped_git_config_parameter:{key}:{scope}")
+            }
+            Self::GitExecutableNotFound => "git_executable_not_found".to_string(),
+            Self::GitExecutableUnsupported { reason, .. } => {
+                format!("git_executable_unsupported:{reason}")
+            }
+        }
+    }
+
+    /// True when the environment only injects a known operation-scoped config (e.g. `diff.renames`),
+    /// meaning unrelated local read-only operations still accelerate.
+    pub(crate) fn is_partial_scope(&self) -> bool {
+        matches!(
+            self,
+            Self::ScopedGitConfigKey { .. } | Self::ScopedGitConfigParameter { .. }
+        )
+    }
+}
+
+/// Snapshot of real-world Git acceleration readiness for `fastsh doctor`.
+#[derive(Debug, Clone)]
+pub(crate) struct GitAccelDiagnostic {
+    pub(crate) blood_status: crate::blood_accel::BloodStatus,
+    pub(crate) git_pool_ready: bool,
+    pub(crate) blood_git_ready: bool,
+    pub(crate) benign_injected_config_count: usize,
+    pub(crate) resolved_git: Option<PathBuf>,
+    pub(crate) bypass_reason: Option<GitAccelBypassReason>,
+}
+
+/// Parses a Git config key according to `git-config(1)` (`config.c::git_config_parse_key`):
+/// `section[.subsection].variable`, where:
+/// - `section` is non-empty ASCII `[A-Za-z0-9-]`
+/// - `variable` is non-empty ASCII `[A-Za-z][A-Za-z0-9-]*`
+/// - optional `subsection` (when two or more dots exist) is non-empty with no `\r`, `\n`, `\0`.
+fn parse_git_config_key(raw: &str) -> Option<(&str, Option<&str>, &str)> {
+    let first_dot = raw.find('.')?;
+    let last_dot = raw.rfind('.')?;
+    let section = &raw[..first_dot];
+    let var = &raw[last_dot + 1..];
+    if section.is_empty()
+        || !section
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let mut var_bytes = var.bytes();
+    let first_var = var_bytes.next()?;
+    if !first_var.is_ascii_alphabetic()
+        || !var_bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let subsection = if first_dot == last_dot {
+        None
+    } else {
+        let sub = &raw[first_dot + 1..last_dot];
+        if sub.is_empty() || sub.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            return None;
+        }
+        Some(sub)
+    };
+    Some((section, subsection, var))
+}
+
+/// Redacts any subsection (which may embed URLs, usernames, or tokens such as
+/// `http.https://x-access-token:ghs_...@github.com/.extraHeader`) and invalid raw keys so
+/// diagnostics never leak credentials.
+pub(crate) fn sanitize_git_config_key(raw: &str) -> String {
+    match parse_git_config_key(raw) {
+        Some((sec, None, var)) => {
+            format!("{}.{}", sec.to_ascii_lowercase(), var.to_ascii_lowercase())
+        }
+        Some((sec, Some(_), var)) => format!(
+            "{}.<redacted>.{}",
+            sec.to_ascii_lowercase(),
+            var.to_ascii_lowercase()
+        ),
+        None => "<invalid-key>".to_string(),
+    }
+}
+
+/// Explicit per-key semantic classification for fail-closed Git acceleration decisions.
+/// Unknown keys ALWAYS classify as `GlobalVeto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitConfigKeyEffect {
+    /// Explicitly proven remote-auth / HTTP-transport / URL-rewrite / interactive key with zero
+    /// effect on any local read-only query accelerated by `fastsh`.
+    AlwaysBenign,
+    /// Explicitly proven non-TTY piped no-op (`core.pager=cat`, `color.*=false|never|auto`).
+    BenignNonTty,
+    /// Known local config affecting `diff` and `status` only.
+    AffectsDiffAndStatus,
+    /// Known local config affecting `status` only.
+    AffectsStatusOnly,
+    /// Known local config affecting `log` only.
+    AffectsLogOnly,
+    /// Known local config affecting implicit short hash length (`rev-parse --short`, `log --oneline`).
+    AffectsShortAbbrevOnly,
+    /// Unknown key or global/repo/worktree/encoding/security key: always veto acceleration.
+    GlobalVeto,
+}
+
+impl GitConfigKeyEffect {
+    fn scope_label(self) -> &'static str {
+        match self {
+            Self::AffectsDiffAndStatus => "diff/status",
+            Self::AffectsStatusOnly => "status",
+            Self::AffectsLogOnly => "log",
+            Self::AffectsShortAbbrevOnly => "short-abbrev",
+            Self::AlwaysBenign | Self::BenignNonTty | Self::GlobalVeto => "all",
+        }
+    }
+
+    fn blocks_query(self, query: &ReadOnlyGitQuery) -> bool {
+        match self {
+            Self::AlwaysBenign | Self::BenignNonTty => false,
+            Self::GlobalVeto => true,
+            Self::AffectsDiffAndStatus => {
+                matches!(query, ReadOnlyGitQuery::Diff { .. } | ReadOnlyGitQuery::Status { .. })
+            }
+            Self::AffectsStatusOnly => matches!(query, ReadOnlyGitQuery::Status { .. }),
+            Self::AffectsLogOnly => matches!(query, ReadOnlyGitQuery::LogOneline { .. }),
+            Self::AffectsShortAbbrevOnly => matches!(
+                query,
+                ReadOnlyGitQuery::RevParse { short: Some(None), .. }
+                    | ReadOnlyGitQuery::LogOneline { .. }
+            ),
+        }
+    }
+}
+
+/// Classifies a single Git config `(raw_key, raw_val)` against an explicit allowlist of proven
+/// keys (never blanket section wildcards). Unknown keys always return `GlobalVeto`.
+fn classify_git_config_key(raw_key: &str, raw_val: Option<&str>) -> GitConfigKeyEffect {
+    let Some((section, subsection, var)) = parse_git_config_key(raw_key) else {
+        return GitConfigKeyEffect::GlobalVeto;
+    };
+    let sec = section.to_ascii_lowercase();
+    let var_lc = var.to_ascii_lowercase();
+    match sec.as_str() {
+        // Explicit `git-config(1)` & Git Credential Manager `credential.*` / `credential.<url>.*` keys.
+        "credential" => {
+            if matches!(
+                var_lc.as_str(),
+                "helper"
+                    | "username"
+                    | "usehttppath"
+                    | "interactive"
+                    | "modalprompt"
+                    | "protectprotocol"
+                    | "authority"
+                    | "provider"
+                    | "credentialstore"
+                    | "guiprompt"
+                    | "cacheoptions"
+                    | "namespace"
+                    | "msauthflow"
+                    | "azreposcredentialtype"
+                    | "githubauthmodes"
+            ) {
+                GitConfigKeyEffect::AlwaysBenign
+            } else {
+                GitConfigKeyEffect::GlobalVeto
+            }
+        }
+        // Explicit `git-config(1)` `http.*` / `http.<url>.*` transport keys.
+        "http" => {
+            if matches!(
+                var_lc.as_str(),
+                "extraheader"
+                    | "emptyauth"
+                    | "proxy"
+                    | "proxyauthmethod"
+                    | "proxysslcert"
+                    | "proxysslkey"
+                    | "proxysslcainfo"
+                    | "proxysslcertpasswordprotected"
+                    | "cookiefile"
+                    | "savecookies"
+                    | "version"
+                    | "sslversion"
+                    | "sslverify"
+                    | "sslcert"
+                    | "sslkey"
+                    | "sslcertpasswordprotected"
+                    | "sslcainfo"
+                    | "sslcapath"
+                    | "sslbackend"
+                    | "sslcipherlist"
+                    | "ssltry"
+                    | "schannelcheckrevoke"
+                    | "schannelusecacerts"
+                    | "postbuffer"
+                    | "lowspeedlimit"
+                    | "lowspeedtime"
+                    | "maxrequests"
+                    | "minsessions"
+                    | "useragent"
+                    | "followredirects"
+                    | "delegation"
+                    | "proactiveauth"
+                    | "curloptresolve"
+                    | "pinnedpubkey"
+            ) {
+                GitConfigKeyEffect::AlwaysBenign
+            } else {
+                GitConfigKeyEffect::GlobalVeto
+            }
+        }
+        // Explicit `https.proxy` / `https.<url>.proxy`.
+        "https" => {
+            if var_lc == "proxy" {
+                GitConfigKeyEffect::AlwaysBenign
+            } else {
+                GitConfigKeyEffect::GlobalVeto
+            }
+        }
+        // Explicit `url.<base>.insteadOf` / `pushInsteadOf` (subsection required).
+        "url" => {
+            if subsection.is_some() && matches!(var_lc.as_str(), "insteadof" | "pushinsteadof") {
+                GitConfigKeyEffect::AlwaysBenign
+            } else {
+                GitConfigKeyEffect::GlobalVeto
+            }
+        }
+        // Explicit `protocol.version` (no subsection) and `protocol.[<name>.]allow`.
+        "protocol" => {
+            if (subsection.is_none() && var_lc == "version") || var_lc == "allow" {
+                GitConfigKeyEffect::AlwaysBenign
+            } else {
+                GitConfigKeyEffect::GlobalVeto
+            }
+        }
+        // Explicit `core.*` keys (no subsection): transport/interactive only, or scoped `abbrev`.
+        "core" if subsection.is_none() => match var_lc.as_str() {
+            "askpass" | "sshcommand" | "editor" => GitConfigKeyEffect::AlwaysBenign,
+            "pager" => {
+                if raw_val.is_some_and(|v| v.trim().eq_ignore_ascii_case("cat")) {
+                    GitConfigKeyEffect::BenignNonTty
+                } else {
+                    GitConfigKeyEffect::GlobalVeto
+                }
+            }
+            "abbrev" => GitConfigKeyEffect::AffectsShortAbbrevOnly,
+            _ => GitConfigKeyEffect::GlobalVeto,
+        },
+        // Explicit non-TTY `color.*` keys (no subsection): only `false|never|auto` are no-ops.
+        "color" if subsection.is_none() => {
+            if matches!(var_lc.as_str(), "ui" | "status" | "diff" | "branch")
+                && raw_val.is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "false" | "never" | "auto"
+                    )
+                })
+            {
+                GitConfigKeyEffect::BenignNonTty
+            } else {
+                GitConfigKeyEffect::GlobalVeto
+            }
+        }
+        // Scoped local-operation keys (no subsection): never veto unrelated queries like `branch --show-current`.
+        "diff" if subsection.is_none() => {
+            if matches!(
+                var_lc.as_str(),
+                "renames"
+                    | "algorithm"
+                    | "noprefix"
+                    | "colormoved"
+                    | "statgraphwidth"
+                    | "statwidth"
+                    | "statnamewidth"
+            ) {
+                GitConfigKeyEffect::AffectsDiffAndStatus
+            } else {
+                GitConfigKeyEffect::GlobalVeto
+            }
+        }
+        "status" if subsection.is_none() => {
+            if matches!(
+                var_lc.as_str(),
+                "showuntrackedfiles" | "branch" | "short" | "aheadbehind" | "relativepaths"
+            ) {
+                GitConfigKeyEffect::AffectsStatusOnly
+            } else {
+                GitConfigKeyEffect::GlobalVeto
+            }
+        }
+        "log" if subsection.is_none() => {
+            if matches!(var_lc.as_str(), "decorate" | "abbrevcommit") {
+                GitConfigKeyEffect::AffectsLogOnly
+            } else {
+                GitConfigKeyEffect::GlobalVeto
+            }
+        }
+        _ => GitConfigKeyEffect::GlobalVeto,
+    }
+}
+
+/// Case-insensitive lookup in `env`, returning `Err(())` if multiple keys collide under ASCII
+/// case folding (fail-closed against ambiguous Windows env maps).
+fn lookup_env_unique_ci<'a>(
+    env: &'a HashMap<OsString, OsString>,
+    target: &str,
+) -> Result<Option<&'a OsString>, ()> {
+    let mut found: Option<&'a OsString> = None;
+    for (k, v) in env {
+        if k.to_string_lossy().eq_ignore_ascii_case(target) {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(v);
+        }
+    }
+    Ok(found)
+}
+
+/// Decodes one Git `sq_quote_buf` single-quoted token starting at `raw[i] == '\''`.
+/// Handles Git's `'\''` (literal `'`) and `'\!'` (literal `!`) escape sequences per `quote.c`.
+/// Returns `Ok((decoded, next_index))` or `Err(())` on any malformed quote/escape or NUL byte.
+fn parse_git_sq_token(raw: &str, start: usize) -> Result<(String, usize), ()> {
+    let bytes = raw.as_bytes();
+    if bytes.get(start) != Some(&b'\'') {
+        return Err(());
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if bytes[i..].starts_with(b"'\\''") {
+                out.push('\'');
+                i += 4;
+                continue;
+            }
+            if bytes[i..].starts_with(b"'\\!'") {
+                out.push('!');
+                i += 4;
+                continue;
+            }
+            return Ok((out, i + 1));
+        }
+        let ch = raw[i..].chars().next().ok_or(())?;
+        if ch == '\0' {
+            return Err(());
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Err(())
+}
+
+/// Parses Git's `GIT_CONFIG_PARAMETERS` supporting BOTH modern Git 2.31+ separate quoting
+/// (`'key'='val'`, `'key'=`) AND legacy single-token quoting (`'key=val'`, `'key'`).
+/// Returns `Ok(Vec<(key, Option<val>)>)` or `Err(MalformedGitConfigParameters)`.
+fn parse_git_config_parameters(
+    raw: &str,
+) -> Result<Vec<(String, Option<String>)>, GitAccelBypassReason> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let (tok1, next_i) = parse_git_sq_token(raw, i)
+            .map_err(|_| GitAccelBypassReason::MalformedGitConfigParameters)?;
+        i = next_i;
+        if bytes.get(i) == Some(&b'=') {
+            // Modern Git 2.31+ form: `'key'='value'` or implicit boolean `'key'=`.
+            i += 1;
+            if i >= bytes.len() || bytes[i].is_ascii_whitespace() {
+                out.push((tok1, None));
+            } else if bytes[i] == b'\'' {
+                let (val, after_val) = parse_git_sq_token(raw, i)
+                    .map_err(|_| GitAccelBypassReason::MalformedGitConfigParameters)?;
+                i = after_val;
+                if i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    return Err(GitAccelBypassReason::MalformedGitConfigParameters);
+                }
+                out.push((tok1, Some(val)));
+            } else {
+                return Err(GitAccelBypassReason::MalformedGitConfigParameters);
+            }
+        } else if i >= bytes.len() || bytes[i].is_ascii_whitespace() {
+            // Legacy Git form: `'key=value'` or bare `'key'`.
+            if let Some((k, v)) = tok1.split_once('=') {
+                out.push((k.to_string(), Some(v.to_string())));
+            } else {
+                out.push((tok1, None));
+            }
+        } else {
+            return Err(GitAccelBypassReason::MalformedGitConfigParameters);
+        }
+        if out.len() > MAX_GIT_CONFIG_COUNT_INSPECT {
+            return Err(GitAccelBypassReason::MalformedGitConfigParameters);
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates whether local read-only Git acceleration is permitted for `env` and an optional
+/// parsed `query` (`None` evaluates full-suite readiness across all accelerated operations for
+/// `fastsh doctor`). Shared by inline fast-git, pooled/Blood dispatch, and `fastsh doctor`.
+fn evaluate_git_acceleration(
+    env: &HashMap<OsString, OsString>,
+    query: Option<&ReadOnlyGitQuery>,
+) -> GitAccelDecision {
+    if is_pool_disabled(env) {
+        return GitAccelDecision::Bypass(GitAccelBypassReason::PoolDisabledByEnv);
+    }
+
+    const ALWAYS_SENSITIVE_KEYS: &[&str] = &[
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_OBJECT_DIRECTORY",
@@ -446,18 +935,242 @@ fn has_custom_git_env(env: &HashMap<OsString, OsString>) -> bool {
         "GIT_NAMESPACE",
         "GIT_REPLACE_REF_BASE",
         "GIT_NO_REPLACE_OBJECTS",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_CONFIG",
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_SYSTEM",
         "GIT_CONFIG_NOSYSTEM",
     ];
-    env.keys().any(|k| {
+    for k in env.keys() {
         let s = k.to_string_lossy();
-        SENSITIVE_KEYS
+        if let Some(matched) = ALWAYS_SENSITIVE_KEYS
             .iter()
-            .any(|sk| s.eq_ignore_ascii_case(sk))
-    })
+            .find(|sk| s.eq_ignore_ascii_case(sk))
+        {
+            return GitAccelDecision::Bypass(GitAccelBypassReason::SensitiveGitEnvVar(
+                (*matched).to_string(),
+            ));
+        }
+    }
+
+    let mut benign_count = 0usize;
+    let mut first_scoped_bypass: Option<GitAccelBypassReason> = None;
+
+    // 1. `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_<i>` + `GIT_CONFIG_VALUE_<i>`
+    let count_raw_opt = match lookup_env_unique_ci(env, "GIT_CONFIG_COUNT") {
+        Ok(v) => v,
+        Err(()) => return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount),
+    };
+    if let Some(count_os) = count_raw_opt {
+        let Some(count_str) = count_os.to_str() else {
+            return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount);
+        };
+        if count_str.is_empty() || !count_str.bytes().all(|b| b.is_ascii_digit()) {
+            return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount);
+        }
+        let Ok(count) = count_str.parse::<usize>() else {
+            return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount);
+        };
+        if count > MAX_GIT_CONFIG_COUNT_INSPECT {
+            return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount);
+        }
+        for idx in 0..count {
+            let key_var = format!("GIT_CONFIG_KEY_{idx}");
+            let val_var = format!("GIT_CONFIG_VALUE_{idx}");
+            let Ok(Some(key_os)) = lookup_env_unique_ci(env, &key_var) else {
+                return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount);
+            };
+            let Ok(Some(val_os)) = lookup_env_unique_ci(env, &val_var) else {
+                return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount);
+            };
+            let (Some(key_str), Some(val_str)) = (key_os.to_str(), val_os.to_str()) else {
+                return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount);
+            };
+            if key_str.contains('\0') || val_str.contains('\0') {
+                return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount);
+            }
+            let effect = classify_git_config_key(key_str, Some(val_str));
+            match effect {
+                GitConfigKeyEffect::AlwaysBenign | GitConfigKeyEffect::BenignNonTty => {
+                    benign_count += 1;
+                }
+                GitConfigKeyEffect::GlobalVeto => {
+                    return GitAccelDecision::Bypass(GitAccelBypassReason::NonBenignGitConfigKey(
+                        sanitize_git_config_key(key_str),
+                    ));
+                }
+                scoped => match query {
+                    Some(q) if scoped.blocks_query(q) => {
+                        return GitAccelDecision::Bypass(GitAccelBypassReason::ScopedGitConfigKey {
+                            key: sanitize_git_config_key(key_str),
+                            scope: scoped.scope_label(),
+                        });
+                    }
+                    Some(_) => {
+                        benign_count += 1;
+                    }
+                    None => {
+                        if first_scoped_bypass.is_none() {
+                            first_scoped_bypass = Some(GitAccelBypassReason::ScopedGitConfigKey {
+                                key: sanitize_git_config_key(key_str),
+                                scope: scoped.scope_label(),
+                            });
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    // 2. `GIT_CONFIG_PARAMETERS`
+    let params_opt = match lookup_env_unique_ci(env, "GIT_CONFIG_PARAMETERS") {
+        Ok(v) => v,
+        Err(()) => {
+            return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigParameters);
+        }
+    };
+    if let Some(params_os) = params_opt {
+        let Some(params_str) = params_os.to_str() else {
+            return GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigParameters);
+        };
+        let parsed_params = match parse_git_config_parameters(params_str) {
+            Ok(p) => p,
+            Err(reason) => return GitAccelDecision::Bypass(reason),
+        };
+        for (key_str, val_opt) in parsed_params {
+            let effect = classify_git_config_key(&key_str, val_opt.as_deref());
+            match effect {
+                GitConfigKeyEffect::AlwaysBenign | GitConfigKeyEffect::BenignNonTty => {
+                    benign_count += 1;
+                }
+                GitConfigKeyEffect::GlobalVeto => {
+                    return GitAccelDecision::Bypass(
+                        GitAccelBypassReason::NonBenignGitConfigParameter(sanitize_git_config_key(
+                            &key_str,
+                        )),
+                    );
+                }
+                scoped => match query {
+                    Some(q) if scoped.blocks_query(q) => {
+                        return GitAccelDecision::Bypass(
+                            GitAccelBypassReason::ScopedGitConfigParameter {
+                                key: sanitize_git_config_key(&key_str),
+                                scope: scoped.scope_label(),
+                            },
+                        );
+                    }
+                    Some(_) => {
+                        benign_count += 1;
+                    }
+                    None => {
+                        if first_scoped_bypass.is_none() {
+                            first_scoped_bypass =
+                                Some(GitAccelBypassReason::ScopedGitConfigParameter {
+                                    key: sanitize_git_config_key(&key_str),
+                                    scope: scoped.scope_label(),
+                                });
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    if let Some(scoped_reason) = first_scoped_bypass {
+        return GitAccelDecision::Bypass(scoped_reason);
+    }
+    GitAccelDecision::Allow {
+        benign_injected_config_count: benign_count,
+    }
+}
+
+/// Evaluates a single CLI `git -c <spec>` flag against the same explicit key classifier.
+fn classify_cli_dash_c(spec: &str) -> GitConfigKeyEffect {
+    match spec.split_once('=') {
+        Some((k, v)) => classify_git_config_key(k, Some(v)),
+        None => classify_git_config_key(spec, None),
+    }
+}
+
+/// Diagnoses whether local read-only Git acceleration (Blood + `git_pool`) is actually usable
+/// in `env` at `cwd`, returning credential-safe bypass reasons for `fastsh doctor`.
+pub(crate) fn diagnose_git_acceleration(
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> GitAccelDiagnostic {
+    let blood_status = crate::blood_accel::status_detail();
+    let blood_loaded = matches!(blood_status, crate::blood_accel::BloodStatus::Active { .. });
+
+    let resolved_git = crate::runner_win::resolve_executable(std::ffi::OsStr::new("git"), cwd, env)
+        .ok()
+        .map(|p| strip_verbatim_prefix(&p));
+
+    let env_decision = evaluate_git_acceleration(env, None);
+    let (benign_injected_config_count, scoped_reason) = match env_decision {
+        GitAccelDecision::Allow {
+            benign_injected_config_count,
+        } => (benign_injected_config_count, None),
+        GitAccelDecision::Bypass(reason) if reason.is_partial_scope() => (0, Some(reason)),
+        GitAccelDecision::Bypass(reason) => {
+            return GitAccelDiagnostic {
+                blood_status,
+                git_pool_ready: false,
+                blood_git_ready: false,
+                benign_injected_config_count: 0,
+                resolved_git,
+                bypass_reason: Some(reason),
+            };
+        }
+    };
+
+    let Some(ref git_path) = resolved_git else {
+        return GitAccelDiagnostic {
+            blood_status,
+            git_pool_ready: false,
+            blood_git_ready: false,
+            benign_injected_config_count,
+            resolved_git: None,
+            bypass_reason: Some(GitAccelBypassReason::GitExecutableNotFound),
+        };
+    };
+
+    if cached_canonical_git_exe(git_path).is_none() {
+        let reason = if git_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("cmd"))
+        {
+            "Git cmd wrapper not unwrapped (check FASTSH_NO_SHIM_UNWRAP)"
+        } else if fast_stat_path(git_path).is_some_and(|(len, _, is_dir)| !is_dir && len <= 256 * 1024)
+        {
+            "small wrapper/shim <= 256 KB not unwrapped"
+        } else {
+            "not a standard git.exe binary"
+        };
+        let unsupported_path = git_path.clone();
+        return GitAccelDiagnostic {
+            blood_status,
+            git_pool_ready: false,
+            blood_git_ready: false,
+            benign_injected_config_count,
+            resolved_git,
+            bypass_reason: Some(GitAccelBypassReason::GitExecutableUnsupported {
+                path: unsupported_path,
+                reason,
+            }),
+        };
+    }
+
+    GitAccelDiagnostic {
+        blood_status,
+        git_pool_ready: true,
+        blood_git_ready: blood_loaded,
+        benign_injected_config_count,
+        resolved_git,
+        bypass_reason: scoped_reason,
+    }
 }
 
 fn is_pool_disabled(env: &HashMap<OsString, OsString>) -> bool {
@@ -771,6 +1484,7 @@ fn parse_poolable_git_query(
     cwd: &Path,
 ) -> Option<(PathBuf, ReadOnlyGitQuery)> {
     let mut effective_cwd = cwd.to_path_buf();
+    let mut cli_config_effects: Vec<GitConfigKeyEffect> = Vec::new();
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -797,8 +1511,23 @@ fn parse_poolable_git_query(
             idx += 1;
         } else if matches!(a, "--no-pager" | "--no-optional-locks") {
             idx += 1;
+        } else if a == "-c" {
+            let spec = args.get(idx + 1)?.to_str()?;
+            let eff = classify_cli_dash_c(spec);
+            if eff == GitConfigKeyEffect::GlobalVeto {
+                return None;
+            }
+            cli_config_effects.push(eff);
+            idx += 2;
+        } else if let Some(spec) = a.strip_prefix("-c") {
+            let eff = classify_cli_dash_c(spec);
+            if eff == GitConfigKeyEffect::GlobalVeto {
+                return None;
+            }
+            cli_config_effects.push(eff);
+            idx += 1;
         } else if a.starts_with('-') {
-            // Any other global flag (-c, --git-dir, --work-tree, --paginate, etc.): bail out.
+            // Any other global flag (--git-dir, --work-tree, --paginate, etc.): bail out.
             return None;
         } else {
             break;
@@ -811,15 +1540,27 @@ fn parse_poolable_git_query(
         .map(|s| s.to_str())
         .collect::<Option<Vec<_>>>()?;
 
+    let query = parse_poolable_git_subcmd(subcmd, &rest, &effective_cwd)?;
+    if cli_config_effects.iter().any(|eff| eff.blocks_query(&query)) {
+        return None;
+    }
+    Some((effective_cwd, query))
+}
+
+fn parse_poolable_git_subcmd(
+    subcmd: &str,
+    rest: &[&str],
+    effective_cwd: &Path,
+) -> Option<ReadOnlyGitQuery> {
     match subcmd {
         "rev-parse" => {
             if rest.len() == 1 {
                 match rest[0] {
                     "--show-toplevel" => {
-                        return Some((effective_cwd, ReadOnlyGitQuery::RevParseShowToplevel));
+                        return Some(ReadOnlyGitQuery::RevParseShowToplevel);
                     }
                     "--is-inside-work-tree" => {
-                        return Some((effective_cwd, ReadOnlyGitQuery::RevParseIsInsideWorkTree));
+                        return Some(ReadOnlyGitQuery::RevParseIsInsideWorkTree);
                     }
                     _ => {}
                 }
@@ -856,32 +1597,29 @@ fn parse_poolable_git_query(
                 let target = rest[r_idx];
                 if abbrev_ref {
                     if target == "HEAD" {
-                        return Some((effective_cwd, ReadOnlyGitQuery::RevParseAbbrevRefHead));
+                        return Some(ReadOnlyGitQuery::RevParseAbbrevRefHead);
                     }
                     return None;
                 }
                 if is_safe_rev_token(target) && !target.contains(':') {
-                    return Some((
-                        effective_cwd,
-                        ReadOnlyGitQuery::RevParse {
-                            rev: target.to_string(),
-                            short: short_opt,
-                        },
-                    ));
+                    return Some(ReadOnlyGitQuery::RevParse {
+                        rev: target.to_string(),
+                        short: short_opt,
+                    });
                 }
             }
             None
         }
         "branch" => {
-            if rest.as_slice() == ["--show-current"] {
-                Some((effective_cwd, ReadOnlyGitQuery::BranchShowCurrent))
+            if rest == ["--show-current"] {
+                Some(ReadOnlyGitQuery::BranchShowCurrent)
             } else {
                 None
             }
         }
         "symbolic-ref" => {
-            if rest.as_slice() == ["--short", "HEAD"] {
-                Some((effective_cwd, ReadOnlyGitQuery::SymbolicRefShortHead))
+            if rest == ["--short", "HEAD"] {
+                Some(ReadOnlyGitQuery::SymbolicRefShortHead)
             } else {
                 None
             }
@@ -933,14 +1671,11 @@ fn parse_poolable_git_query(
             }
             if let (true, Some(n)) = (oneline, limit) {
                 if (1..=MAX_POOLED_LOG_COMMITS).contains(&n) {
-                    return Some((
-                        effective_cwd,
-                        ReadOnlyGitQuery::LogOneline {
-                            rev: rev.unwrap_or_else(|| "HEAD".to_string()),
-                            limit: n,
-                            first_parent,
-                        },
-                    ));
+                    return Some(ReadOnlyGitQuery::LogOneline {
+                        rev: rev.unwrap_or_else(|| "HEAD".to_string()),
+                        limit: n,
+                        first_parent,
+                    });
                 }
             }
             None
@@ -962,12 +1697,9 @@ fn parse_poolable_git_query(
                 {
                     return None;
                 }
-                Some((
-                    effective_cwd,
-                    ReadOnlyGitQuery::ShowBlob {
-                        spec: spec.to_string(),
-                    },
-                ))
+                Some(ReadOnlyGitQuery::ShowBlob {
+                    spec: spec.to_string(),
+                })
             } else {
                 None
             }
@@ -976,10 +1708,10 @@ fn parse_poolable_git_query(
             if rest.len() == 2 && is_safe_rev_token(rest[1]) {
                 let obj = rest[1].to_string();
                 match rest[0] {
-                    "-p" => Some((effective_cwd, ReadOnlyGitQuery::CatFilePretty { obj })),
-                    "-t" => Some((effective_cwd, ReadOnlyGitQuery::CatFileType { obj })),
-                    "-s" => Some((effective_cwd, ReadOnlyGitQuery::CatFileSize { obj })),
-                    "-e" => Some((effective_cwd, ReadOnlyGitQuery::CatFileExists { obj })),
+                    "-p" => Some(ReadOnlyGitQuery::CatFilePretty { obj }),
+                    "-t" => Some(ReadOnlyGitQuery::CatFileType { obj }),
+                    "-s" => Some(ReadOnlyGitQuery::CatFileSize { obj }),
+                    "-e" => Some(ReadOnlyGitQuery::CatFileExists { obj }),
                     _ => None,
                 }
             } else {
@@ -988,21 +1720,21 @@ fn parse_poolable_git_query(
         }
         "ls-files" => {
             let mut nul_sep = false;
-            for tok in rest {
+            for &tok in rest {
                 match tok {
                     "--cached" | "-c" => {}
                     "-z" => nul_sep = true,
                     _ => return None,
                 }
             }
-            Some((effective_cwd, ReadOnlyGitQuery::LsFiles { nul_sep }))
+            Some(ReadOnlyGitQuery::LsFiles { nul_sep })
         }
         "status" => {
             let mut has_machine_fmt = false;
             let mut is_short = false;
             let mut is_porcelain = false;
             let mut flags: u32 = 0;
-            for tok in rest {
+            for &tok in rest {
                 match tok {
                     "--porcelain" | "--porcelain=v1" => {
                         has_machine_fmt = true;
@@ -1047,14 +1779,14 @@ fn parse_poolable_git_query(
             if is_short && !is_porcelain {
                 flags |= crate::blood_accel::ST_FLAG_SHORT_REL;
             }
-            Some((effective_cwd, ReadOnlyGitQuery::Status { flags }))
+            Some(ReadOnlyGitQuery::Status { flags })
         }
         "diff" => {
             let mut mode = crate::blood_accel::DF_MODE_PATCH;
             let mut mode_set = false;
             let mut cached = false;
             let mut revs: Vec<&str> = Vec::new();
-            for tok in rest {
+            for &tok in rest {
                 match tok {
                     "--cached" | "--staged" => cached = true,
                     "--name-only" => {
@@ -1104,23 +1836,17 @@ fn parse_poolable_git_query(
                     }
                     None => String::new(),
                 };
-                Some((
-                    effective_cwd,
-                    ReadOnlyGitQuery::Diff {
-                        rev_a,
-                        rev_b: String::new(),
-                        flags: mode | crate::blood_accel::DF_TARGET_CACHED,
-                    },
-                ))
+                Some(ReadOnlyGitQuery::Diff {
+                    rev_a,
+                    rev_b: String::new(),
+                    flags: mode | crate::blood_accel::DF_TARGET_CACHED,
+                })
             } else if revs.is_empty() {
-                Some((
-                    effective_cwd,
-                    ReadOnlyGitQuery::Diff {
-                        rev_a: String::new(),
-                        rev_b: String::new(),
-                        flags: mode,
-                    },
-                ))
+                Some(ReadOnlyGitQuery::Diff {
+                    rev_a: String::new(),
+                    rev_b: String::new(),
+                    flags: mode,
+                })
             } else if revs.len() == 1 {
                 // Support `git diff [flags] A..B` (strictly 2 dots, not 3-dot symmetric diff).
                 let spec = revs[0];
@@ -1137,14 +1863,11 @@ fn parse_poolable_git_query(
                 {
                     return None;
                 }
-                Some((
-                    effective_cwd,
-                    ReadOnlyGitQuery::Diff {
-                        rev_a: ra.to_string(),
-                        rev_b: rb.to_string(),
-                        flags: mode | crate::blood_accel::DF_TARGET_TREES,
-                    },
-                ))
+                Some(ReadOnlyGitQuery::Diff {
+                    rev_a: ra.to_string(),
+                    rev_b: rb.to_string(),
+                    flags: mode | crate::blood_accel::DF_TARGET_TREES,
+                })
             } else {
                 let ra = revs[0];
                 let rb = revs[1];
@@ -1157,14 +1880,11 @@ fn parse_poolable_git_query(
                 {
                     return None;
                 }
-                Some((
-                    effective_cwd,
-                    ReadOnlyGitQuery::Diff {
-                        rev_a: ra.to_string(),
-                        rev_b: rb.to_string(),
-                        flags: mode | crate::blood_accel::DF_TARGET_TREES,
-                    },
-                ))
+                Some(ReadOnlyGitQuery::Diff {
+                    rev_a: ra.to_string(),
+                    rev_b: rb.to_string(),
+                    flags: mode | crate::blood_accel::DF_TARGET_TREES,
+                })
             }
         }
         _ => None,
@@ -1320,12 +2040,15 @@ pub(crate) fn try_run_inline_fast_git(
     env: &HashMap<OsString, OsString>,
     max_pipe_bytes: usize,
 ) -> Option<ExternalResult> {
-    if is_pool_disabled(env) || has_custom_git_env(env) {
-        return None;
-    }
     let git_exe = cached_path_git_exe(cwd, env)?;
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let (effective_cwd, query) = parse_poolable_git_query(&os_args, cwd)?;
+    if matches!(
+        evaluate_git_acceleration(env, Some(&query)),
+        GitAccelDecision::Bypass(_)
+    ) {
+        return None;
+    }
     let repo = discover_git_repo(&effective_cwd)?;
 
     // 1. Zero-I/O / single-file HEAD metadata queries
@@ -1485,14 +2208,18 @@ pub(crate) fn try_run_pooled_git(
 ) -> Option<ExternalResult> {
     if abort_flag.load(Ordering::Relaxed)
         || deadline.is_some_and(|dl| Instant::now() >= dl)
-        || is_pool_disabled(env)
-        || has_custom_git_env(env)
     {
         return None;
     }
 
     let git_exe = cached_canonical_git_exe(program)?;
     let (effective_cwd, query) = parse_poolable_git_query(args, cwd)?;
+    if matches!(
+        evaluate_git_acceleration(env, Some(&query)),
+        GitAccelDecision::Bypass(_)
+    ) {
+        return None;
+    }
     let repo = discover_git_repo(&effective_cwd)?;
     let git_dir = repo.git_dir;
     let common_git_dir = repo.common_git_dir;
@@ -2335,6 +3062,618 @@ mod tests {
         .is_none());
 
         global_pool().clear_all();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_config_env_classifier_tolerates_zero_and_remote_auth_and_fails_closed() {
+        let mut env = HashMap::new();
+        assert_eq!(
+            evaluate_git_acceleration(&env, None),
+            GitAccelDecision::Allow {
+                benign_injected_config_count: 0
+            }
+        );
+
+        // 1. GIT_CONFIG_COUNT=0 is a provable no-op.
+        env.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("0"));
+        assert_eq!(
+            evaluate_git_acceleration(&env, None),
+            GitAccelDecision::Allow {
+                benign_injected_config_count: 0
+            }
+        );
+
+        // 2. Realistic Codex-style 10-entry explicit HTTP auth + credential helper injection.
+        let codex_entries = [
+            ("credential.helper", ""),
+            ("credential.useHttpPath", "true"),
+            ("credential.https://github.com.helper", "!f() { echo pass; }; f"),
+            ("http.extraHeader", "Authorization: Basic SUPER_SECRET_VAL_1"),
+            (
+                "http.https://x-access-token:SUPER_SECRET_URL_TOKEN@github.com/.extraHeader",
+                "X-Auth: SUPER_SECRET_VAL_2",
+            ),
+            ("http.sslBackend", "schannel"),
+            ("http.version", "HTTP/1.1"),
+            ("https.proxy", "http://127.0.0.1:8080"),
+            ("url.https://github.com/.insteadOf", "git@github.com:"),
+            ("protocol.version", "2"),
+        ];
+        env.clear();
+        env.insert(
+            OsString::from("GIT_CONFIG_COUNT"),
+            OsString::from(codex_entries.len().to_string()),
+        );
+        for (i, (k, v)) in codex_entries.iter().enumerate() {
+            env.insert(OsString::from(format!("GIT_CONFIG_KEY_{i}")), OsString::from(k));
+            env.insert(OsString::from(format!("GIT_CONFIG_VALUE_{i}")), OsString::from(v));
+        }
+        assert_eq!(
+            evaluate_git_acceleration(&env, None),
+            GitAccelDecision::Allow {
+                benign_injected_config_count: 10
+            }
+        );
+
+        // 3. Unknown keys inside credential/http/https/protocol MUST fail closed (no blanket wildcards).
+        for unknown_key in [
+            "credential.unknownFutureKey",
+            "credential.https://github.com.madeUp",
+            "http.unknownTransportKnob",
+            "http.https://github.com/.unknownKnob",
+            "https.sslVerify",
+            "protocol.unknownKnob",
+            "protocol.file.version",
+            "url.insteadOf",
+            "url.https://github.com/.unknownKnob",
+            "core.https://x/.editor",
+        ] {
+            let mut e = HashMap::new();
+            e.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("1"));
+            e.insert(OsString::from("GIT_CONFIG_KEY_0"), OsString::from(unknown_key));
+            e.insert(OsString::from("GIT_CONFIG_VALUE_0"), OsString::from("1"));
+            assert!(
+                matches!(
+                    evaluate_git_acceleration(&e, Some(&ReadOnlyGitQuery::BranchShowCurrent)),
+                    GitAccelDecision::Bypass(GitAccelBypassReason::NonBenignGitConfigKey(_))
+                ),
+                "unknown key {unknown_key} must globally fail closed"
+            );
+        }
+
+        // 4. Redaction never exposes secrets embedded in subsection URLs or invalid keys.
+        let redacted = sanitize_git_config_key(
+            "http.https://x-access-token:SUPER_SECRET_URL_TOKEN@github.com/.extraHeader",
+        );
+        assert_eq!(redacted, "http.<redacted>.extraheader");
+        assert!(!redacted.contains("SUPER_SECRET"));
+        assert!(!redacted.contains("github.com"));
+        assert_eq!(
+            sanitize_git_config_key("bad key with SECRET_TOKEN"),
+            "<invalid-key>"
+        );
+
+        // 5. Global-veto keys MUST fail closed on EVERY operation with credential-safe diagnostics.
+        for bad_key in [
+            "core.autocrlf",
+            "core.quotepath",
+            "core.excludesfile",
+            "core.bare",
+            "core.worktree",
+            "core.pager",
+            "color.ui",
+            "safe.directory",
+            "alias.st",
+            "include.path",
+            "custom.https://user:TOP_SECRET_TOK@corp.internal/.flag",
+        ] {
+            let mut e = HashMap::new();
+            e.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("1"));
+            e.insert(OsString::from("GIT_CONFIG_KEY_0"), OsString::from(bad_key));
+            e.insert(
+                OsString::from("GIT_CONFIG_VALUE_0"),
+                OsString::from("TOP_SECRET_VALUE_999"),
+            );
+            let GitAccelDecision::Bypass(err) =
+                evaluate_git_acceleration(&e, Some(&ReadOnlyGitQuery::BranchShowCurrent))
+            else {
+                panic!("{bad_key} must fail closed");
+            };
+            let summary = err.summary();
+            let json_r = err.json_reason();
+            assert!(!summary.contains("TOP_SECRET"), "{summary}");
+            assert!(!json_r.contains("TOP_SECRET"), "{json_r}");
+            assert!(!summary.contains("corp.internal"), "{summary}");
+            assert!(!json_r.contains("corp.internal"), "{json_r}");
+        }
+
+        // 6. Per-operation scoped rules: `diff.renames` vetoes diff/status, NOT `branch --show-current`;
+        //    `core.abbrev` vetoes `rev-parse --short HEAD` and `log --oneline`, NOT `ls-files` or `rev-parse --short=10 HEAD`.
+        {
+            let mut e = HashMap::new();
+            e.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("1"));
+            e.insert(OsString::from("GIT_CONFIG_KEY_0"), OsString::from("diff.renames"));
+            e.insert(OsString::from("GIT_CONFIG_VALUE_0"), OsString::from("false"));
+            assert!(matches!(
+                evaluate_git_acceleration(&e, Some(&ReadOnlyGitQuery::BranchShowCurrent)),
+                GitAccelDecision::Allow { .. }
+            ));
+            assert!(matches!(
+                evaluate_git_acceleration(
+                    &e,
+                    Some(&ReadOnlyGitQuery::Diff {
+                        rev_a: String::new(),
+                        rev_b: String::new(),
+                        flags: 0,
+                    })
+                ),
+                GitAccelDecision::Bypass(GitAccelBypassReason::ScopedGitConfigKey { .. })
+            ));
+            assert!(matches!(
+                evaluate_git_acceleration(&e, Some(&ReadOnlyGitQuery::Status { flags: 0 })),
+                GitAccelDecision::Bypass(GitAccelBypassReason::ScopedGitConfigKey { .. })
+            ));
+            assert!(matches!(
+                evaluate_git_acceleration(&e, None),
+                GitAccelDecision::Bypass(GitAccelBypassReason::ScopedGitConfigKey { .. })
+            ));
+        }
+        {
+            let mut e = HashMap::new();
+            e.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("1"));
+            e.insert(OsString::from("GIT_CONFIG_KEY_0"), OsString::from("core.abbrev"));
+            e.insert(OsString::from("GIT_CONFIG_VALUE_0"), OsString::from("12"));
+            assert!(matches!(
+                evaluate_git_acceleration(&e, Some(&ReadOnlyGitQuery::LsFiles { nul_sep: false })),
+                GitAccelDecision::Allow { .. }
+            ));
+            assert!(matches!(
+                evaluate_git_acceleration(
+                    &e,
+                    Some(&ReadOnlyGitQuery::RevParse {
+                        rev: "HEAD".to_string(),
+                        short: Some(Some(10)),
+                    })
+                ),
+                GitAccelDecision::Allow { .. }
+            ));
+            assert!(matches!(
+                evaluate_git_acceleration(
+                    &e,
+                    Some(&ReadOnlyGitQuery::RevParse {
+                        rev: "HEAD".to_string(),
+                        short: Some(None),
+                    })
+                ),
+                GitAccelDecision::Bypass(GitAccelBypassReason::ScopedGitConfigKey { .. })
+            ));
+            assert!(matches!(
+                evaluate_git_acceleration(
+                    &e,
+                    Some(&ReadOnlyGitQuery::LogOneline {
+                        rev: "HEAD".to_string(),
+                        limit: 5,
+                        first_parent: false,
+                    })
+                ),
+                GitAccelDecision::Bypass(GitAccelBypassReason::ScopedGitConfigKey { .. })
+            ));
+        }
+
+        // 7. Malformed GIT_CONFIG_COUNT / missing KEY or VALUE / bad key grammar fail closed.
+        for bad_count in ["", "-1", "abc", " 1", "999"] {
+            let mut e = HashMap::new();
+            e.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from(bad_count));
+            assert_eq!(
+                evaluate_git_acceleration(&e, None),
+                GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount),
+                "bad_count={bad_count:?}"
+            );
+        }
+        {
+            let mut e = HashMap::new();
+            e.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("1"));
+            e.insert(OsString::from("GIT_CONFIG_KEY_0"), OsString::from("credential.helper"));
+            // Missing GIT_CONFIG_VALUE_0
+            assert_eq!(
+                evaluate_git_acceleration(&e, None),
+                GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigCount)
+            );
+        }
+        for bad_grammar in ["nodot", "http.", ".helper", "http.bad_underscore", "http..x", "http.1digit"] {
+            assert_eq!(
+                classify_git_config_key(bad_grammar, Some("1")),
+                GitConfigKeyEffect::GlobalVeto,
+                "grammar should reject {bad_grammar:?}"
+            );
+        }
+
+        // 8. Real Git 2.31+/2.56 `GIT_CONFIG_PARAMETERS` forms (`'k'='v'`, `'k'=`, escapes `'\''` & `'\!'`)
+        //    AND legacy `'k=v'` form, plus mixed unsafe and malformed inputs!
+        {
+            let mut e = HashMap::new();
+            e.insert(OsString::from("GIT_CONFIG_PARAMETERS"), OsString::from("   "));
+            assert_eq!(
+                evaluate_git_acceleration(&e, None),
+                GitAccelDecision::Allow {
+                    benign_injected_config_count: 0
+                }
+            );
+            // Exact Git 2.56 output form: `'key'='val'`, `'key'=''`, `'key'=`, and `'\''`/`'\!'` escapes.
+            e.insert(
+                OsString::from("GIT_CONFIG_PARAMETERS"),
+                OsString::from(
+                    r"'http.extraHeader'='Demo' 'core.editor'='a'\''b'\!'c' 'credential.helper'='' 'credential.useHttpPath'=",
+                ),
+            );
+            assert_eq!(
+                evaluate_git_acceleration(&e, None),
+                GitAccelDecision::Allow {
+                    benign_injected_config_count: 4
+                }
+            );
+            // Legacy `'key=val'` form still works.
+            e.insert(
+                OsString::from("GIT_CONFIG_PARAMETERS"),
+                OsString::from("'credential.helper=' 'http.extraHeader=X-Test: 1'"),
+            );
+            assert_eq!(
+                evaluate_git_acceleration(&e, None),
+                GitAccelDecision::Allow {
+                    benign_injected_config_count: 2
+                }
+            );
+            // Mixed safe + unsafe (`core.autocrlf`) fails closed globally.
+            e.insert(
+                OsString::from("GIT_CONFIG_PARAMETERS"),
+                OsString::from("'http.extraHeader'='Demo' 'core.autocrlf'='true'"),
+            );
+            assert_eq!(
+                evaluate_git_acceleration(&e, Some(&ReadOnlyGitQuery::BranchShowCurrent)),
+                GitAccelDecision::Bypass(GitAccelBypassReason::NonBenignGitConfigParameter(
+                    "core.autocrlf".to_string()
+                ))
+            );
+            // Mixed safe + scoped (`core.abbrev=12`) vetoes short-abbrev, allows `ls-files`.
+            e.insert(
+                OsString::from("GIT_CONFIG_PARAMETERS"),
+                OsString::from("'http.extraHeader'='Demo' 'core.abbrev'='12'"),
+            );
+            assert!(matches!(
+                evaluate_git_acceleration(&e, Some(&ReadOnlyGitQuery::LsFiles { nul_sep: false })),
+                GitAccelDecision::Allow { .. }
+            ));
+            assert!(matches!(
+                evaluate_git_acceleration(
+                    &e,
+                    Some(&ReadOnlyGitQuery::RevParse {
+                        rev: "HEAD".to_string(),
+                        short: Some(None),
+                    })
+                ),
+                GitAccelDecision::Bypass(GitAccelBypassReason::ScopedGitConfigParameter { .. })
+            ));
+            // Malformed forms MUST fail closed.
+            for bad_params in [
+                "'unterminated",
+                "'http.extraHeader'=unquoted",
+                "'http.extraHeader'='Demo'junk",
+                "http.extraHeader=Demo",
+                r"'http.extraHeader'='bad'\x'escape'",
+            ] {
+                e.insert(
+                    OsString::from("GIT_CONFIG_PARAMETERS"),
+                    OsString::from(bad_params),
+                );
+                assert_eq!(
+                    evaluate_git_acceleration(&e, None),
+                    GitAccelDecision::Bypass(GitAccelBypassReason::MalformedGitConfigParameters),
+                    "malformed params must fail closed: {bad_params}"
+                );
+            }
+        }
+
+        // 9. Sensitive repo-override env vars always fail closed.
+        for var in [
+            "GIT_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_SHALLOW_FILE",
+        ] {
+            let mut e = HashMap::new();
+            e.insert(OsString::from(var), OsString::from("x"));
+            assert_eq!(
+                evaluate_git_acceleration(&e, None),
+                GitAccelDecision::Bypass(GitAccelBypassReason::SensitiveGitEnvVar(var.to_string()))
+            );
+        }
+
+        // 10. CLI `-c` benign vs scoped vs global veto.
+        assert_eq!(classify_cli_dash_c("color.ui=never"), GitConfigKeyEffect::BenignNonTty);
+        assert_eq!(classify_cli_dash_c("color.status=false"), GitConfigKeyEffect::BenignNonTty);
+        assert_eq!(classify_cli_dash_c("color.diff=auto"), GitConfigKeyEffect::BenignNonTty);
+        assert_eq!(classify_cli_dash_c("core.pager=cat"), GitConfigKeyEffect::BenignNonTty);
+        assert_eq!(classify_cli_dash_c("credential.helper="), GitConfigKeyEffect::AlwaysBenign);
+        assert_eq!(classify_cli_dash_c("credential.useHttpPath"), GitConfigKeyEffect::AlwaysBenign);
+        assert_eq!(classify_cli_dash_c("http.extraHeader=X: 1"), GitConfigKeyEffect::AlwaysBenign);
+        assert_eq!(classify_cli_dash_c("diff.renames=false"), GitConfigKeyEffect::AffectsDiffAndStatus);
+        assert_eq!(classify_cli_dash_c("core.abbrev=12"), GitConfigKeyEffect::AffectsShortAbbrevOnly);
+        assert_eq!(classify_cli_dash_c("color.ui=always"), GitConfigKeyEffect::GlobalVeto);
+        assert_eq!(classify_cli_dash_c("color.ui=true"), GitConfigKeyEffect::GlobalVeto);
+        assert_eq!(classify_cli_dash_c("core.quotepath=false"), GitConfigKeyEffect::GlobalVeto);
+        assert_eq!(classify_cli_dash_c("core.autocrlf=true"), GitConfigKeyEffect::GlobalVeto);
+        assert_eq!(classify_cli_dash_c("http.unknownKey=1"), GitConfigKeyEffect::GlobalVeto);
+    }
+
+    #[test]
+    fn injected_codex_git_config_accelerates_and_non_benign_overrides_warm_cache_with_parity() {
+        let mut base_env = cached_process_env();
+        // Strip any host-injected `GIT_CONFIG_*` (e.g., Codex shells) so every sub-case
+        // below tests its exact intended environment deterministically.
+        base_env.retain(|k, _| {
+            !k.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_CONFIG_")
+        });
+        let Ok(git) = resolve_executable(OsStr::new("git"), Path::new("."), &base_env) else {
+            return;
+        };
+        if !is_real_git_binary(&git) {
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_codex_env_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let run_git = |args: &[&str], env_map: &HashMap<OsString, OsString>| -> std::process::Output {
+            let mut cmd = Command::new(&git);
+            cmd.args(args)
+                .current_dir(&base)
+                .env_clear()
+                .envs(env_map)
+                .creation_flags(DETACHED_PROCESS);
+            cmd.output().unwrap()
+        };
+
+        for setup in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "CodexParity"][..],
+            &["config", "user.email", "codex@test.local"][..],
+            &["config", "core.autocrlf", "false"][..],
+            &["config", "core.excludesfile", ""][..],
+        ] {
+            assert!(run_git(setup, &base_env).status.success());
+        }
+        std::fs::write(base.join("one.txt"), b"hello\n").unwrap();
+        assert!(run_git(&["add", "."], &base_env).status.success());
+        assert!(run_git(&["commit", "-q", "-m", "c1"], &base_env).status.success());
+        std::fs::write(base.join("one.txt"), b"hello\nworld\n").unwrap();
+        assert!(run_git(&["add", "."], &base_env).status.success());
+        assert!(run_git(&["commit", "-q", "-m", "c2"], &base_env).status.success());
+
+        // Build realistic Codex 10-entry injected remote-auth environment.
+        let mut codex_env = base_env.clone();
+        let entries = [
+            ("credential.helper", ""),
+            ("credential.useHttpPath", "true"),
+            ("credential.https://github.com.helper", "!echo ok"),
+            ("http.extraHeader", "X-Codex-Auth-Test: preserved-token-value"),
+            ("http.https://github.com/.extraHeader", "X-Scope: repo"),
+            ("http.sslBackend", "schannel"),
+            ("http.version", "HTTP/1.1"),
+            ("https.proxy", ""),
+            ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
+            ("protocol.version", "2"),
+        ];
+        codex_env.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("10"));
+        for (i, (k, v)) in entries.iter().enumerate() {
+            codex_env.insert(OsString::from(format!("GIT_CONFIG_KEY_{i}")), OsString::from(k));
+            codex_env.insert(OsString::from(format!("GIT_CONFIG_VALUE_{i}")), OsString::from(v));
+        }
+
+        // Diagnose must report active Git acceleration + 10 tolerated entries (zero secrets).
+        let diag = diagnose_git_acceleration(&base, &codex_env);
+        assert!(diag.git_pool_ready, "expected git_pool_ready under Codex env: {:?}", diag.bypass_reason);
+        assert_eq!(diag.benign_injected_config_count, 10);
+        assert!(diag.bypass_reason.is_none());
+
+        let abort = AtomicBool::new(false);
+        let cases: &[&[&str]] = &[
+            &["rev-parse", "--short", "HEAD"],
+            &["branch", "--show-current"],
+            &["log", "-n", "2", "--oneline"],
+            &["-c", "color.ui=never", "-c", "core.pager=cat", "rev-parse", "--short", "HEAD"],
+        ];
+        for args in cases {
+            let expected = run_git(args, &codex_env);
+            assert!(expected.status.success());
+            let actual = try_run_pooled_git(
+                &git,
+                &os_args(args),
+                &base,
+                &codex_env,
+                None,
+                &abort,
+                1024 * 1024,
+                None,
+            )
+            .unwrap_or_else(|| panic!("expected accelerated hit under Codex env for {:?}", args));
+            assert_eq!(actual.stdout, expected.stdout, "parity mismatch for {:?}", args);
+        }
+
+        // If Blood DLL is active in this build, also verify Blood-only commands (`ls-files`, `status`, `diff`) accelerate under Codex env!
+        if crate::blood_accel::status_info().is_some() {
+            for args in [
+                &["ls-files"][..],
+                &["status", "--porcelain=v1", "-b"][..],
+                &["-c", "color.status=false", "status", "-sb"][..],
+                &["diff", "--stat", "HEAD~1", "HEAD"][..],
+            ] {
+                let expected = run_git(args, &codex_env);
+                assert!(expected.status.success());
+                let actual = try_run_pooled_git(
+                    &git,
+                    &os_args(args),
+                    &base,
+                    &codex_env,
+                    None,
+                    &abort,
+                    1024 * 1024,
+                    None,
+                )
+                .unwrap_or_else(|| panic!("expected Blood hit under Codex env for {:?}", args));
+                assert_eq!(actual.stdout, expected.stdout, "Blood parity mismatch for {:?}", args);
+            }
+        }
+
+        // Cache correctness & config precedence: now inject non-benign `core.abbrev=12` on top of
+        // the already-warm cache! Must bypass acceleration AND return the 12-char hash via git.exe.
+        let mut abbrev_env = base_env.clone();
+        abbrev_env.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("1"));
+        abbrev_env.insert(OsString::from("GIT_CONFIG_KEY_0"), OsString::from("core.abbrev"));
+        abbrev_env.insert(OsString::from("GIT_CONFIG_VALUE_0"), OsString::from("12"));
+        assert!(
+            try_run_pooled_git(
+                &git,
+                &os_args(&["rev-parse", "--short", "HEAD"]),
+                &base,
+                &abbrev_env,
+                None,
+                &abort,
+                1024 * 1024,
+                None,
+            )
+            .is_none(),
+            "core.abbrev=12 must bypass warm cache and fall back to git.exe"
+        );
+        let expected_12 = run_git(&["rev-parse", "--short", "HEAD"], &abbrev_env);
+        let actual_12 = run_external::<std::io::Empty>(
+            &git,
+            &os_args(&["rev-parse", "--short", "HEAD"]),
+            &base,
+            &abbrev_env,
+            None,
+            None,
+            &abort,
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual_12.exit_code, 0);
+        assert_eq!(actual_12.stdout, expected_12.stdout);
+        assert_eq!(String::from_utf8(actual_12.stdout).unwrap().trim().len(), 12);
+
+        // Per-operation scoped config: `diff.renames=false` still accelerates `branch --show-current`
+        // while failing closed on `diff --stat` and `status --porcelain`.
+        let mut renames_env = base_env.clone();
+        renames_env.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("1"));
+        renames_env.insert(OsString::from("GIT_CONFIG_KEY_0"), OsString::from("diff.renames"));
+        renames_env.insert(OsString::from("GIT_CONFIG_VALUE_0"), OsString::from("false"));
+        let br_hit = try_run_pooled_git(
+            &git,
+            &os_args(&["branch", "--show-current"]),
+            &base,
+            &renames_env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("diff.renames must not block branch --show-current");
+        assert_eq!(br_hit.stdout, b"main\n");
+        assert!(try_run_pooled_git(
+            &git,
+            &os_args(&["diff", "--stat", "HEAD~1", "HEAD"]),
+            &base,
+            &renames_env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .is_none());
+
+        // Real Git-generated `GIT_CONFIG_PARAMETERS` end-to-end test: capture the exact string
+        // emitted by the host's `git.exe -c ...` and prove fastsh parses and accelerates it cleanly.
+        let mut params_env = base_env.clone();
+        params_env.insert(
+            OsString::from("GIT_CONFIG_PARAMETERS"),
+            OsString::from(
+                r"'http.extraHeader'='Demo' 'core.editor'='a'\''b'\!'c' 'credential.helper'='' 'credential.useHttpPath'=",
+            ),
+        );
+        let expected_p = run_git(&["rev-parse", "--short", "HEAD"], &params_env);
+        assert!(expected_p.status.success());
+        let actual_p = try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "--short", "HEAD"]),
+            &base,
+            &params_env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("real Git 2.31+ GIT_CONFIG_PARAMETERS format must accelerate cleanly");
+        assert_eq!(actual_p.stdout, expected_p.stdout);
+
+        // External Git commands must preserve all injected auth/credential config verbatim.
+        let ext_cfg = run_external::<std::io::Empty>(
+            &git,
+            &os_args(&["config", "--get", "http.extraHeader"]),
+            &base,
+            &codex_env,
+            None,
+            None,
+            &abort,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ext_cfg.exit_code, 0);
+        assert_eq!(
+            String::from_utf8(ext_cfg.stdout).unwrap().trim(),
+            "X-Codex-Auth-Test: preserved-token-value"
+        );
+
+        // Malformed GIT_CONFIG_COUNT must fall back and preserve real git's non-zero exit code.
+        let mut bad_env = base_env.clone();
+        bad_env.insert(OsString::from("GIT_CONFIG_COUNT"), OsString::from("1"));
+        bad_env.insert(OsString::from("GIT_CONFIG_KEY_0"), OsString::from("credential.helper"));
+        assert!(try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "HEAD"]),
+            &base,
+            &bad_env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .is_none());
+        let bad_res = run_external::<std::io::Empty>(
+            &git,
+            &os_args(&["rev-parse", "HEAD"]),
+            &base,
+            &bad_env,
+            None,
+            None,
+            &abort,
+            None,
+        )
+        .unwrap();
+        assert_ne!(bad_res.exit_code, 0);
+
+        global_pool().clear_all();
+        crate::blood_accel::clear_cache_for_tests();
         let _ = std::fs::remove_dir_all(&base);
     }
 }
