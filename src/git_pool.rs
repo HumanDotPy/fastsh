@@ -1,9 +1,14 @@
-//! Bounded persistent pool of authoritative read-only `git cat-file` workers.
+//! Bounded persistent pool of authoritative read-only `git cat-file` workers and
+//! worktree/HEAD metadata fast paths.
 //!
-//! Accelerates repeated pure read-only Git queries (`git rev-parse <rev>`,
-//! `git show <rev>:<path>` for blobs, and `git cat-file -p/-t/-s/-e <obj>`) from
-//! ~40-80 ms per Windows process spawn down to ~1 ms per query without re-implementing
-//! Git internals or touching mutable operations.
+//! Accelerates repeated pure read-only Git queries:
+//! - `git rev-parse [--verify] [-q] [--short[=N]] <rev>`
+//! - `git rev-parse --show-toplevel | --is-inside-work-tree | --abbrev-ref HEAD`
+//! - `git branch --show-current` and `git symbolic-ref --short HEAD`
+//! - `git log [-n N | -N] --oneline [--no-decorate] [--first-parent] [<rev>]`
+//! - `git show <rev>:<path>` (blobs) and `git cat-file -p/-t/-s/-e <obj>`
+//! from ~80-110 ms per Windows process spawn down to ~0.3-2 ms per query without
+//! touching mutable operations.
 //!
 //! Safety & correctness guarantees:
 //! - Always delegates to the real resolved `git.exe` binary.
@@ -19,7 +24,7 @@
 //!   non-blob object (e.g. `git show HEAD:dir`), missing/ambiguous ref, custom Git env var,
 //!   or I/O error so exit codes and stderr stay 100% identical to Git.
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::AsRawHandle;
@@ -46,6 +51,8 @@ const MAX_POOLED_WORKERS: usize = 6;
 const DEFAULT_WORKER_IDLE_TTL_SECS: u64 = 600;
 const MAX_WORKER_IDLE_TTL_SECS: u64 = 3600;
 const MAX_DRAIN_BLOB_BYTES: usize = 32 * 1024 * 1024;
+const MAX_POOLED_LOG_COMMITS: usize = 64;
+const MAX_COMMIT_OBJECT_BYTES: usize = 256 * 1024;
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
 
 fn worker_idle_ttl(env: &HashMap<OsString, OsString>) -> Duration {
@@ -76,7 +83,13 @@ struct PoolKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadOnlyGitQuery {
-    RevParse { rev: String },
+    RevParse { rev: String, short: Option<Option<usize>> },
+    RevParseShowToplevel,
+    RevParseIsInsideWorkTree,
+    RevParseAbbrevRefHead,
+    BranchShowCurrent,
+    SymbolicRefShortHead,
+    LogOneline { rev: String, limit: usize, first_parent: bool },
     ShowBlob { spec: String },
     CatFilePretty { obj: String },
     CatFileType { obj: String },
@@ -261,6 +274,68 @@ impl PooledWorker {
         }
         Ok(Some((out, size.saturating_sub(keep))))
     }
+
+    fn query_commit(&mut self, spec: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        self.stdin
+            .write_all(spec.as_bytes())
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("git_pool write failed: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("git_pool read failed: {e}"))?;
+        if n == 0 {
+            return Err("git_pool EOF".to_string());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() != 3
+            || parts[0].len() != 40
+            || !parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            self.last_used = Instant::now();
+            return Ok(None);
+        }
+        let oid = parts[0].to_string();
+        let obj_type = parts[1];
+        let size = parts[2]
+            .parse::<usize>()
+            .map_err(|_| format!("git_pool bad commit size: {trimmed}"))?;
+        if size > MAX_DRAIN_BLOB_BYTES {
+            return Err("git_pool commit exceeds drain cap".to_string());
+        }
+        let keep = if obj_type == "commit" && size <= MAX_COMMIT_OBJECT_BYTES {
+            size
+        } else {
+            0
+        };
+        let mut out = vec![0u8; keep];
+        if keep > 0 {
+            self.stdout
+                .read_exact(&mut out)
+                .map_err(|e| format!("git_pool read commit failed: {e}"))?;
+        }
+        let mut rem = size - keep;
+        let mut discard = [0u8; 8192];
+        while rem > 0 {
+            let chunk = rem.min(discard.len());
+            self.stdout
+                .read_exact(&mut discard[..chunk])
+                .map_err(|e| format!("git_pool drain commit failed: {e}"))?;
+            rem -= chunk;
+        }
+        let mut lf = [0u8; 1];
+        self.stdout
+            .read_exact(&mut lf)
+            .map_err(|e| format!("git_pool trailing lf failed: {e}"))?;
+        self.last_used = Instant::now();
+        if obj_type != "commit" || size > MAX_COMMIT_OBJECT_BYTES {
+            return Ok(None);
+        }
+        Ok(Some((oid, out)))
+    }
 }
 
 impl Drop for PooledWorker {
@@ -433,27 +508,43 @@ fn is_real_git_binary(program: &Path) -> bool {
     cached_canonical_git_exe(program).is_some()
 }
 
-/// Resolves `(canonical_git_dir, canonical_common_git_dir)` for `dir`, supporting both normal
-/// `.git/` directories and linked worktree `.git` gitdir pointer files.
-/// Caches canonicalized paths keyed by `.git` path + handle-free `(size, mtime, is_dir)` stat.
-pub(crate) fn discover_git_dirs(start_dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    type GitDirCache = HashMap<PathBuf, (u64, Option<u128>, bool, PathBuf, PathBuf)>;
+#[derive(Debug, Clone)]
+pub(crate) struct GitRepoDirs {
+    pub(crate) worktree_root: PathBuf,
+    pub(crate) git_dir: PathBuf,
+    pub(crate) common_git_dir: PathBuf,
+}
+
+/// Resolves `(worktree_root, canonical_git_dir, canonical_common_git_dir)` for `start_dir`,
+/// supporting both normal `.git/` directories and linked worktree `.git` pointer files.
+/// Returns `None` if `start_dir` is inside a `.git` metadata directory or outside any repo.
+pub(crate) fn discover_git_repo(start_dir: &Path) -> Option<GitRepoDirs> {
+    type GitDirCache = HashMap<PathBuf, (u64, Option<u128>, bool, GitRepoDirs)>;
     static CACHE: OnceLock<RwLock<GitDirCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
 
     let mut cur = start_dir.to_path_buf();
+    // Guard: if any path component of start_dir is literally ".git", fall back to git.exe.
+    if cur
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        return None;
+    }
+
     loop {
         let dot_git = cur.join(".git");
         if let Some((len, mt, is_dir)) = fast_stat_path(&dot_git) {
             {
                 let guard = cache.read();
-                if let Some((c_len, c_mt, c_dir, gd, cd)) = guard.get(&dot_git) {
+                if let Some((c_len, c_mt, c_dir, dirs)) = guard.get(&dot_git) {
                     if *c_len == len && *c_mt == mt && *c_dir == is_dir {
-                        return Some((gd.clone(), cd.clone()));
+                        return Some(dirs.clone());
                     }
                 }
             }
-            let resolved = if is_dir {
+            let worktree_root = std::fs::canonicalize(&cur).ok()?;
+            let (git_dir, common_git_dir) = if is_dir {
                 let canon = std::fs::canonicalize(&dot_git).ok()?;
                 (canon.clone(), canon)
             } else {
@@ -480,20 +571,186 @@ pub(crate) fn discover_git_dirs(start_dir: &Path) -> Option<(PathBuf, PathBuf)> 
                 };
                 (git_dir, common_dir)
             };
+            let resolved = GitRepoDirs {
+                worktree_root,
+                git_dir,
+                common_git_dir,
+            };
             let mut guard = cache.write();
             if guard.len() >= 64 {
                 guard.clear();
             }
-            guard.insert(
-                dot_git,
-                (len, mt, is_dir, resolved.0.clone(), resolved.1.clone()),
-            );
+            guard.insert(dot_git, (len, mt, is_dir, resolved.clone()));
             return Some(resolved);
         }
         if !cur.pop() {
             return None;
         }
     }
+}
+
+pub(crate) fn discover_git_dirs(start_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let r = discover_git_repo(start_dir)?;
+    Some((r.git_dir, r.common_git_dir))
+}
+
+#[derive(Debug, Clone)]
+enum HeadState {
+    Branch(String),
+    Detached,
+}
+
+fn read_head_state(git_dir: &Path) -> Option<HeadState> {
+    let text = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("ref: refs/heads/") {
+        if !rest.is_empty() && !rest.contains(['\r', '\n', '\0']) {
+            return Some(HeadState::Branch(rest.to_string()));
+        }
+        return None;
+    }
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(HeadState::Detached);
+    }
+    None
+}
+
+/// Checks whether repo config or user global gitconfig configures `log.decorate` explicitly,
+/// in which case `git log --oneline` may emit decorations even when piped.
+fn has_custom_log_decorate(common_git_dir: &Path) -> bool {
+    let check_file = |p: PathBuf| -> bool {
+        let Ok(text) = std::fs::read_to_string(p) else {
+            return false;
+        };
+        text.lines().any(|l| {
+            let t = l.trim();
+            !t.starts_with('#')
+                && !t.starts_with(';')
+                && t.to_ascii_lowercase().starts_with("decorate")
+                && t.contains('=')
+        })
+    };
+    if check_file(common_git_dir.join("config")) {
+        return true;
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        if check_file(PathBuf::from(home).join(".gitconfig")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Caches Git's exact authoritative short-hash length for a repository, invalidated whenever
+/// `objects/pack` or `config` changes. Populated once per repo via `git rev-parse --short HEAD`.
+fn repo_abbrev_len(git_exe: &Path, git_dir: &Path, common_git_dir: &Path) -> Option<usize> {
+    type AbbrevCache = HashMap<PathBuf, (Option<u128>, Option<u128>, usize)>;
+    static CACHE: OnceLock<RwLock<AbbrevCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+
+    let pack_dir = common_git_dir.join("objects").join("pack");
+    let pack_mt = fast_stat_path(&pack_dir).and_then(|(_, mt, _)| mt);
+    let cfg_mt = fast_stat_path(&common_git_dir.join("config")).and_then(|(_, mt, _)| mt);
+
+    {
+        let guard = cache.read();
+        if let Some((c_pack, c_cfg, len)) = guard.get(common_git_dir) {
+            if *c_pack == pack_mt && *c_cfg == cfg_mt {
+                return Some(*len);
+            }
+        }
+    }
+
+    let git_dir_arg = strip_verbatim_prefix(git_dir);
+    let out = Command::new(git_exe)
+        .arg("--git-dir")
+        .arg(&git_dir_arg)
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(std::env::temp_dir())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = std::str::from_utf8(&out.stdout).ok()?.trim();
+    if s.len() < 4 || s.len() > 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let abbrev = s.len();
+    let mut guard = cache.write();
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert(common_git_dir.to_path_buf(), (pack_mt, cfg_mt, abbrev));
+    Some(abbrev)
+}
+
+struct ParsedCommit {
+    parents: Vec<String>,
+    commit_ts: i64,
+    subject: String,
+}
+
+fn parse_commit_object(raw: &[u8]) -> Option<ParsedCommit> {
+    // Split headers from body at first "\n\n".
+    let split_pos = raw.windows(2).position(|w| w == b"\n\n")?;
+    let header_bytes = &raw[..split_pos];
+    let body_bytes = &raw[split_pos + 2..];
+    let headers = std::str::from_utf8(header_bytes).ok()?;
+    let body = std::str::from_utf8(body_bytes).ok()?;
+
+    let mut parents = Vec::new();
+    let mut commit_ts: Option<i64> = None;
+    for line in headers.lines() {
+        if let Some(p) = line.strip_prefix("parent ") {
+            let p = p.trim();
+            if p.len() == 40 && p.bytes().all(|b| b.is_ascii_hexdigit()) {
+                parents.push(p.to_string());
+            } else {
+                return None;
+            }
+        } else if line.starts_with("encoding ") {
+            // Non-UTF-8 commit encoding: let git.exe handle transcoding.
+            let enc = line["encoding ".len()..].trim();
+            if !enc.eq_ignore_ascii_case("utf-8") && !enc.eq_ignore_ascii_case("utf8") {
+                return None;
+            }
+        } else if let Some(rest) = line.strip_prefix("committer ") {
+            // Format: "Name <email> <unix_ts> <tz>"
+            let mut parts = rest.rsplitn(3, ' ');
+            let _tz = parts.next()?;
+            let ts_str = parts.next()?;
+            commit_ts = ts_str.parse::<i64>().ok();
+        }
+    }
+
+    // Git's `--oneline` subject: skip leading empty lines, take lines up to first blank line,
+    // joining them with a single space.
+    let mut subj_lines: Vec<&str> = Vec::new();
+    let mut started = false;
+    for line in body.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
+            if started {
+                break;
+            }
+            continue;
+        }
+        started = true;
+        subj_lines.push(trimmed);
+    }
+    let subject = subj_lines.join(" ");
+    Some(ParsedCommit {
+        parents,
+        commit_ts: commit_ts?,
+        subject,
+    })
 }
 
 fn is_safe_rev_token(s: &str) -> bool {
@@ -552,26 +809,137 @@ fn parse_poolable_git_query(
 
     match subcmd {
         "rev-parse" => {
-            // Only unambiguous single-revision `git rev-parse [--verify] [-q|--quiet] <rev>`.
+            if rest.len() == 1 {
+                match rest[0] {
+                    "--show-toplevel" => {
+                        return Some((effective_cwd, ReadOnlyGitQuery::RevParseShowToplevel));
+                    }
+                    "--is-inside-work-tree" => {
+                        return Some((effective_cwd, ReadOnlyGitQuery::RevParseIsInsideWorkTree));
+                    }
+                    _ => {}
+                }
+            }
+            // `git rev-parse [--verify] [-q|--quiet] [--abbrev-ref HEAD | --short[=N] <rev> | <rev>]`
             let mut r_idx = 0usize;
+            let mut short_opt: Option<Option<usize>> = None;
+            let mut abbrev_ref = false;
             while r_idx + 1 < rest.len() {
-                if matches!(rest[r_idx], "--verify" | "-q" | "--quiet") {
+                let tok = rest[r_idx];
+                if matches!(tok, "--verify" | "-q" | "--quiet") {
+                    r_idx += 1;
+                } else if tok == "--short" && short_opt.is_none() && !abbrev_ref {
+                    short_opt = Some(None);
+                    r_idx += 1;
+                } else if let Some(n_str) = tok.strip_prefix("--short=") {
+                    if short_opt.is_some() || abbrev_ref {
+                        return None;
+                    }
+                    let n = n_str.parse::<usize>().ok()?;
+                    if !(4..=40).contains(&n) {
+                        return None;
+                    }
+                    short_opt = Some(Some(n));
+                    r_idx += 1;
+                } else if tok == "--abbrev-ref" && short_opt.is_none() && !abbrev_ref {
+                    abbrev_ref = true;
                     r_idx += 1;
                 } else {
                     return None;
                 }
             }
-            if r_idx + 1 == rest.len() && is_safe_rev_token(rest[r_idx]) && !rest[r_idx].contains(':')
-            {
-                Some((
-                    effective_cwd,
-                    ReadOnlyGitQuery::RevParse {
-                        rev: rest[r_idx].to_string(),
-                    },
-                ))
+            if r_idx + 1 == rest.len() {
+                let target = rest[r_idx];
+                if abbrev_ref {
+                    if target == "HEAD" {
+                        return Some((effective_cwd, ReadOnlyGitQuery::RevParseAbbrevRefHead));
+                    }
+                    return None;
+                }
+                if is_safe_rev_token(target) && !target.contains(':') {
+                    return Some((
+                        effective_cwd,
+                        ReadOnlyGitQuery::RevParse {
+                            rev: target.to_string(),
+                            short: short_opt,
+                        },
+                    ));
+                }
+            }
+            None
+        }
+        "branch" => {
+            if rest.as_slice() == ["--show-current"] {
+                Some((effective_cwd, ReadOnlyGitQuery::BranchShowCurrent))
             } else {
                 None
             }
+        }
+        "symbolic-ref" => {
+            if rest.as_slice() == ["--short", "HEAD"] {
+                Some((effective_cwd, ReadOnlyGitQuery::SymbolicRefShortHead))
+            } else {
+                None
+            }
+        }
+        "log" => {
+            // Simple bounded `git log -n N --oneline [--no-decorate] [--first-parent] [<rev>]`
+            let mut oneline = false;
+            let mut first_parent = false;
+            let mut limit: Option<usize> = None;
+            let mut rev: Option<String> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let tok = rest[i];
+                if tok == "--oneline" {
+                    oneline = true;
+                    i += 1;
+                } else if tok == "--no-decorate" {
+                    i += 1;
+                } else if tok == "--first-parent" {
+                    first_parent = true;
+                    i += 1;
+                } else if tok == "-n" || tok == "--max-count" {
+                    let n_str = *rest.get(i + 1)?;
+                    let n = n_str.parse::<usize>().ok()?;
+                    limit = Some(n);
+                    i += 2;
+                } else if let Some(n_str) = tok
+                    .strip_prefix("-n")
+                    .or_else(|| tok.strip_prefix("--max-count="))
+                {
+                    let n = n_str.parse::<usize>().ok()?;
+                    limit = Some(n);
+                    i += 1;
+                } else if let Some(n_str) = tok.strip_prefix('-') {
+                    if !n_str.is_empty() && n_str.bytes().all(|b| b.is_ascii_digit()) {
+                        let n = n_str.parse::<usize>().ok()?;
+                        limit = Some(n);
+                        i += 1;
+                    } else {
+                        return None;
+                    }
+                } else if rev.is_none() && is_safe_rev_token(tok) && !tok.contains(':') {
+                    // Reject anything that looks like a file path or range; check safe rev token.
+                    rev = Some(tok.to_string());
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+            if let (true, Some(n)) = (oneline, limit) {
+                if (1..=MAX_POOLED_LOG_COMMITS).contains(&n) {
+                    return Some((
+                        effective_cwd,
+                        ReadOnlyGitQuery::LogOneline {
+                            rev: rev.unwrap_or_else(|| "HEAD".to_string()),
+                            limit: n,
+                            first_parent,
+                        },
+                    ));
+                }
+            }
+            None
         }
         "show" => {
             // Only `git show <rev>:<repo-root-path>` (no relative `./` or `../` paths after `:`).
@@ -702,17 +1070,111 @@ pub(crate) fn try_run_pooled_git(
 
     let git_exe = cached_canonical_git_exe(program)?;
     let (effective_cwd, query) = parse_poolable_git_query(args, cwd)?;
-    let (git_dir, common_git_dir) = discover_git_dirs(&effective_cwd)?;
+    let repo = discover_git_repo(&effective_cwd)?;
+    let git_dir = repo.git_dir;
+    let common_git_dir = repo.common_git_dir;
     let idle_ttl = worker_idle_ttl(env);
 
-    let kind = match &query {
-        ReadOnlyGitQuery::ShowBlob { .. } | ReadOnlyGitQuery::CatFilePretty { .. } => {
-            WorkerKind::Batch
+    // Pure metadata / HEAD queries that require zero git.exe worker spawn.
+    match &query {
+        ReadOnlyGitQuery::RevParseShowToplevel => {
+            let p = strip_verbatim_prefix(&repo.worktree_root)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut stdout = p.into_bytes();
+            stdout.push(b'\n');
+            if let Some(t) = tap {
+                t.send(Stream::Stdout, &stdout);
+            }
+            return Some(ExternalResult {
+                stdout,
+                stderr: Vec::new(),
+                truncated_stdout_bytes: 0,
+                truncated_stderr_bytes: 0,
+                exit_code: 0,
+                reaped_helpers: 0,
+                timed_out: false,
+            });
         }
+        ReadOnlyGitQuery::RevParseIsInsideWorkTree => {
+            let stdout = b"true\n".to_vec();
+            if let Some(t) = tap {
+                t.send(Stream::Stdout, &stdout);
+            }
+            return Some(ExternalResult {
+                stdout,
+                stderr: Vec::new(),
+                truncated_stdout_bytes: 0,
+                truncated_stderr_bytes: 0,
+                exit_code: 0,
+                reaped_helpers: 0,
+                timed_out: false,
+            });
+        }
+        ReadOnlyGitQuery::BranchShowCurrent => {
+            let stdout = match read_head_state(&git_dir)? {
+                HeadState::Branch(mut b) => {
+                    b.push('\n');
+                    b.into_bytes()
+                }
+                HeadState::Detached => Vec::new(),
+            };
+            if let Some(t) = tap {
+                if !stdout.is_empty() {
+                    t.send(Stream::Stdout, &stdout);
+                }
+            }
+            return Some(ExternalResult {
+                stdout,
+                stderr: Vec::new(),
+                truncated_stdout_bytes: 0,
+                truncated_stderr_bytes: 0,
+                exit_code: 0,
+                reaped_helpers: 0,
+                timed_out: false,
+            });
+        }
+        ReadOnlyGitQuery::SymbolicRefShortHead => {
+            let HeadState::Branch(mut b) = read_head_state(&git_dir)? else {
+                return None;
+            };
+            b.push('\n');
+            let stdout = b.into_bytes();
+            if let Some(t) = tap {
+                t.send(Stream::Stdout, &stdout);
+            }
+            return Some(ExternalResult {
+                stdout,
+                stderr: Vec::new(),
+                truncated_stdout_bytes: 0,
+                truncated_stderr_bytes: 0,
+                exit_code: 0,
+                reaped_helpers: 0,
+                timed_out: false,
+            });
+        }
+        _ => {}
+    }
+
+    if matches!(query, ReadOnlyGitQuery::LogOneline { .. })
+        && has_custom_log_decorate(&common_git_dir)
+    {
+        return None;
+    }
+
+    let kind = match &query {
+        ReadOnlyGitQuery::ShowBlob { .. }
+        | ReadOnlyGitQuery::CatFilePretty { .. }
+        | ReadOnlyGitQuery::LogOneline { .. } => WorkerKind::Batch,
         ReadOnlyGitQuery::RevParse { .. }
+        | ReadOnlyGitQuery::RevParseAbbrevRefHead
         | ReadOnlyGitQuery::CatFileType { .. }
         | ReadOnlyGitQuery::CatFileSize { .. }
         | ReadOnlyGitQuery::CatFileExists { .. } => WorkerKind::BatchCheck,
+        ReadOnlyGitQuery::RevParseShowToplevel
+        | ReadOnlyGitQuery::RevParseIsInsideWorkTree
+        | ReadOnlyGitQuery::BranchShowCurrent
+        | ReadOnlyGitQuery::SymbolicRefShortHead => unreachable!(),
     };
 
     let key = PoolKey {
@@ -739,9 +1201,27 @@ pub(crate) fn try_run_pooled_git(
 
     let worker = guard.as_mut()?;
     let (stdout, truncated) = match query {
-        ReadOnlyGitQuery::RevParse { rev } => match worker.query_check(&rev) {
+        ReadOnlyGitQuery::RevParse { rev, short } => match worker.query_check(&rev) {
             Ok(Some((oid, _, _))) => {
-                let mut bytes = oid.into_bytes();
+                let rendered = if let Some(explicit_len) = short {
+                    let target_len = match explicit_len {
+                        Some(n) => n,
+                        None => repo_abbrev_len(&git_exe, &git_dir, &common_git_dir)?,
+                    };
+                    let prefix = &oid[..target_len.min(oid.len())];
+                    // Verify uniqueness authoritatively via the warm cat-file worker.
+                    match worker.query_check(prefix) {
+                        Ok(Some((resolved, _, _))) if resolved == oid => prefix.to_string(),
+                        Ok(_) => return None,
+                        Err(_) => {
+                            *guard = None;
+                            return None;
+                        }
+                    }
+                } else {
+                    oid
+                };
+                let mut bytes = rendered.into_bytes();
                 bytes.push(b'\n');
                 (bytes, 0)
             }
@@ -751,6 +1231,113 @@ pub(crate) fn try_run_pooled_git(
                 return None;
             }
         },
+        ReadOnlyGitQuery::RevParseAbbrevRefHead => {
+            // Confirm HEAD resolves to a real object (unborn branch must fail via git.exe).
+            match worker.query_check("HEAD") {
+                Ok(Some(_)) => match read_head_state(&git_dir)? {
+                    HeadState::Branch(mut b) => {
+                        b.push('\n');
+                        (b.into_bytes(), 0)
+                    }
+                    HeadState::Detached => (b"HEAD\n".to_vec(), 0),
+                },
+                Ok(None) => return None,
+                Err(_) => {
+                    *guard = None;
+                    return None;
+                }
+            }
+        }
+        ReadOnlyGitQuery::LogOneline {
+            rev,
+            limit,
+            first_parent,
+        } => {
+            let abbrev = repo_abbrev_len(&git_exe, &git_dir, &common_git_dir)?;
+            let mut visited: HashSet<String> = HashSet::with_capacity(limit * 2);
+            let mut lines: Vec<u8> = Vec::with_capacity(limit * 80);
+
+            if first_parent {
+                let mut cur_spec = rev;
+                for _ in 0..limit {
+                    let (oid, raw) = match worker.query_commit(&cur_spec) {
+                        Ok(Some(pair)) => pair,
+                        Ok(None) => return None,
+                        Err(_) => {
+                            *guard = None;
+                            return None;
+                        }
+                    };
+                    let parsed = parse_commit_object(&raw)?;
+                    let short_oid = &oid[..abbrev.min(oid.len())];
+                    lines.extend_from_slice(short_oid.as_bytes());
+                    lines.push(b' ');
+                    lines.extend_from_slice(parsed.subject.as_bytes());
+                    lines.push(b'\n');
+                    let Some(next_p) = parsed.parents.into_iter().next() else {
+                        break;
+                    };
+                    cur_spec = next_p;
+                }
+            } else {
+                // Commit-date priority walk matching Git's default `git log` traversal across merges.
+                let (head_oid, head_raw) = match worker.query_commit(&rev) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => return None,
+                    Err(_) => {
+                        *guard = None;
+                        return None;
+                    }
+                };
+                let head_parsed = parse_commit_object(&head_raw)?;
+                let mut seq: usize = usize::MAX;
+                let mut heap: BinaryHeap<(i64, usize, String)> = BinaryHeap::new();
+                let mut parsed_cache: HashMap<String, ParsedCommit> = HashMap::new();
+                visited.insert(head_oid.clone());
+                heap.push((head_parsed.commit_ts, seq, head_oid.clone()));
+                parsed_cache.insert(head_oid, head_parsed);
+
+                let mut emitted = 0usize;
+                while emitted < limit {
+                    let Some((_, _, oid)) = heap.pop() else {
+                        break;
+                    };
+                    let parsed = parsed_cache.remove(&oid)?;
+                    let short_oid = &oid[..abbrev.min(oid.len())];
+                    lines.extend_from_slice(short_oid.as_bytes());
+                    lines.push(b' ');
+                    lines.extend_from_slice(parsed.subject.as_bytes());
+                    lines.push(b'\n');
+                    emitted += 1;
+                    if emitted >= limit {
+                        break;
+                    }
+                    for parent_oid in parsed.parents {
+                        if visited.insert(parent_oid.clone()) {
+                            let (p_oid, p_raw) = match worker.query_commit(&parent_oid) {
+                                Ok(Some(pair)) => pair,
+                                Ok(None) => return None,
+                                Err(_) => {
+                                    *guard = None;
+                                    return None;
+                                }
+                            };
+                            let p_parsed = parse_commit_object(&p_raw)?;
+                            seq = seq.saturating_sub(1);
+                            heap.push((p_parsed.commit_ts, seq, p_oid.clone()));
+                            parsed_cache.insert(p_oid, p_parsed);
+                        }
+                    }
+                }
+            }
+            if lines.len() > max_pipe_bytes {
+                let dropped = lines.len() - max_pipe_bytes;
+                lines.truncate(max_pipe_bytes);
+                (lines, dropped)
+            } else {
+                (lines, 0)
+            }
+        }
         ReadOnlyGitQuery::CatFileType { obj } => match worker.query_check(&obj) {
             Ok(Some((_, ty, _))) => {
                 let mut bytes = ty.into_bytes();
@@ -795,6 +1382,10 @@ pub(crate) fn try_run_pooled_git(
                 return None;
             }
         },
+        ReadOnlyGitQuery::RevParseShowToplevel
+        | ReadOnlyGitQuery::RevParseIsInsideWorkTree
+        | ReadOnlyGitQuery::BranchShowCurrent
+        | ReadOnlyGitQuery::SymbolicRefShortHead => unreachable!(),
     };
 
     if let Some(t) = tap {
@@ -1043,6 +1634,159 @@ mod tests {
         .unwrap();
         assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
         assert_eq!(out.stdout, format!("{head}\nhello_compound\ncommit\n"));
+
+        global_pool().clear_all();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pooled_git_v230_branch_revparse_short_toplevel_and_merge_log_parity() {
+        let env = cached_process_env();
+        let Ok(git) = resolve_executable(OsStr::new("git"), Path::new("."), &env) else {
+            return;
+        };
+        if !is_real_git_binary(&git) {
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!("fastsh_git_v230_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let st = Command::new(&git)
+                .args(args)
+                .current_dir(dir)
+                .creation_flags(DETACHED_PROCESS)
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&st.stderr)
+            );
+            String::from_utf8_lossy(&st.stdout).into_owned()
+        };
+
+        run_git(&base, &["init", "-q", "-b", "main"]);
+        run_git(&base, &["config", "user.name", "ParityTest"]);
+        run_git(&base, &["config", "user.email", "parity@test.local"]);
+        let abort = AtomicBool::new(false);
+
+        // Unborn repo: `branch --show-current` succeeds ("main\n"), `rev-parse --abbrev-ref HEAD` fails (must return None).
+        let unborn_branch = try_run_pooled_git(
+            &git,
+            &os_args(&["branch", "--show-current"]),
+            &base,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("unborn branch --show-current");
+        assert_eq!(String::from_utf8(unborn_branch.stdout).unwrap(), "main\n");
+        assert!(try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "--abbrev-ref", "HEAD"]),
+            &base,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .is_none());
+
+        // Create commits + feature branch + merge commit to verify commit-date log ordering.
+        std::fs::write(base.join("f.txt"), "one\n").unwrap();
+        run_git(&base, &["add", "f.txt"]);
+        run_git(&base, &["commit", "-q", "-m", "first commit"]);
+
+        run_git(&base, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(base.join("feat.txt"), "feat\n").unwrap();
+        run_git(&base, &["add", "feat.txt"]);
+        run_git(&base, &["commit", "-q", "-m", "feature work"]);
+
+        run_git(&base, &["checkout", "-q", "main"]);
+        std::fs::write(base.join("main2.txt"), "main2\n").unwrap();
+        run_git(&base, &["add", "main2.txt"]);
+        run_git(&base, &["commit", "-q", "-m", "main work"]);
+        run_git(&base, &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"]);
+
+        let cases: &[&[&str]] = &[
+            &["branch", "--show-current"],
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            &["symbolic-ref", "--short", "HEAD"],
+            &["rev-parse", "--show-toplevel"],
+            &["rev-parse", "--is-inside-work-tree"],
+            &["rev-parse", "--short", "HEAD"],
+            &["rev-parse", "--short=10", "HEAD"],
+            &["log", "-n", "5", "--oneline"],
+            &["log", "-3", "--oneline", "--first-parent"],
+            &["log", "--oneline", "-n", "4", "HEAD"],
+        ];
+
+        for args in cases {
+            let expected = run_git(&base, args);
+            let actual = try_run_pooled_git(
+                &git,
+                &os_args(args),
+                &base,
+                &env,
+                None,
+                &abort,
+                1024 * 1024,
+                None,
+            )
+            .unwrap_or_else(|| panic!("expected pooled hit for git {:?}", args));
+            let actual_str = String::from_utf8(actual.stdout).unwrap();
+            assert_eq!(
+                actual_str, expected,
+                "parity mismatch for git {:?}",
+                args
+            );
+        }
+
+        // Detached HEAD parity: branch --show-current == "", rev-parse --abbrev-ref HEAD == "HEAD\n", symbolic-ref falls back.
+        let head_oid = run_git(&base, &["rev-parse", "HEAD"]).trim().to_string();
+        run_git(&base, &["checkout", "-q", "--detach", &head_oid]);
+        let det_branch = try_run_pooled_git(
+            &git,
+            &os_args(&["branch", "--show-current"]),
+            &base,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("detached branch --show-current");
+        assert_eq!(det_branch.stdout, b"");
+        let det_abbrev = try_run_pooled_git(
+            &git,
+            &os_args(&["rev-parse", "--abbrev-ref", "HEAD"]),
+            &base,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .expect("detached rev-parse --abbrev-ref HEAD");
+        assert_eq!(det_abbrev.stdout, b"HEAD\n");
+        assert!(try_run_pooled_git(
+            &git,
+            &os_args(&["symbolic-ref", "--short", "HEAD"]),
+            &base,
+            &env,
+            None,
+            &abort,
+            1024 * 1024,
+            None,
+        )
+        .is_none());
 
         global_pool().clear_all();
         let _ = std::fs::remove_dir_all(&base);
