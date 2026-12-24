@@ -25,6 +25,9 @@
 //!   non-blob object (e.g. `git show HEAD:dir`), missing/ambiguous ref, custom Git env var,
 //!   or I/O error so exit codes and stderr stay 100% identical to Git.
 
+mod profile;
+pub(crate) use profile::configuration_policy;
+
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1227,6 +1230,7 @@ fn is_real_git_binary(program: &Path) -> bool {
 
 #[derive(Debug, Clone)]
 pub(crate) struct GitRepoDirs {
+    pub(crate) config_generation: u64,
     pub(crate) worktree_root: PathBuf,
     pub(crate) git_dir: PathBuf,
     pub(crate) common_git_dir: PathBuf,
@@ -1289,6 +1293,7 @@ pub(crate) fn discover_git_repo(start_dir: &Path) -> Option<GitRepoDirs> {
                 (git_dir, common_dir)
             };
             let resolved = GitRepoDirs {
+                config_generation: 0,
                 worktree_root,
                 git_dir,
                 common_git_dir,
@@ -1332,53 +1337,24 @@ fn read_head_state(git_dir: &Path) -> Option<HeadState> {
     None
 }
 
-/// Checks whether repo config or user global gitconfig configures `log.decorate` explicitly,
-/// in which case `git log --oneline` may emit decorations even when piped.
-fn has_custom_log_decorate(common_git_dir: &Path) -> bool {
-    let check_file = |p: PathBuf| -> bool {
-        let Ok(text) = std::fs::read_to_string(p) else {
-            return false;
-        };
-        text.lines().any(|l| {
-            let t = l.trim();
-            !t.starts_with('#')
-                && !t.starts_with(';')
-                && t.to_ascii_lowercase().starts_with("decorate")
-                && t.contains('=')
-        })
-    };
-    if check_file(common_git_dir.join("config")) {
-        return true;
-    }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        if check_file(PathBuf::from(home).join(".gitconfig")) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Caches Git's exact authoritative short-hash length for a repository, invalidated whenever
 /// `objects/pack` or `config` changes. Populated once per repo via `git rev-parse --short HEAD`.
-fn repo_abbrev_len(git_exe: &Path, git_dir: &Path, common_git_dir: &Path) -> Option<usize> {
-    type AbbrevCache = HashMap<PathBuf, (Option<u128>, Option<u128>, usize)>;
+fn repo_abbrev_len(git_exe: &Path, repo: &GitRepoDirs, load: bool) -> Option<usize> {
+    type AbbrevCache = HashMap<PathBuf, (Option<u128>, u64, usize)>;
     static CACHE: OnceLock<RwLock<AbbrevCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
 
-    let pack_dir = common_git_dir.join("objects").join("pack");
+    let pack_dir = repo.common_git_dir.join("objects").join("pack");
     let pack_mt = fast_stat_path(&pack_dir).and_then(|(_, mt, _)| mt);
-    let cfg_mt = fast_stat_path(&common_git_dir.join("config")).and_then(|(_, mt, _)| mt);
-
-    {
-        let guard = cache.read();
-        if let Some((c_pack, c_cfg, len)) = guard.get(common_git_dir) {
-            if *c_pack == pack_mt && *c_cfg == cfg_mt {
-                return Some(*len);
-            }
+    if let Some((pack, generation, len)) = cache.read().get(&repo.git_dir) {
+        if *pack == pack_mt && *generation == repo.config_generation {
+            return Some(*len);
         }
     }
-
-    let git_dir_arg = strip_verbatim_prefix(git_dir);
+    if !load {
+        return None;
+    }
+    let git_dir_arg = strip_verbatim_prefix(&repo.git_dir);
     let out = Command::new(git_exe)
         .arg("--git-dir")
         .arg(&git_dir_arg)
@@ -1404,7 +1380,7 @@ fn repo_abbrev_len(git_exe: &Path, git_dir: &Path, common_git_dir: &Path) -> Opt
     if guard.len() >= 64 {
         guard.clear();
     }
-    guard.insert(common_git_dir.to_path_buf(), (pack_mt, cfg_mt, abbrev));
+    guard.insert(repo.git_dir.clone(), (pack_mt, repo.config_generation, abbrev));
     Some(abbrev)
 }
 
@@ -2049,7 +2025,8 @@ pub(crate) fn try_run_inline_fast_git(
     ) {
         return None;
     }
-    let repo = discover_git_repo(&effective_cwd)?;
+    let mut repo = discover_git_repo(&effective_cwd)?;
+    profile::admit(&git_exe, &mut repo, env, &query, false)?;
 
     // 1. Zero-I/O / single-file HEAD metadata queries
     match &query {
@@ -2116,12 +2093,6 @@ pub(crate) fn try_run_inline_fast_git(
         _ => {}
     }
 
-    if matches!(query, ReadOnlyGitQuery::LogOneline { .. })
-        && has_custom_log_decorate(&repo.common_git_dir)
-    {
-        return None;
-    }
-
     // 2. Non-blocking watcher-validated BloodGitCache hits
     let hit: Option<(Vec<u8>, u64)> = match &query {
         ReadOnlyGitQuery::LsFiles { nul_sep } => crate::blood_accel::try_cached_ls_files(
@@ -2155,7 +2126,7 @@ pub(crate) fn try_run_inline_fast_git(
             let slen_opt = match short {
                 None => Some(0u32),
                 Some(Some(n)) => u32::try_from(*n).ok(),
-                Some(None) => repo_abbrev_len(&git_exe, &repo.git_dir, &repo.common_git_dir)
+                Some(None) => repo_abbrev_len(&git_exe, &repo, false)
                     .and_then(|n| u32::try_from(n).ok()),
             };
             slen_opt.and_then(|slen| {
@@ -2166,7 +2137,7 @@ pub(crate) fn try_run_inline_fast_git(
             rev,
             limit,
             first_parent,
-        } => repo_abbrev_len(&git_exe, &repo.git_dir, &repo.common_git_dir).and_then(|abbrev| {
+        } => repo_abbrev_len(&git_exe, &repo, false).and_then(|abbrev| {
             crate::blood_accel::try_cached_log_oneline(
                 &repo,
                 rev,
@@ -2220,7 +2191,8 @@ pub(crate) fn try_run_pooled_git(
     ) {
         return None;
     }
-    let repo = discover_git_repo(&effective_cwd)?;
+    let mut repo = discover_git_repo(&effective_cwd)?;
+    profile::admit(&git_exe, &mut repo, env, &query, true)?;
     let git_dir = repo.git_dir;
     let common_git_dir = repo.common_git_dir;
     let idle_ttl = worker_idle_ttl(env);
@@ -2306,16 +2278,11 @@ pub(crate) fn try_run_pooled_git(
         _ => {}
     }
 
-    if matches!(query, ReadOnlyGitQuery::LogOneline { .. })
-        && has_custom_log_decorate(&common_git_dir)
-    {
-        return None;
-    }
-
     // Try Blood v0.0.22 native SIMD Git accelerator (`fastsh_blood.dll`) first!
     // Handles ls-files, status, diff, rev-parse, and log --oneline in-process with zero
     // child `git.exe` spawns; falls back cleanly to `git_pool` workers or `git.exe`.
     let repo_dirs = GitRepoDirs {
+        config_generation: repo.config_generation,
         worktree_root: repo.worktree_root,
         git_dir: git_dir.clone(),
         common_git_dir: common_git_dir.clone(),
@@ -2352,7 +2319,7 @@ pub(crate) fn try_run_pooled_git(
             let slen_opt = match short {
                 None => Some(0u32),
                 Some(Some(n)) => u32::try_from(*n).ok(),
-                Some(None) => repo_abbrev_len(&git_exe, &git_dir, &common_git_dir)
+                Some(None) => repo_abbrev_len(&git_exe, &repo_dirs, true)
                     .and_then(|n| u32::try_from(n).ok()),
             };
             slen_opt.and_then(|slen| {
@@ -2370,7 +2337,7 @@ pub(crate) fn try_run_pooled_git(
             rev,
             limit,
             first_parent,
-        } => repo_abbrev_len(&git_exe, &git_dir, &common_git_dir).and_then(|abbrev| {
+        } => repo_abbrev_len(&git_exe, &repo_dirs, true).and_then(|abbrev| {
             crate::blood_accel::try_log_oneline(
                 &effective_cwd,
                 &repo_dirs,
@@ -2457,7 +2424,7 @@ pub(crate) fn try_run_pooled_git(
                 let rendered = if let Some(explicit_len) = short {
                     let target_len = match explicit_len {
                         Some(n) => n,
-                        None => repo_abbrev_len(&git_exe, &git_dir, &common_git_dir)?,
+                        None => repo_abbrev_len(&git_exe, &repo_dirs, true)?,
                     };
                     let prefix = &oid[..target_len.min(oid.len())];
                     // Verify uniqueness authoritatively via the warm cat-file worker.
@@ -2504,7 +2471,7 @@ pub(crate) fn try_run_pooled_git(
             limit,
             first_parent,
         } => {
-            let abbrev = repo_abbrev_len(&git_exe, &git_dir, &common_git_dir)?;
+            let abbrev = repo_abbrev_len(&git_exe, &repo_dirs, true)?;
             let mut visited: HashSet<String> = HashSet::with_capacity(limit * 2);
             let mut lines: Vec<u8> = Vec::with_capacity(limit * 80);
 

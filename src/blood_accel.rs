@@ -437,6 +437,7 @@ fn stat_sig(path: &Path) -> StatSig {
 
 #[derive(Clone, PartialEq, Eq)]
 struct GitMetaStamp {
+    config_generation: u64,
     head_bytes: Vec<u8>,
     index_sig: StatSig,
     config_sig: StatSig,
@@ -469,6 +470,7 @@ fn capture_git_meta_stamp(repo: &GitRepoDirs, include_remotes_dir: bool) -> Opti
         None
     };
     Some(GitMetaStamp {
+        config_generation: repo.config_generation,
         head_bytes,
         index_sig,
         config_sig,

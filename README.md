@@ -20,6 +20,14 @@ See [Windows measurements](docs/windows-benchmark.md) for the earlier comparison
 
 ---
 
+### Git configuration and caching
+
+Fastsh 3.2 checks configuration separately for each supported Git query. For example, setting `status.showUntrackedFiles` sends status requests to Git while `ls-files` can still use Blood. A custom `core.abbrev` sends implicit short hashes and one-line logs to Git. An explicit `rev-parse --short=12` can still accelerate.
+
+The first supported Git query asks Git for key names and their source files. This adds a process launch on a cold cache. Fastsh retains the resulting flags for up to 64 worktree and environment combinations. Concurrent requests share a single lookup. It checks file existence, size and modification time before reuse, including previously missing global, XDG and worktree files. A refresh separates new answers from old cached results. Edits that preserve both size and modification time can escape detection.
+
+Fastsh defers to Git for includes, populated worktree overrides, unsupported repository layouts and configuration it cannot read reliably. A failed config probe stays in fallback until the inputs change or the profile is evicted. It checks environment and command-line overrides separately on each call. Run `fastsh doctor --json` inside a repository and inspect `git_acceleration.configuration_policy`. Eligibility describes the configuration check for example commands. Other checks, including DLL availability and argument support, can still require Git.
+
 ### Automatic updates on Windows x64
 
 Use PowerShell 7.2+ with the installed copy at `%LOCALAPPDATA%\fastsh\fastsh.exe`. Run `./scripts/update-fork.ps1` manually or schedule it as a regular user (or run `fastsh update`). Keep `verify-release.ps1` alongside `update-fork.ps1`. Use `./scripts/update-fork.ps1 -Rollback` to restore both the previous `fastsh.exe` and `fastsh_blood.dll` and hold that release until a newer version is available.
