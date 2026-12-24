@@ -1,0 +1,127 @@
+namespace fastsh_blood
+
+test "abi version constant matches handshake" {
+    assert fastsh_blood_abi_version() == 30002u32
+}
+
+test "path quoting detection catches control, quotes, backslashes, and non-ascii" {
+    assert !path_needs_quoting("src/git_pool.rs", true)
+    assert !path_needs_quoting("a/b-c_1.2.txt", true)
+    assert path_needs_quoting("bad\"quote.txt", false)
+    assert path_needs_quoting("bad\\slash.txt", false)
+    assert path_needs_quoting("bad\nline.txt", false)
+    assert path_needs_quoting("cafe\u{00e9}.txt", true)
+    assert !path_needs_quoting("cafe\u{00e9}.txt", false)
+}
+
+test "crlf detector distinguishes lf and crlf" {
+    assert !contains_crlf("hello\nworld\n")
+    assert !contains_crlf("no newlines")
+    assert contains_crlf("hello\r\nworld\n")
+    assert contains_crlf("\r\n")
+    assert !contains_crlf("trailing\r")
+}
+
+test "abi output buffer reports -2 with required length on small buffer" {
+    let out: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    let written: u64 = 0u64
+    let rc: i32 = write_abi_output("hello world", mut out.items.slice_mut(0u64, 4u64), mut written)
+    assert rc == -2i32
+    assert written == 11u64
+    let big: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    let rc2: i32 = write_abi_output("hello world", mut big.items.slice_mut(0u64, 16u64), mut written)
+    assert rc2 == 0i32
+    assert written == 11u64
+    assert std.bytes.eq(big.view_of()[0u64..11u64], b"hello world")
+}
+
+test "git diff stat scaling matches upstream git diff.c exactly" {
+    assert git_scale_linear(0u64, 45u64, 251u64) == 0u64
+    assert git_scale_linear(1u64, 45u64, 251u64) == 1u64
+    assert git_scale_linear(5u64, 45u64, 251u64) == 1u64
+    assert git_scale_linear(6u64, 45u64, 251u64) == 2u64
+    assert git_scale_linear(13u64, 45u64, 251u64) == 3u64
+    assert git_scale_linear(52u64, 45u64, 251u64) == 10u64
+    assert git_scale_linear(251u64, 45u64, 251u64) == 45u64
+    assert git_scale_linear(814u64, 56u64, 814u64) == 56u64
+    assert git_scale_linear(35u64, 56u64, 814u64) == 3u64
+}
+
+test "format diff stat renders exact git output for text and binary rows" {
+    let rows: Vec<StatRow> = [
+        StatRow { path: "Cargo.toml", is_binary: false, added: 1u64, deleted: 1u64, old_size: 10u64, new_size: 10u64 },
+        StatRow { path: "src/git_pool.rs", is_binary: false, added: 779u64, deleted: 35u64, old_size: 100u64, new_size: 200u64 },
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert format_diff_stat(rows, mut out)
+    let expected: str = " Cargo.toml      |   2 +-\n src/git_pool.rs | 814 +++++++++++++++++++++++++++++++++++++++++++++++++++++---\n 2 files changed, 780 insertions(+), 36 deletions(-)\n"
+    assert std.bytes.eq(out.view_of(), expected)
+}
+
+test "format diff stat handles binary rows alongside text rows" {
+    let rows: Vec<StatRow> = [
+        StatRow { path: "a.py", is_binary: false, added: 100u64, deleted: 0u64, old_size: 0u64, new_size: 100u64 },
+        StatRow { path: "img.webp", is_binary: true, added: 0u64, deleted: 0u64, old_size: 0u64, new_size: 4096u64 },
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert format_diff_stat(rows, mut out)
+    assert bytes_contains(out.view_of(), b" img.webp | Bin 0 -> 4096 bytes\n")
+    assert bytes_contains(out.view_of(), b" 2 files changed, 100 insertions(+)\n")
+}
+
+priv fn check_win_dirscan_roundtrip() needs { std.sys.Env, std.sys.Fs, WinDirScan } fails { std.sys.IoError } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fastsh_blood_scan_")?
+    let root: str = tmp.path().clone()
+    let fp: str = join_win(root, "hello.txt")
+    let w_ok: bool = match try std.sys.write_text(fp, "abc123") {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let raw: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let dents: Vec<DirStatEntry> = []
+    let rc: i32 = if w_ok { scan_dir_entries(root, mut raw, mut dents) } else { -1i32 }
+    let found_count: u64 = dents.len()
+    let found_name: str = if found_count == 1u64 { dents[0u64].name.clone() } else { "" }
+    let found_kind: u8 = if found_count == 1u64 { dents[0u64].kind } else { 255u8 }
+    let found_size: u64 = if found_count == 1u64 { dents[0u64].size } else { 0u64 }
+    let rc_miss: i32 = scan_dir_entries(join_win(root, "does_not_exist"), mut raw, mut dents)
+    tmp.close()?
+    assert w_ok
+    assert rc == 0i32
+    assert found_count == 1u64
+    assert found_name == "hello.txt"
+    assert found_kind == 0u8
+    assert found_size == 6u64
+    assert rc_miss == -3i32
+}
+
+test "win_dirscan lists real directory and reports missing directory cleanly" {
+    provide { std.sys.Host, WinDirScan } {
+        let ok: bool = try {
+            check_win_dirscan_roundtrip()?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "streaming json simd query computes length, keys length, and type accurately" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert eval_json_streaming("{\"a\": [1, 2, {\"k\": \"a very long plain ascii string exceeding thirty two bytes for simd!\"}], \"b\": true, \"a\": 99}", JSON_Q_KEYS_LENGTH, true, mut out)
+    assert std.bytes.eq(out.view_of(), b"2\n")
+
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert eval_json_streaming("[10, 20, 30, {\"x\": null}]", JSON_Q_LENGTH, false, mut out2)
+    assert std.bytes.eq(out2.view_of(), b"4\n")
+
+    let out3: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert eval_json_streaming("{\"ok\": 1}", JSON_Q_TYPE, true, mut out3)
+    assert std.bytes.eq(out3.view_of(), b"object\n")
+
+    // Invalid JSON and multi-document JSON must refuse (return false -> Rust jq fallback).
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert !eval_json_streaming("{\"a\": 1,}", JSON_Q_LENGTH, false, mut bad)
+    assert !eval_json_streaming("{\"a\": 1} {\"b\": 2}", JSON_Q_LENGTH, false, mut bad)
+}

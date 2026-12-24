@@ -1,6 +1,7 @@
 mod agents;
 mod args;
 mod atomic_fs;
+mod blood_accel;
 mod builtins_code;
 mod builtins_text;
 mod diff;

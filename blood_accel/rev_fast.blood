@@ -1,0 +1,64 @@
+namespace fastsh_blood
+
+pub const LOG_FLAG_FIRST_PARENT: u32 = 1u32
+
+/// Pure Blood in-process `git rev-parse [--short=N] <rev>`.
+/// `short_len == 0` emits the full 40-char (or 64-char SHA-256) hex OID;
+/// `short_len >= 4` emits `oid.short_hex(short_len)` ONLY after verifying uniqueness via `Store.resolve_prefix`.
+pub fn run_rev_parse(
+    cwd: str,
+    rev: str,
+    short_len: u32,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = git.open(cwd)?
+    let store: git.object.Store = git.object.Store.open(repo)?
+    let oid: git.Oid = git.rev.rev_parse(repo, mut store, rev)?
+    if short_len == 0u32 {
+        out.push_str(oid.to_hex())
+        out.push_byte('\n')
+        return true
+    }
+    let slen: u64 = short_len.to_u64()
+    if slen < 4u64 || slen > store.format.hex_len() { return false }
+    let prefix: str = oid.short_hex(slen)
+    let resolved: git.Oid = store.resolve_prefix(prefix)?
+    if resolved != oid { return false }
+    out.push_str(prefix)
+    out.push_byte('\n')
+    true
+}
+
+/// Pure Blood in-process `git log -n <limit> --oneline [--first-parent] [<rev>]`.
+/// Uses `short_len` (caller supplies Git's authoritative `repo_abbrev_len`, >= 4).
+pub fn run_log_oneline(
+    cwd: str,
+    rev: str,
+    limit: u32,
+    short_len: u32,
+    flags: u32,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if limit == 0u32 || limit > 256u32 || short_len < 4u32 { return false }
+    let repo: git.Repo = git.open(cwd)?
+    let store: git.object.Store = git.object.Store.open(repo)?
+    let start_rev: str = if rev.len() > 0u64 { rev } else { "HEAD" }
+    let tip_oid: git.Oid = git.rev.rev_parse(repo, mut store, start_rev)?
+    let first_parent: bool = (flags & LOG_FLAG_FIRST_PARENT) != 0u32
+    let w: git.rev.Walk = git.rev.Walk.new(git.rev.WalkOptions {
+        order: git.rev.SortOrder.CommitDate,
+        first_parent: first_parent,
+        max_count: limit.to_u64(),
+        max_visited: 4096u64,
+    })
+    w.push(tip_oid)
+    let entries: Vec<git.rev.Entry> = w.walk(mut store)?
+    let slen: u64 = short_len.to_u64()
+    for e in entries {
+        out.push_str(e.oid.short_hex(slen))
+        out.push_byte(' ')
+        out.push_str(e.commit.summary)
+        out.push_byte('\n')
+    }
+    true
+}

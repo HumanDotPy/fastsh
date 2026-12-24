@@ -2,6 +2,13 @@
 /target
 /dist
 
+# Blood accelerator build outputs & local package cache
+/blood_accel/.blood/
+/blood_accel/*.dll
+/blood_accel/*.lib
+/blood_accel/*.exp
+/blood_accel/*.exe
+
 # Binaries, symbols, and backups
 *.exe
 *.pdb

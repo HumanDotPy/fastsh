@@ -1010,7 +1010,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("rg", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: true, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
     BuiltinSpec::full("grep", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: false, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
     BuiltinSpec::full("fd", Some(|c, _, _| Some(Rc::new(FdCommand { ctx: c.clone() }))), d_fd, DirectTier::Fast, false, false),
-    BuiltinSpec::full("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::None, false, false),
+    BuiltinSpec::full("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::Fast, false, false),
     BuiltinSpec::full("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false),
     BuiltinSpec::full("cat", Some(|c, _, _| Some(Rc::new(CatCommand { ctx: c.clone() }))), d_cat, DirectTier::Fast, false, false),
     BuiltinSpec::full("head", Some(|c, _, _| Some(Rc::new(HeadCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
@@ -5633,6 +5633,7 @@ async fn try_direct_builtin(
     if spec.direct_tier == DirectTier::None
         || (spec.case_sensitive_deno && name != lower)
         || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
+        || (lower == "find" && args.iter().any(|a| a == "-exec"))
         || is_builtin_opted_out_env(spec, None, root.is_some())
     {
         return Ok(None);
@@ -6228,16 +6229,37 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
 /// Whether `cmd` can only be one command whose words stand for themselves, which the direct
 /// paths run without the evaluator.
 fn is_literal_command(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let trimmed = cmd.trim_start();
+    let regex_builtin = trimmed.starts_with("rg ")
+        || trimmed.starts_with("grep ")
+        || trimmed.starts_with("fd ");
     let mut quote = None;
-    for (i, b) in cmd.bytes().enumerate() {
+    for (i, &b) in bytes.iter().enumerate() {
         match (quote, b) {
             (None, b'\'' | b'"') => quote = Some(b),
             (Some(q), _) if q == b => quote = None,
             (Some(b'\''), _) => {}
+            // For regex search built-ins (`rg`, `grep`, `fd`), `\s`/`\w`/`\d` inside double quotes
+            // are literal in both POSIX and deno_task_shell; keep strict for other commands.
+            (Some(b'"'), b'\\') if regex_builtin => {
+                if !bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) {
+                    return false;
+                }
+            }
             (Some(_), b'$' | b'`' | b'\\') => return false,
+            (Some(_), b'\n' | b'\r') => return false,
             (Some(_), _) => {}
             (None, b'%') if i == 0 => return false,
-            (None, _) if b"$`\\*?[{}~!;|&<>()\n".contains(&b) => return false,
+            // POSIX tilde expansion only applies at word start (or after `=` / `:`);
+            // interior `~` (e.g. `HEAD~1`, `HEAD~3`) is literal.
+            (None, b'~') => {
+                let prev = i.checked_sub(1).map(|p| bytes[p]);
+                if prev.is_none() || matches!(prev, Some(b' ' | b'\t' | b'=' | b':')) {
+                    return false;
+                }
+            }
+            (None, _) if b"$`\\*?[{}!;|&<>()\n".contains(&b) => return false,
             (None, _) => {}
         }
     }
@@ -6510,6 +6532,41 @@ async fn run_command_core(
     }
     let allowed_read_files = Arc::new(allowed_read_files);
     let mut stdin = stdin;
+    // Ultra-fast inline path for simple read-only `git` commands when pure metadata or a warm
+    // watcher-validated BloodGitCache entry is ready (avoids two `spawn_blocking` roundtrips).
+    if !has_background_job
+        && root_owned.is_none()
+        && extra_env.is_none_or(|env| env.is_empty())
+        && stdin.is_none()
+        && timeout_ms != Some(0)
+        && !cancel.as_ref().is_some_and(CancelHandle::is_cancelled)
+        && std::env::var_os("FASTSH_NO_BUILTIN").is_none()
+    {
+        if let Some((name, args)) = literal_simple_command(&list) {
+            if name.eq_ignore_ascii_case("git") {
+                if let Some(ext) = crate::git_pool::try_run_inline_fast_git(
+                    &args,
+                    &resolved_cwd,
+                    runner_win::cached_process_env_ref(),
+                    runner_win::MAX_PIPE_CAPTURE_BYTES,
+                ) {
+                    let stats = Arc::new(ExecStats::for_request(cancel.as_ref()));
+                    stats.used_external.store(true, Ordering::Relaxed);
+                    let pref = crate::encoding::fallback_preference_from_env_map(None);
+                    let (dec_out, raw_bin) =
+                        decode_top_level_stdout(ext.stdout, pref, ephemeral_direct);
+                    stats.meta.lock().raw_stdout_bytes = raw_bin;
+                    return Ok(direct_run_output(
+                        start,
+                        ext.exit_code,
+                        dec_out.text,
+                        String::new(),
+                        &stats,
+                    ));
+                }
+            }
+        }
+    }
     // A command fastsh does not have, or not in this form, may exist in another shell. The
     // evaluator decides that for whole scripts. Reuse any PATH lookup result directly so
     // `try_direct_external` never probes PATH a second time.

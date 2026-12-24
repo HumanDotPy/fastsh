@@ -1,0 +1,16 @@
+Package {
+    name: "fastsh_blood"
+    version: "3.0.0"
+    caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "diff", source: .Blood, caps: [], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+    ]
+    ffi: Ffi {
+        symbols: ["fastsh_blood_*", "win_dirscan_*"]
+        windows: Link {
+            c_sources: ["c/win_dirscan.c"]
+        }
+    }
+}

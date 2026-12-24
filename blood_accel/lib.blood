@@ -1,0 +1,159 @@
+namespace fastsh_blood
+
+/// C-ABI protocol version handshake between `fastsh.exe` and `fastsh_blood.dll`.
+pub const FASTSH_BLOOD_ABI_VERSION: u32 = 30002u32
+
+/// Copies `src` into caller's output buffer `out`, setting `out_len = src.len`.
+/// Returns `0` on success or `-2` if `out.len < src.len` (caller reallocates & retries).
+priv fn write_abi_output(src: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    let n: u64 = src.len
+    out_len = n
+    if n == 0u64 { return 0i32 }
+    if n > out.len { return -2i32 }
+    for i in 0u64..n {
+        out[i] = src[i]
+    }
+    0i32
+}
+
+priv fn decode_utf8_arg(raw: [u8]) -> Option<str> {
+    if raw.len == 0u64 { return .Some("") }
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+@export("fastsh_blood_abi_version")
+pub fn fastsh_blood_abi_version() -> u32 {
+    FASTSH_BLOOD_ABI_VERSION
+}
+
+/// `flags`: bit 0 = NUL-separated (`-z`).
+/// Returns `0` = OK, `-1` = fallback to git.exe, `-2` = buffer too small (`out_len` = required size).
+@export("fastsh_blood_git_ls_files")
+pub fn fastsh_blood_git_ls_files(
+    cwd: [u8],
+    flags: u32,
+    mut out: [u8],
+    mut out_len: u64,
+) -> i32 {
+    out_len = 0u64
+    let .Some(cwd_str) = decode_utf8_arg(cwd) else { return -1i32 }
+    if cwd_str.len() == 0u64 { return -1i32 }
+    let nul_sep: bool = (flags & 1u32) != 0u32
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let res: Option<bool> = provide { std.sys.Host } {
+        try run_ls_files(cwd_str, nul_sep, mut buf)
+    }
+    if !(res ?? false) { return -1i32 }
+    write_abi_output(buf.view_of(), mut out, mut out_len)
+}
+
+/// `flags`: bitmask of `ST_FLAG_*`.
+/// Returns `0` = OK, `-1` = fallback to git.exe, `-2` = buffer too small (`out_len` = required size).
+@export("fastsh_blood_git_status")
+pub fn fastsh_blood_git_status(
+    cwd: [u8],
+    flags: u32,
+    mut out: [u8],
+    mut out_len: u64,
+) -> i32 {
+    out_len = 0u64
+    let .Some(cwd_str) = decode_utf8_arg(cwd) else { return -1i32 }
+    if cwd_str.len() == 0u64 { return -1i32 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let res: Option<bool> = provide { std.sys.Host, WinDirScan } {
+        try run_status(cwd_str, flags, mut buf)
+    }
+    if !(res ?? false) { return -1i32 }
+    write_abi_output(buf.view_of(), mut out, mut out_len)
+}
+
+/// `flags`: low 4 bits = mode (`DF_MODE_*`), bit 4 = `--cached`, bit 5 = tree-to-tree.
+/// Returns `0` = OK, `-1` = fallback to git.exe, `-2` = buffer too small (`out_len` = required size).
+@export("fastsh_blood_git_diff")
+pub fn fastsh_blood_git_diff(
+    cwd: [u8],
+    rev_a: [u8],
+    rev_b: [u8],
+    flags: u32,
+    mut out: [u8],
+    mut out_len: u64,
+) -> i32 {
+    out_len = 0u64
+    let .Some(cwd_str) = decode_utf8_arg(cwd) else { return -1i32 }
+    if cwd_str.len() == 0u64 { return -1i32 }
+    let .Some(ra_str) = decode_utf8_arg(rev_a) else { return -1i32 }
+    let .Some(rb_str) = decode_utf8_arg(rev_b) else { return -1i32 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    let res: Option<bool> = provide { std.sys.Host, WinDirScan } {
+        try run_diff(cwd_str, ra_str, rb_str, flags, mut buf)
+    }
+    if !(res ?? false) { return -1i32 }
+    write_abi_output(buf.view_of(), mut out, mut out_len)
+}
+
+/// `short_len`: `0` = full OID, `>= 4` = unique short OID of that length.
+/// Returns `0` = OK, `-1` = fallback, `-2` = buffer too small.
+@export("fastsh_blood_git_rev_parse")
+pub fn fastsh_blood_git_rev_parse(
+    cwd: [u8],
+    rev: [u8],
+    short_len: u32,
+    mut out: [u8],
+    mut out_len: u64,
+) -> i32 {
+    out_len = 0u64
+    let .Some(cwd_str) = decode_utf8_arg(cwd) else { return -1i32 }
+    let .Some(rev_str) = decode_utf8_arg(rev) else { return -1i32 }
+    if cwd_str.len() == 0u64 || rev_str.len() == 0u64 { return -1i32 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let res: Option<bool> = provide { std.sys.Host } {
+        try run_rev_parse(cwd_str, rev_str, short_len, mut buf)
+    }
+    if !(res ?? false) { return -1i32 }
+    write_abi_output(buf.view_of(), mut out, mut out_len)
+}
+
+/// `flags`: bit 0 = `--first-parent`.
+/// Returns `0` = OK, `-1` = fallback, `-2` = buffer too small.
+@export("fastsh_blood_git_log_oneline")
+pub fn fastsh_blood_git_log_oneline(
+    cwd: [u8],
+    rev: [u8],
+    limit: u32,
+    short_len: u32,
+    flags: u32,
+    mut out: [u8],
+    mut out_len: u64,
+) -> i32 {
+    out_len = 0u64
+    let .Some(cwd_str) = decode_utf8_arg(cwd) else { return -1i32 }
+    let .Some(rev_str) = decode_utf8_arg(rev) else { return -1i32 }
+    if cwd_str.len() == 0u64 { return -1i32 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let res: Option<bool> = provide { std.sys.Host } {
+        try run_log_oneline(cwd_str, rev_str, limit, short_len, flags, mut buf)
+    }
+    if !(res ?? false) { return -1i32 }
+    write_abi_output(buf.view_of(), mut out, mut out_len)
+}
+
+/// Zero-DOM AVX2/SIMD streaming JSON evaluator (`length`, `keys | length`, `type`).
+/// `flags`: low 4 bits = `JSON_Q_*`, bit 4 (`0x10`) = raw output (`-r`).
+/// Returns `0` = OK, `-1` = fallback to full Rust `jq`, `-2` = buffer too small.
+@export("fastsh_blood_json_query_file")
+pub fn fastsh_blood_json_query_file(
+    path: [u8],
+    flags: u32,
+    mut out: [u8],
+    mut out_len: u64,
+) -> i32 {
+    out_len = 0u64
+    let .Some(path_str) = decode_utf8_arg(path) else { return -1i32 }
+    if path_str.len() == 0u64 { return -1i32 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let res: Option<bool> = provide { std.sys.Host } {
+        try run_json_query_file(path_str, flags, mut buf)
+    }
+    if !(res ?? false) { return -1i32 }
+    write_abi_output(buf.view_of(), mut out, mut out_len)
+}
