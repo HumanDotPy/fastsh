@@ -6532,8 +6532,8 @@ async fn run_command_core(
     }
     let allowed_read_files = Arc::new(allowed_read_files);
     let mut stdin = stdin;
-    // Ultra-fast inline path for simple read-only `git` commands when pure metadata or a warm
-    // watcher-validated BloodGitCache entry is ready (avoids two `spawn_blocking` roundtrips).
+    // Check warm Git results before shell planning. Profile validation may touch
+    // slow filesystems, so keep both it and the existing metadata reads off LocalSet.
     if !has_background_job
         && root_owned.is_none()
         && extra_env.is_none_or(|env| env.is_empty())
@@ -6543,12 +6543,17 @@ async fn run_command_core(
     {
         if let Some((name, args)) = literal_simple_command(&list) {
             if name.eq_ignore_ascii_case("git") {
-                if let Some(ext) = crate::git_pool::try_run_inline_fast_git(
-                    &args,
-                    &resolved_cwd,
-                    runner_win::cached_process_env_ref(),
-                    runner_win::MAX_PIPE_CAPTURE_BYTES,
-                ) {
+                let git_cwd = resolved_cwd.to_path_buf();
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::git_pool::try_run_inline_fast_git(
+                        &args,
+                        &git_cwd,
+                        runner_win::cached_process_env_ref(),
+                        runner_win::MAX_PIPE_CAPTURE_BYTES,
+                    )
+                })
+                .await;
+                if let Ok(Some(ext)) = result {
                     let stats = Arc::new(ExecStats::for_request(cancel.as_ref()));
                     stats.used_external.store(true, Ordering::Relaxed);
                     let pref = crate::encoding::fallback_preference_from_env_map(None);

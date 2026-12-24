@@ -141,18 +141,36 @@ impl Context {
     }
 }
 
-type Stamp = Option<(u64, std::time::SystemTime)>;
-fn stamp(file: &Path) -> Option<Stamp> {
-    match std::fs::metadata(file) {
-        Ok(m) if m.is_file() => Some(Some((m.len(), m.modified().ok()?))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-        _ => None,
-    }
+type Stamp = Option<(u64, u128)>;
+
+struct Input {
+    path: PathBuf,
+    wide: Vec<u16>,
+    original: Stamp,
 }
 
+impl Input {
+    fn capture(path: PathBuf) -> Option<Self> {
+        let wide = crate::runner_win::to_wide_null(path.as_os_str());
+        let original = Self::stamp(&path, &wide)?;
+        Some(Self {
+            path,
+            wide,
+            original,
+        })
+    }
+
+    fn stamp(path: &Path, wide: &[u16]) -> Option<Stamp> {
+        match crate::runner_win::try_stat_wide(wide, path) {
+            Ok((size, Some(time), false)) => Some(Some((size, time))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            _ => None,
+        }
+    }
+}
 struct Profile {
     generation: u64,
-    files: Vec<(PathBuf, Stamp)>,
+    files: Vec<Input>,
     restrictions: Option<Restrictions>,
 }
 
@@ -160,7 +178,7 @@ impl Profile {
     fn valid(&self) -> bool {
         self.files
             .iter()
-            .all(|(file, old)| stamp(file).as_ref() == Some(old))
+            .all(|file| Input::stamp(&file.path, &file.wide) == Some(file.original))
     }
 
     fn load(ctx: &Context, repo: &GitRepoDirs) -> Option<Self> {
@@ -168,7 +186,7 @@ impl Profile {
         let files = ctx
             .inputs(repo)?
             .into_iter()
-            .map(|p| Some((p.clone(), stamp(&p)?)))
+            .map(Input::capture)
             .collect::<Option<Vec<_>>>()?;
         let restrictions = Self::read(ctx, repo, &files);
         let profile = Self {
@@ -181,7 +199,7 @@ impl Profile {
 
     // Cache failures as unverified with the same dependency checks. This avoids
     // running a second Git process on every request while a config is broken.
-    fn read(ctx: &Context, repo: &GitRepoDirs, files: &[(PathBuf, Stamp)]) -> Option<Restrictions> {
+    fn read(ctx: &Context, repo: &GitRepoDirs, files: &[Input]) -> Option<Restrictions> {
         let root = strip_verbatim_prefix(&repo.worktree_root);
         // Never request values. An include may depend on branch, remotes or a
         // missing file. Leave these repositories to Git rather than caching a
@@ -247,7 +265,7 @@ impl Profile {
                 let path = root.join(std::str::from_utf8(origin.strip_prefix(b"file:")?).ok()?);
                 if !files
                     .iter()
-                    .any(|(p, s)| s.is_some() && same_path(p, &path))
+                    .any(|input| input.original.is_some() && same_path(&input.path, &path))
                 {
                     return None;
                 }

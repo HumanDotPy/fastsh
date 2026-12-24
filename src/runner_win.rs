@@ -360,6 +360,11 @@ fn filetime_to_unix_ns(low: u32, high: u32) -> Option<u128> {
 /// Fast, handle-free Win32 file/directory stat via `GetFileAttributesExW` (returns `(len, mtime_ns, is_dir)`).
 /// Falls back to `std::fs::metadata` for reparse points (junctions/symlinks) so target metadata is exact.
 pub(crate) fn fast_stat_wide(wide: &[u16], path: &Path) -> Option<(u64, Option<u128>, bool)> {
+    try_stat_wide(wide, path).ok()
+}
+
+/// Preserve the Windows error when callers must distinguish absence from access failure.
+pub(crate) fn try_stat_wide(wide: &[u16], path: &Path) -> std::io::Result<(u64, Option<u128>, bool)> {
     let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
     let ok = unsafe {
         GetFileAttributesExW(
@@ -369,16 +374,16 @@ pub(crate) fn fast_stat_wide(wide: &[u16], path: &Path) -> Option<(u64, Option<u
         )
     };
     if ok == 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        let meta = std::fs::metadata(path).ok()?;
+        let meta = std::fs::metadata(path)?;
         let mt = meta
             .modified()
             .ok()
             .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos());
-        return Some((meta.len(), mt, meta.is_dir()));
+        return Ok((meta.len(), mt, meta.is_dir()));
     }
     let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
     let mt = filetime_to_unix_ns(
@@ -386,7 +391,7 @@ pub(crate) fn fast_stat_wide(wide: &[u16], path: &Path) -> Option<(u64, Option<u
         data.ftLastWriteTime.dwHighDateTime,
     );
     let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    Some((size, mt, is_dir))
+    Ok((size, mt, is_dir))
 }
 
 pub(crate) fn fast_stat_path(path: &Path) -> Option<(u64, Option<u128>, bool)> {
