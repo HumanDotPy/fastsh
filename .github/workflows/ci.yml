@@ -102,6 +102,10 @@ jobs:
           & pwsh @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Compare live MCP responses with Git across configuration changes
+        shell: pwsh
+        run: ./scripts/test-git-profile.ps1 -ExePath ./target/release/fastsh.exe
+
       - name: Exercise stable fork update and rollback offline
         if: matrix.arch == 'amd64'
         shell: pwsh

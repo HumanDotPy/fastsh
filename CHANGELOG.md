@@ -2,6 +2,16 @@
 
 All notable changes to the Windows Blood-accelerated `HumanDotPy/fastsh` edition are documented here.
 
+## [3.2.0] - Unreleased
+
+### Git configuration
+
+- Revalidate configuration files before reusing cached Git output or abbreviated commit lengths. Concurrent queries share the first lookup for a worktree and environment.
+- Leave unsupported configurations to Git. This includes conditional includes, populated worktree overrides and repository layouts that the native reader cannot safely interpret.
+- Treat unspecified line-ending conversion conservatively when comparing CRLF files in Blood.
+- Inspect per-command eligibility through `fastsh doctor --json` under `git_acceleration.configuration_policy`.
+- Run `scripts/test-git-profile.ps1 -ExePath ./target/release/fastsh.exe` to compare one running server against Git across seven configuration states.
+
 ## [3.1.1] - 2026-12-24
 
 ### Fixed — Real-World Coding Agent Git Acceleration
