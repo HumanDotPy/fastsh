@@ -16,6 +16,8 @@ param(
 
     [string]$ExpectedArch = '',
 
+    [switch]$ExpectBlood,
+
     [int]$TimeoutMs = 15000
 )
 
@@ -435,6 +437,21 @@ if ($docRes.Stdout -notmatch 'fastsh doctor' -or $docRes.Stdout -notmatch 'piped
 }
 Write-Host "[OK] fastsh doctor passed"
 
+if ($ExpectBlood) {
+    if ($docRes.Stdout -notmatch 'Blood:\s+active \(ABI 30002,') {
+        throw "Expected active Blood accelerator (ABI 30002) in fastsh doctor output:`n$($docRes.Stdout)"
+    }
+    $docJsonRes = Invoke-ProcessWithTimeout -FilePath $resolvedExe -Arguments 'doctor --json' -TimeoutMs $doctorTimeout -EnvOverrides @{ FASTSH_NO_METRICS = '1' }
+    if ($docJsonRes.ExitCode -ne 0) {
+        throw "fastsh doctor --json failed (exit $($docJsonRes.ExitCode)): $($docJsonRes.Stderr)"
+    }
+    $docJson = $docJsonRes.Stdout | ConvertFrom-Json
+    if (-not $docJson.blood_accelerator.active -or $docJson.blood_accelerator.abi_version -ne 30002) {
+        throw "fastsh doctor --json reported inactive Blood accelerator: $($docJsonRes.Stdout)"
+    }
+    Write-Host "[OK] Blood v0.0.22 accelerator verified active (ABI 30002)"
+}
+
 # 5. Verify live MCP tools/list & tools/call (run + run_batch) with drained stderr and timeouts
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $resolvedExe
@@ -543,6 +560,7 @@ if ($ShaSumsPath) {
     if ($lines.Count -eq 0) {
         throw "SHA256SUMS file contains no entries: $resolvedSha"
     }
+    $exeDir = Split-Path -Parent $resolvedExe
     foreach ($line in $lines) {
         if ($line -notmatch '^([0-9a-f]{64})  (\S+)$') {
             throw "Invalid SHA256SUMS line format: '$line'"
@@ -554,6 +572,14 @@ if ($ShaSumsPath) {
                 throw "SHA256 mismatch for '$entryFile': expected '$entryHash', actual '$exeHash'"
             }
             $matched = $true
+        } else {
+            $sibling = Join-Path $exeDir $entryFile
+            if (Test-Path -LiteralPath $sibling -PathType Leaf) {
+                $sibHash = (Get-FileHash -LiteralPath $sibling -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($entryHash -ne $sibHash) {
+                    throw "SHA256 mismatch for sibling '$entryFile': expected '$entryHash', actual '$sibHash'"
+                }
+            }
         }
     }
     if (-not $matched) {

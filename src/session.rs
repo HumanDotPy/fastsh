@@ -2805,6 +2805,33 @@ pub async fn run_doctor(json: bool) -> String {
     report.push_str(&format!("CWD:      {}\n", cwd.display()));
     report.push_str(&format!("Web search: {}\n", crate::web::search_provider_status()));
 
+    let blood_status = crate::blood_accel::status_detail();
+    match &blood_status {
+        crate::blood_accel::BloodStatus::Active { abi, path } => {
+            report.push_str(&format!(
+                "Blood:    active (ABI {abi}, {})\n",
+                path.display()
+            ));
+        }
+        crate::blood_accel::BloodStatus::DisabledByEnv => {
+            report.push_str("Blood:    disabled (FASTSH_NO_BLOOD=1 — pure Rust fallback)\n");
+        }
+        crate::blood_accel::BloodStatus::UnsupportedCpu => {
+            report.push_str("Blood:    inactive (CPU lacks x86_64 AVX2 — pure Rust fallback)\n");
+        }
+        crate::blood_accel::BloodStatus::NotFound { has_embedded } => {
+            if *has_embedded {
+                report.push_str(
+                    "Blood:    inactive (fastsh_blood.dll not next to binary — run `fastsh install` to extract embedded accelerator)\n",
+                );
+            } else {
+                report.push_str(
+                    "Blood:    inactive (fastsh_blood.dll not found — pure Rust fallback)\n",
+                );
+            }
+        }
+    }
+
     if let Some((root, fs_name, is_refs)) = runner_win::inspect_volume(&cwd) {
         if is_refs {
             report.push_str(&format!(
@@ -2922,12 +2949,39 @@ pub async fn run_doctor(json: bool) -> String {
                 "is_dev_drive": is_refs,
             })
         });
+        let blood_json = match &blood_status {
+            crate::blood_accel::BloodStatus::Active { abi, .. } => serde_json::json!({
+                "active": true,
+                "abi_version": abi,
+                "embedded": crate::blood_accel::embedded_dll_bytes().is_some(),
+                "status": "active",
+            }),
+            crate::blood_accel::BloodStatus::DisabledByEnv => serde_json::json!({
+                "active": false,
+                "abi_version": serde_json::Value::Null,
+                "embedded": crate::blood_accel::embedded_dll_bytes().is_some(),
+                "status": "disabled_by_env",
+            }),
+            crate::blood_accel::BloodStatus::UnsupportedCpu => serde_json::json!({
+                "active": false,
+                "abi_version": serde_json::Value::Null,
+                "embedded": crate::blood_accel::embedded_dll_bytes().is_some(),
+                "status": "unsupported_cpu",
+            }),
+            crate::blood_accel::BloodStatus::NotFound { has_embedded } => serde_json::json!({
+                "active": false,
+                "abi_version": serde_json::Value::Null,
+                "embedded": has_embedded,
+                "status": "not_found",
+            }),
+        };
         let payload = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "os": "windows",
             "logical_threads": cpus,
             "total_ms": total_ms,
             "storage": storage_json,
+            "blood_accelerator": blood_json,
             "checks": {
                 "builtin_echo": { "ok": builtin_ok, "median_ms": (builtin_med * 100.0).round() / 100.0 },
                 "builtin_parallel_burst": { "ok": burst_out.results.iter().all(passed), "elapsed_ms": burst_out.total_elapsed_ms },

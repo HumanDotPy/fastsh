@@ -169,9 +169,34 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=assets/fastsh.ico");
+    println!("cargo:rerun-if-changed=blood_accel/fastsh_blood.dll");
+    println!("cargo:rerun-if-env-changed=FASTSH_NO_EMBED_BLOOD");
+    println!("cargo:rustc-check-cfg=cfg(fastsh_embedded_blood)");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+
+    // Optionally embed `blood_accel/fastsh_blood.dll` on Windows x86_64 release/local builds
+    // so a single-file `fastsh-windows-x86_64.exe install` materializes `fastsh_blood.dll`
+    // next to `%LOCALAPPDATA%\fastsh\fastsh.exe` automatically. Builds without Blood present
+    // (e.g. ARM64 or pure-Rust checkouts) succeed cleanly with zero extra dependencies.
+    let no_embed = env::var("FASTSH_NO_EMBED_BLOOD")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+    let blood_dll_src = PathBuf::from("blood_accel").join("fastsh_blood.dll");
+    if target_os == "windows"
+        && target_arch == "x86_64"
+        && !no_embed
+        && blood_dll_src.is_file()
+    {
+        let embedded_dst = out_dir.join("embedded_fastsh_blood.dll");
+        fs::copy(&blood_dll_src, &embedded_dst)
+            .expect("failed to stage blood_accel/fastsh_blood.dll into OUT_DIR");
+        println!("cargo:rustc-cfg=fastsh_embedded_blood");
+    }
+
     if target_os != "windows" || target_env != "msvc" {
         return;
     }
@@ -245,7 +270,6 @@ fn main() {
         .unwrap_or_else(|_| "Fast native Windows 10/11 command runner, web distiller, and MCP server".to_string());
 
     // RT_MANIFEST = 24, resource ID = 1
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let manifest_arch = match target_arch.as_str() {
         "aarch64" => "arm64",
         "x86" => "x86",
@@ -262,7 +286,6 @@ fn main() {
     res.extend_from_slice(&version_info);
     pad4(&mut res);
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let res_path = out_dir.join("fastsh.res");
     fs::write(&res_path, res).expect("failed to write fastsh.res");
     println!("cargo:rustc-link-arg-bins={}", res_path.display());

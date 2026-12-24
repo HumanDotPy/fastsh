@@ -35,6 +35,42 @@ jobs:
           targets: ${{ matrix.target }}
           components: clippy
 
+      - name: Install pinned Blood v0.0.22 & build fastsh_blood.dll (x86_64)
+        if: matrix.arch == 'amd64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bloodUrl = 'https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip'
+          $expectedSha = '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'blood-0.0.22-windows-x86_64.zip'
+          $bloodRoot = Join-Path $env:RUNNER_TEMP 'blood-0.0.22'
+          Invoke-WebRequest -Uri $bloodUrl -OutFile $zipPath -TimeoutSec 180
+          $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Blood v0.0.22 SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $bloodRoot -Force
+          $bloodExe = Get-ChildItem -LiteralPath $bloodRoot -Recurse -Filter 'blood.exe' | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found inside $bloodRoot" }
+          $bloodBin = $bloodExe.DirectoryName
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          $env:PATH = "$llvmBin;$bloodBin;$env:PATH"
+
+          Push-Location blood_accel
+          try {
+            blood --version
+            blood check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood lint lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood build fastsh_blood --release --emit cdylib -o fastsh_blood.dll
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
       - name: Run unit & integration tests
         run: cargo test --locked
 
@@ -44,11 +80,28 @@ jobs:
       - name: Build standalone release binary
         run: cargo build --release --locked
 
-      - name: Verify release binary, PE metadata, doctor & live MCP
+      - name: Stage fastsh_blood.dll next to release binary (x86_64)
+        if: matrix.arch == 'amd64'
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch ${{ matrix.arch }}
+        run: Copy-Item -Force blood_accel\fastsh_blood.dll target\release\fastsh_blood.dll
+
+      - name: Verify release binary, PE metadata, doctor, Blood & live MCP
+        shell: pwsh
+        run: |
+          $argsList = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', 'scripts/verify-release.ps1',
+            '-ExePath', '.\target\release\fastsh.exe',
+            '-ExpectedArch', '${{ matrix.arch }}'
+          )
+          if ('${{ matrix.arch }}' -eq 'amd64') {
+            $argsList += '-ExpectBlood'
+          }
+          & pwsh @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Exercise stable fork update and rollback offline
         if: matrix.arch == 'amd64'
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/test-update-fork.ps1
+        run: pwsh -NoProfile -File scripts/test-update-fork.ps1 -ExePath target/release/fastsh.exe -BloodDllPath blood_accel/fastsh_blood.dll
