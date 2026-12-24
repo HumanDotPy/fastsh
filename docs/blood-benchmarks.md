@@ -25,7 +25,7 @@ Windows 11 Home, Intel Core i7-9700K, NTFS. We compared the checksum-verified [u
 
 **The closest comparison for Blood itself is the middle pair.** Switching on the accelerator with Git result caching disabled reduced warm time by a factor of **4.48**. Enabling result reuse gave another **4.26×** on repeated queries, with a higher first-call total. These numbers measure the implementations, including the Windows helper. They cannot isolate language or compiler speed.
 
-Git dominates this mix (14 Git commands plus one compound command). Repeating each command immediately favors cache hits. File edits, branch changes and different command mixes can change the result substantially. For example, in a separate shell with injected Git configuration (`GIT_CONFIG_COUNT`), Fastsh bypassed the Git fast path and the default warm total was 532 ms versus 1,066 ms upstream.
+Git dominates this mix (14 Git commands plus one compound command). Repeating each command immediately favors cache hits. File edits, branch changes and different command mixes can change the result substantially. In v3.1.0, a separate shell with injected Git configuration (`GIT_CONFIG_COUNT`) bypassed the Git fast path (532 ms warm versus 1,066 ms upstream); **v3.1.1 fixes that bypass** for `GIT_CONFIG_COUNT=0` and proven remote-auth/transport keys (see [Agent-injected Git configuration (v3.1.1)](#agent-injected-git-configuration-v311) below).
 
 ### All 22 workloads
 
@@ -71,6 +71,32 @@ Warm milliseconds per call. Speedup divides the first timing column by the last 
 | 4 | 1385.68 / 1329.80 | 906.42 / 592.29 | 327.38 / 133.28 | 354.98 / 33.58 |
 
 Each cell shows first-call total / warm total in milliseconds. To repeat on another machine, substitute local repositories, paths, commit ranges and search terms. Check `fastsh doctor` for an active accelerator on compatible x64 hardware. The original working trees are required for an exact replay.
+
+## Agent-injected Git configuration (v3.1.1)
+
+Coding-agent shells (such as Codex) commonly inject `GIT_CONFIG_COUNT` entries for HTTP headers, credential helpers and URL rewrites. In v3.1.0, any presence of `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` disabled both Blood and `git_pool`. In v3.1.1, a shared fail-closed evaluator tolerates `GIT_CONFIG_COUNT=0` and explicitly enumerated remote-auth/transport keys (plus per-operation scoped rules and non-TTY `-c` flags) while still falling back to `git.exe` on malformed, unknown, repository-affecting or output-affecting entries — and passing all authentication config untouched to external Git commands.
+
+Paired 22-workload MCP comparison (`max_output_bytes: 0`, 5 warm repeats after 1 first call, 1,188 total calls, **0 SHA-256 parity mismatches** across all 9 modes) comparing installed v3.1.0 with v3.1.1 under clean and 10-entry Codex-style injected environments:
+
+| Build & Environment | First calls (ms) | Warm p50 (ms) | Warm speedup vs v3.1.0 injected | `Git accel` (`fastsh doctor`) |
+|---|---:|---:|---:|---|
+| v3.1.0, clean env, default | 359.58 | 29.72 | — | active (clean) |
+| **v3.1.0, 10-entry injected, default** | **1,015.23** | **867.27** | **1.00×** | bypassed (`GIT_CONFIG_COUNT`) |
+| v3.1.0, 10-entry injected, Git cache off | 964.48 | 825.37 | 1.05× | bypassed (`GIT_CONFIG_COUNT`) |
+| v3.1.1, clean env, Blood off | 980.89 | 610.21 | 1.42× | `git_pool` active |
+| v3.1.1, clean env, Git cache off | 335.07 | 133.18 | 6.51× | Blood + `git_pool` active |
+| **v3.1.1, clean env, default** | **333.12** | **27.11** | **31.99×** | Blood + `git_pool` active |
+| v3.1.1, 10-entry injected, Blood off | 914.24 | 597.94 | 1.45× | `git_pool` active (10 tolerated) |
+| **v3.1.1, 10-entry injected, Git cache off** | **330.08** | **129.08** | **6.72×** | Blood + `git_pool` active (10 tolerated) |
+| **v3.1.1, 10-entry injected, default** | **338.16** | **28.40** | **30.54×** | Blood + `git_pool` active (10 tolerated) |
+
+Key injected-environment deltas (`v3.1.0` → `v3.1.1` default / uncached Blood):
+- `SpaceRTS` `git status --porcelain=v1 -b`: `51.46 ms` → **`0.72 ms`** (`71.5×`) / `10.16 ms` uncached (`5.1×`)
+- `ThothTerminal` `git status --porcelain=v1 -b`: `57.40 ms` → **`0.65 ms`** (`88.3×`) / `18.51 ms` uncached (`3.1×`)
+- `fastsh` `git ls-files`: `54.67 ms` → **`0.68 ms`** (`80.4×`) / `3.51 ms` uncached (`15.6×`)
+- `fastsh` compound Git loop (`branch && rev-parse && ls-files | wc -l`): `159.90 ms` → **`1.99 ms`** (`80.4×`) / `3.70 ms` uncached (`43.2×`)
+
+Run `fastsh doctor` (or `fastsh doctor --json`) inside any agent shell to verify both `Blood: active (ABI 30002, ...)` and `Git accel: active (...)` without exposing credential values or URL subsections.
 
 ## Earlier fork comparison
 

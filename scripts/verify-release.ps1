@@ -441,6 +441,9 @@ if ($ExpectBlood) {
     if ($docRes.Stdout -notmatch 'Blood:\s+active \(ABI 30002,') {
         throw "Expected active Blood accelerator (ABI 30002) in fastsh doctor output:`n$($docRes.Stdout)"
     }
+    if ($docRes.Stdout -notmatch 'Git accel:\s+active \(Blood ABI 30002') {
+        throw "Expected active Git acceleration (Blood ABI 30002) in fastsh doctor output:`n$($docRes.Stdout)"
+    }
     $docJsonRes = Invoke-ProcessWithTimeout -FilePath $resolvedExe -Arguments 'doctor --json' -TimeoutMs $doctorTimeout -EnvOverrides @{ FASTSH_NO_METRICS = '1' }
     if ($docJsonRes.ExitCode -ne 0) {
         throw "fastsh doctor --json failed (exit $($docJsonRes.ExitCode)): $($docJsonRes.Stderr)"
@@ -449,7 +452,10 @@ if ($ExpectBlood) {
     if (-not $docJson.blood_accelerator.active -or $docJson.blood_accelerator.abi_version -ne 30002) {
         throw "fastsh doctor --json reported inactive Blood accelerator: $($docJsonRes.Stdout)"
     }
-    Write-Host "[OK] Blood v0.0.22 accelerator verified active (ABI 30002)"
+    if (-not $docJson.git_acceleration.blood_git_active) {
+        throw "fastsh doctor --json reported inactive blood_git_active: $($docJsonRes.Stdout)"
+    }
+    Write-Host "[OK] Blood v0.0.22 accelerator & Git accel verified active (ABI 30002)"
 }
 
 # 5. Verify live MCP tools/list & tools/call (run + run_batch) with drained stderr and timeouts

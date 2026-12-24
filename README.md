@@ -12,9 +12,9 @@ Across **22 Git-heavy MCP workloads** on three Windows repositories, enabling Bl
 
 ## Install on Windows x64
 
-- **Single-command turnkey install (Windows `x86_64`):** Download `fastsh-windows-x86_64.exe` (or `fastsh-windows-x86_64.zip`) from [GitHub Releases](../../releases) and run `.\fastsh-windows-x86_64.exe install --with-rules`. `fastsh install` automatically installs **both** `fastsh.exe` and `fastsh_blood.dll` to `%LOCALAPPDATA%\fastsh\` — zero Blood/LLVM runtime dependencies required. Run `fastsh doctor` to verify `Blood: active (ABI 30002, ...)`.
+- **Single-command turnkey install (Windows `x86_64`):** Download `fastsh-windows-x86_64.exe` (or `fastsh-windows-x86_64.zip`) from [GitHub Releases](../../releases) and run `.\fastsh-windows-x86_64.exe install --with-rules`. `fastsh install` automatically installs **both** `fastsh.exe` and `fastsh_blood.dll` to `%LOCALAPPDATA%\fastsh\` — zero Blood/LLVM runtime dependencies required. Run `fastsh doctor` to verify both `Blood: active (ABI 30002, ...)` and `Git accel: active (...)` (tolerating benign agent-injected remote-auth `GIT_CONFIG_*` entries while failing closed on repo/output-affecting config).
 - **Self-updates:** `fastsh update [--check]` and `./scripts/update-fork.ps1` track `HumanDotPy/fastsh` releases, verify SHA-256 checksums, and atomically update both `fastsh.exe` and `fastsh_blood.dll` (with rollback).
-- **Kill-switches:** Set `FASTSH_NO_BLOOD=1` to disable the Blood accelerator, or `FASTSH_NO_GIT_CACHE=1` to bypass Git result caching while keeping fresh Blood execution. See [`blood_accel/README.md`](blood_accel/README.md) to rebuild `fastsh_blood.dll` from source.
+- **Kill-switches & changelog:** Set `FASTSH_NO_BLOOD=1` to disable the Blood accelerator, or `FASTSH_NO_GIT_CACHE=1` to bypass Git result caching while keeping fresh Blood execution. See [`CHANGELOG.md`](CHANGELOG.md) and [`blood_accel/README.md`](blood_accel/README.md).
 
 See [Windows measurements](docs/windows-benchmark.md) for the earlier comparison with PowerShell and the original release.
 

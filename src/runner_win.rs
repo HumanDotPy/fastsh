@@ -3285,6 +3285,49 @@ fn unwrap_known_windows_shim(resolved: PathBuf) -> PathBuf {
         }
     }
 
+    // 1b. Scoop `<ScoopRoot>\shims\git.exe` (~20 KB shim) + sibling `git.shim` (`path = ...`)
+    //     -> verified target under `<ScoopRoot>\apps\`, unwrapped through Git's own `cmd\git.exe`.
+    if meta.len() <= MAX_GIT_WRAPPER_BYTES
+        && file_name.eq_ignore_ascii_case("git.exe")
+        && parent_name.eq_ignore_ascii_case("shims")
+    {
+        let shim_file = parent.join("git.shim");
+        if git_bash::local_file(&shim_file)
+            && std::fs::metadata(&shim_file).is_ok_and(|m| m.len() <= 4096)
+        {
+            if let Ok(text) = std::fs::read_to_string(&shim_file) {
+                if let Some(raw_target) = text.lines().find_map(|ln| {
+                    let trimmed = ln.trim();
+                    let (k, v) = trimmed.split_once('=')?;
+                    if k.trim().eq_ignore_ascii_case("path") {
+                        Some(v.trim().trim_matches('"'))
+                    } else {
+                        None
+                    }
+                }) {
+                    let target = PathBuf::from(raw_target);
+                    let apps_root = grandparent.join("apps");
+                    if let (Ok(canon_apps), Ok(canon_target)) =
+                        (std::fs::canonicalize(&apps_root), std::fs::canonicalize(&target))
+                    {
+                        let apps_s = canon_apps.to_string_lossy().to_ascii_lowercase();
+                        let tgt_s = canon_target.to_string_lossy().to_ascii_lowercase();
+                        if tgt_s.starts_with(&format!("{apps_s}\\"))
+                            && target
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case("git.exe"))
+                            && target.is_file()
+                        {
+                            // Unwrap `<ScoopRoot>\apps\git\current\cmd\git.exe` -> real `mingw64\bin\git.exe`.
+                            return unwrap_known_windows_shim(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Chocolatey `<ChocoRoot>\bin\rg.exe` shimgen wrapper (~390 KB) -> `<ChocoRoot>\lib\ripgrep\tools\...\rg.exe`.
     if file_name.eq_ignore_ascii_case("rg.exe")
         && parent_name.eq_ignore_ascii_case("bin")
@@ -5878,6 +5921,47 @@ mod tests {
             std::env::join_paths([git_bin.parent().unwrap()]).unwrap(),
         );
         assert_eq!(resolve_executable(OsStr::new("git"), &cwd, &env_bin).unwrap(), git_real);
+
+        // Scoop `shims\git.exe` + `git.shim` unwraps through `apps\git\current\cmd\git.exe` -> real git.exe,
+        // while rejecting targets pointing outside `<ScoopRoot>\apps\`.
+        let scoop_shim_exe = base.join(r"scoop\shims\git.exe");
+        let scoop_shim_cfg = base.join(r"scoop\shims\git.shim");
+        let scoop_git_cmd = base.join(r"scoop\apps\git\current\cmd\git.exe");
+        let scoop_git_real = base.join(r"scoop\apps\git\current\mingw64\bin\git.exe");
+        for p in [&scoop_shim_exe, &scoop_git_cmd, &scoop_git_real] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&scoop_shim_exe, vec![0u8; 20_000]).unwrap();
+        std::fs::write(&scoop_git_cmd, vec![0u8; 44_000]).unwrap();
+        std::fs::write(&scoop_git_real, vec![0u8; 400_000]).unwrap();
+        std::fs::write(
+            &scoop_shim_cfg,
+            format!("path = \"{}\"\n", scoop_git_cmd.display()),
+        )
+        .unwrap();
+        let mut env_scoop = env.clone();
+        env_scoop.insert(
+            OsString::from("PATH"),
+            std::env::join_paths([scoop_shim_exe.parent().unwrap()]).unwrap(),
+        );
+        assert_eq!(
+            resolve_executable(OsStr::new("git"), &cwd, &env_scoop).unwrap(),
+            scoop_git_real
+        );
+        // Out-of-apps target must NOT be unwrapped.
+        let escaped_git = base.join(r"other\git.exe");
+        std::fs::create_dir_all(escaped_git.parent().unwrap()).unwrap();
+        std::fs::write(&escaped_git, vec![0u8; 400_000]).unwrap();
+        std::fs::write(&scoop_shim_cfg, format!("path = \"{}\"\n", escaped_git.display())).unwrap();
+        let mut env_scoop_bad = env_scoop.clone();
+        env_scoop_bad.insert(
+            OsString::from("PATH"),
+            std::env::join_paths([scoop_shim_exe.parent().unwrap(), cwd.as_path()]).unwrap(),
+        );
+        assert_eq!(
+            resolve_executable(OsStr::new("git"), &cwd, &env_scoop_bad).unwrap(),
+            scoop_shim_exe
+        );
 
         // Explicit path invocation is never unwrapped.
         assert_eq!(
