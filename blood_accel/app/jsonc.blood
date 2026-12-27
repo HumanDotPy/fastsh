@@ -31,14 +31,14 @@ priv fn mask_jsonc(text: str) -> Option<str> {
                 if end == text.len() { return .None }
                 i = end+2
             } else { return .None }
-            if comma == 0 { while out.len() < i { out.push_byte(32) } }
+            if comma == 0 { out.resize(i, 32) }
             continue
         }
         let space = c == 32 || c == 9 || c == 10 || c == 13
         if comma != 0 {
             if space { continue }
             if c == 125 || c == 93 { out.push_byte(32) } else { out.push_byte(44) }
-            while out.len() < i-1 { out.push_byte(32) }
+            out.resize(i-1, 32)
             comma = 0
         }
         if c == 44 { comma = i; continue }
@@ -57,5 +57,7 @@ test "JSONC masks comments without shifting editable byte spans" {
     let cursor = std.json.Cursor.new(clean)
     cursor.skip_value()?
     assert cursor.at_end()
+    let .Some(masked) = mask_jsonc("[1,/*☃*/ 2, // α\n]") else { assert false; return }
+    assert masked == "[1,        2        ]"
     assert mask_jsonc("/* open").is_none()
 }
