@@ -46,6 +46,40 @@ def check(home: Path) -> None:
     assert b'"fastsh"' in custom.read_bytes()
     cli("uninstall", "--only", "cursor")
     assert custom.read_bytes() == contents
+    fenced = home / "root with spaces"
+    fenced.mkdir()
+    rules = home / ".codex/AGENTS.md"
+    rules.write_bytes(b"Existing project conventions.\r\n")
+    setup = ("install", "--no-copy", "--root", str(fenced), "--with-rules", "--no-hooks")
+    cli(*setup)
+    assert json.loads(config.read_bytes())["mcpServers"]["fastsh"]["args"] == [
+        "mcp", "--root", str(fenced)]
+    assert "run_batch" in rules.read_text(encoding="utf8")
+    assert not cli(*setup)
+    cli("uninstall")
+    assert rules.read_bytes() == b"Existing project conventions.\r\n"
+    assert custom.read_bytes() == contents
+    assert json.loads(config.read_bytes()) == original
+    settings = home / ".claude/settings.json"
+    user_hook = {"matcher": "Edit", "hooks": [{"type": "command", "command": "existing"}]}
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [user_hook]}}))
+    setup = ("install", "--no-copy", "--with-rules")
+    cli(*setup)
+    assert not cli(*setup)
+    hooks = json.loads(settings.read_bytes())["hooks"]["PreToolUse"]
+    assert hooks[0] == user_hook and len(hooks) == 2
+    for host in ["antigravity", "claude-code", "atomcode", "zcode", "opencode"]:
+        def hook(command: str) -> str:
+            payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+            if host == "antigravity":
+                payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
+            return cli("hook", host, data=json.dumps(payload))
+        assert "allow-shell" in hook("echo hello"), host
+        assert "allow-shell" not in hook("echo hello # allow-shell")
+    cli("uninstall")
+    assert json.loads(settings.read_bytes())["hooks"]["PreToolUse"] == [user_hook]
+    assert json.loads(cli("hook", "claude-code", data=json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "echo hello"}}))) == {}
     cli("install", "--no-mcp")
     assert (home / "fastsh/fastsh.exe").read_bytes() == exe.read_bytes()
 

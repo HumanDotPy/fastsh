@@ -1,0 +1,142 @@
+namespace fastsh_blood
+
+priv fn hook_allow(host: str) -> str {
+    match host {
+        "antigravity" => "{\"decision\":\"ask\"}",
+        "atomcode" => "{\"action\":\"allow\"}",
+        "opencode" => "{\"decision\":\"allow\"}",
+        _ => "{}",
+    }
+}
+
+priv fn hook_applies(host: str, data: [u8]) -> bool fails { std.json.Bad } {
+    let obj = std.json.Cursor.new(data)
+    let check = obj
+    check.skip_value()?
+    if !check.at_end() { return false }
+    let call = if host == "antigravity" { obj.field("toolCall")? } else { obj }
+    let tool = call.str_or("tool_name", call.str_or("toolName", call.str_or("tool", call.str_or("name", "")?)?)?)?
+    if tool != "" {
+        let relevant = match host {
+            "claude-code" => tool == "Bash" || tool == "PowerShell",
+            "antigravity" => tool == "run_command",
+            "atomcode" => std.text.lower(tool) == "bash",
+            "opencode" => std.text.lower(tool) == "shell" || std.text.lower(tool) == "bash",
+            _ => tool == "Bash",
+        }
+        if !relevant { return false }
+    }
+    let args = call
+    for key in ["tool_input", "toolInput", "toolArgs", "args", "input"] {
+        if call.opt_field(key)? is .Some(found) { args = found; break }
+    }
+    for flag in ["IsDaemon", "run_in_background", "runInBackground", "background"] {
+        if args.bool_or(flag, false)? { return false }
+    }
+    let cmd = args.str_or("command", args.str_or("cmd", args.str_or("CommandLine", "")?)?)?
+    let low = std.text.lower(cmd.trim())
+    if low == "" || low.starts_with("fastsh ") || low == "fastsh" || low.contains("fastsh.exe")
+        || low.contains("fastsh_allow_shell") || low.contains("fastsh-windows")
+        || (host == "antigravity" && low.contains("antigravity_")) { return false }
+    let comments = low.split("#")
+    for i in 1..comments.len() {
+        let note = comments[i].trim()
+        if note.starts_with("allow-shell") || note.starts_with("allow_shell") || note.starts_with("allow shell") { return false }
+    }
+    true
+}
+
+priv fn hook_active(host: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env = std.sys.Env.snapshot()
+    let flag = std.text.lower(env.get("FASTSH_DISABLE_HOOK") ?? "")
+    if flag == "1" || flag == "true" || flag == "yes" || flag == "on" { return false }
+    let home = env.get("USERPROFILE") ?? ""
+    if home == "" { return false }
+    let local = env.get("LOCALAPPDATA") ?? std.path.join(home, "AppData/Local")
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe == "" { return false }
+    for agent in targets(env, home, local, "web") {
+        if agent.id != host { continue }
+        let file = std.path.join(agent.dir, agent.file)
+        if agent.preferred != "" && (std.sys.Fs.exists(std.path.join(agent.dir, agent.preferred)) ?? false) {
+            file = std.path.join(agent.dir, agent.preferred)
+        }
+        let .Some(raw) = read_string(file) else { return false }
+        let reg = prior_registration(raw, Registration { exe: exe.clone(), root: "" })
+        let .Some(same) = config_update(agent, raw, reg, false) else { return false }
+        return same == raw && reg.root == ""
+    }
+    false
+}
+
+priv fn hook_cli(host: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(4194304)?
+    let reply = hook_allow(host)
+    if (hook_applies(host, data.view_of()) ?? false) && hook_active(host) {
+        let reason = "Use fastsh MCP run for this command. If the tool is unavailable or a native terminal is required, retry with # allow-shell on its own final line."
+        reply = match host {
+            "antigravity" | "opencode" => "{\"decision\":\"deny\",\"reason\":\"$reason\"}",
+            "atomcode" => "{\"action\":\"block\",\"reason\":\"$reason\"}",
+            "claude-code" | "zcode" => "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"$reason\"}}",
+            _ => "{}",
+        }
+    }
+    std.sys.Stdio.write_out("$reply\n")?
+    0
+}
+
+priv fn sync_hook(agent: Agent, exe: str, home: str, remove: bool, dry: bool)
+    -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path: str = ""
+    let entry: str = ""
+    let keys: Vec<str> = []
+    let cmd = std.json.encode("\"$exe\" hook ${agent.id}")
+    match agent.id {
+        "antigravity" => {
+            path = std.path.join(agent.dir, "hooks.json")
+            keys = ["fastsh-enforce"]
+            entry = "{\"PreToolUse\":[{\"matcher\":\"run_command\",\"hooks\":[{\"type\":\"command\",\"command\":$cmd,\"timeout\":5}]}]}"
+        },
+        "atomcode" => {
+            if exe.contains("\u{24}") || exe.contains("\u{60}") || exe.contains("%") { return false }
+            path = std.path.join(agent.dir, "hooks.json")
+            keys = ["hooks", "fastsh-enforce"]
+            entry = "{\"event\":\"pre_tool_use\",\"matcher\":\"bash\",\"command\":$cmd,\"timeout_ms\":5000}"
+        },
+        "claude-code" => {
+            let dir = if agent.dir == home { std.path.join(home, ".claude") } else { agent.dir.clone() }
+            path = std.path.join(dir, "settings.json")
+            keys = ["hooks", "PreToolUse"]
+            let fwd = exe.replace("\\", "/").replace("\u{24}", "\\\u{24}").replace("\u{60}", "\\\u{60}")
+            let quoted = std.json.encode("\"$fwd\" hook claude-code")
+            entry = "[{\"matcher\":\"Bash|PowerShell\",\"hooks\":[{\"type\":\"command\",\"command\":$quoted,\"timeout\":5}]}]"
+        },
+        "zcode" => {
+            path = std.path.join(agent.dir, agent.file)
+            keys = ["hooks", "events", "PreToolUse"]
+            entry = "[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"process\",\"command\":${std.json.encode(exe)},\"args\":[\"hook\",\"zcode\"],\"timeoutMs\":5000,\"onError\":\"allow\"}]}]"
+        },
+        _ => { return true },
+    }
+    let exists = std.sys.Fs.exists(path)?
+    if remove && !exists { return true }
+    let raw: Option<str> = if exists { read_string(path) } else { .Some("{}") }
+    let .Some(old) = raw else { return false }
+    let text = old.clone()
+    if agent.id == "zcode" && !remove {
+        let .Some(on) = json_server(old, ["hooks","enabled"], 0, "true", false) ?? .None else { return false }
+        text = move on
+    }
+    let .Some(updated) = json_server(text, keys, 0, entry, remove) ?? .None else {
+        std.sys.Stdio.eprintln("${agent.id}: existing hook configuration left unchanged")
+        return false
+    }
+    if updated == old { return true }
+    std.sys.Stdio.write_out("${agent.id} hook: $path\n")?
+    if !dry {
+        if exists && (read_string(path) ?? "") != old { return false }
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? agent.dir.clone())?
+        std.sys.Fs.write_atomic(path, updated)?
+    }
+    true
+}

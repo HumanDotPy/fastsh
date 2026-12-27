@@ -1,10 +1,20 @@
 namespace fastsh_blood
 
-priv fn server_entry(shape: str, exe: str) -> str {
-    let cmd = std.json.encode(exe)
-    let args = "\"command\":$cmd,\"args\":[\"mcp\"]"
+priv struct Registration {
+    exe: str
+    root: str
+}
+
+priv fn server_args(reg: Registration) -> str {
+    if reg.root == "" { "\"mcp\"" } else { "\"mcp\",\"--root\",${std.json.encode(reg.root)}" }
+}
+
+priv fn server_entry(shape: str, reg: Registration) -> str {
+    let cmd = std.json.encode(reg.exe)
+    let argv = server_args(reg)
+    let args = "\"command\":$cmd,\"args\":[$argv]"
     match shape {
-        "LocalArgv" => "{\"type\":\"local\",\"command\":[$cmd,\"mcp\"]}",
+        "LocalArgv" => "{\"type\":\"local\",\"command\":[$cmd,$argv]}",
         "CopilotLocal" => "{\"type\":\"local\",\"tools\":[\"*\"],$args}",
         "TypedStdio" => "{\"type\":\"stdio\",\"enabled\":true,$args}",
         _ => "{$args}",
@@ -51,7 +61,38 @@ priv fn json_server(text: str, keys: Vec<str>, depth: u64, entry: str, remove: b
         let .Some(next) = json_server(old, keys, depth+1, entry, remove)? else { return .None }
         replacement = move next
     } else {
-        if seen && old != entry { return .None }
+        if seen && old != entry {
+            if key == "PreToolUse" && entry.starts_with("[") && old.starts_with("[") {
+                let item = entry[1..entry.len()-1].clone()
+                let list = std.json.Cursor.new(clean[start..end])
+                let last: u64 = 1
+                let replaced: str = ""
+                let found = false
+                loop {
+                    let before = list.offset()
+                    let .Some(element) = list.next_elem()? else { break }
+                    let matched = std.text.from_utf8_lossy(element.raw()?) == item
+                    let stop = list.offset()
+                    if matched {
+                        if found { return .None }
+                        found = true
+                        if remove {
+                            let from = if before == 0 { 1u64 } else { before }
+                            let suffix = if before == 0 { (clean[start..end].find_from(",", stop) ?? (stop-1))+1 } else { stop }
+                            replaced = "${old[0..from]}${old[suffix..old.len()]}"
+                        }
+                    }
+                    last = stop
+                }
+                if found && remove { return .Some("${text[0..start]}$replaced${text[end..text.len()]}") }
+                if found || remove { return .Some(text.clone()) }
+                if old.contains(" hook ") || old.contains("\"hook\",\"zcode\"") { return .None }
+                let sep = if last == 1 { "" } else { "," }
+                return .Some("${text[0..start+last]}$sep$item${text[start+last..text.len()]}")
+            }
+            if remove && key == "fastsh-enforce" { return .Some(text.clone()) }
+            return .None
+        }
         if remove {
             if prev == 0 && count > 1 { end = (clean.find_from(",", end) ?? end)+1 }
             return .Some("${text[0..from]}${text[end..text.len()]}")
@@ -63,21 +104,33 @@ priv fn json_server(text: str, keys: Vec<str>, depth: u64, entry: str, remove: b
     .Some("${text[0..close]}$sep\"$key\":$replacement${text[close..text.len()]}")
 }
 
-priv fn config_update(agent: Agent, old: str, exe: str, remove: bool) -> Option<str> {
-    let cmd = std.json.encode(exe)
+priv fn config_update(agent: Agent, old: str, reg: Registration, remove: bool) -> Option<str> {
+    let cmd = std.json.encode(reg.exe)
+    let argv = server_args(reg)
     let block: str = ""
     match agent.shape {
-        "TomlServers" => block = "[mcp_servers.fastsh]\ncommand = $cmd\nargs = [\"mcp\"]",
-        "DshCordisYaml" => block = "- insert:\n    - id: mcp-fastsh\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: fastsh\n        transport: stdio\n        command: $cmd\n        args: [\"mcp\"]",
-        "Yaml" => block = "mcp_servers:\n  fastsh:\n    command: $cmd\n    args: [\"mcp\"]",
+        "TomlServers" => block = "[mcp_servers.fastsh]\ncommand = $cmd\nargs = [$argv]",
+        "DshCordisYaml" => block = "- insert:\n    - id: mcp-fastsh\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: fastsh\n        transport: stdio\n        command: $cmd\n        args: [$argv]",
+        "Yaml" => block = "mcp_servers:\n  fastsh:\n    command: $cmd\n    args: [$argv]",
         "CrushRc" => {
-            let quoted = exe.replace("'", "'\\''")
+            let quoted = reg.exe.replace("'", "'\\''")
             block = "mcp add fastsh --command '$quoted' --args 'mcp'"
+            if reg.root != "" {
+                let path = reg.root.replace("'", "'\\''")
+                block.push(" --args '--root' --args '$path'")
+            }
         },
         _ => {
             let path: Vec<str> = if agent.nested { ["mcp", "servers", "fastsh"] } else { ["mcpServers", "fastsh"] }
             let text = if old.trim() == "" { "{}" } else { old.clone() }
-            let result = json_server(text, path, 0, server_entry(agent.shape, exe), remove) ?? .None
+            if agent.id == "muse" && !remove {
+                let .Some(clean) = mask_jsonc(text) else { return .None }
+                if !clean.contains("\"schema_version\"") {
+                    let .Some(updated) = json_server(text, ["schema_version"], 0, "1", false) ?? .None else { return .None }
+                    text = move updated
+                }
+            }
+            let result = json_server(text, path, 0, server_entry(agent.shape, reg), remove) ?? .None
             if result is .Some(updated) {
                 let .Some(clean) = mask_jsonc(updated) else { return .None }
                 let verify = std.json.Cursor.new(clean)
@@ -106,8 +159,13 @@ priv fn install(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
     let .Some(home) = env.get("USERPROFILE") else { return 1 }
     let local = env.get("LOCALAPPDATA") ?? std.path.join(home, "AppData/Local")
     let profile = env.get("DSH_PROFILE") ?? "web"
+    let root: str = ""
     let dry = false
+    let binary = false
+    let no_copy = false
     let no_mcp = false
+    let rules = false
+    let no_hooks = false
     let remove = args[0] == "uninstall"
     let exe = std.sys.Process.self_path()?
     let copy = !remove
@@ -117,13 +175,22 @@ priv fn install(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         let arg = args[i]
         i += 1
         if arg == "--dry-run" { dry = true }
-        else if arg == "--no-copy" { copy = false }
+        else if arg == "--no-copy" { copy = false; no_copy = true }
+        else if arg == "--root" && i < args.len() {
+            if args[i].is_empty() { return 2 }
+            root = std.sys.Fs.resolve(args[i])?
+            if std.sys.Fs.stat(root)?.kind != .Dir { return 2 }
+            i += 1
+        }
+        else if arg == "--with-rules" { rules = true }
+        else if arg == "--no-hooks" { no_hooks = true }
         else if arg == "--no-mcp" { no_mcp = true }
         else if arg == "--only" && i < args.len() { only = args[i].split(","); i += 1 }
         else if arg == "--profile" && i < args.len() { profile = args[i].clone(); i += 1 }
-        else if arg == "--binary" && i < args.len() { exe = std.sys.Fs.resolve(args[i])?; copy = false; i += 1 }
+        else if arg == "--binary" && i < args.len() { exe = std.sys.Fs.resolve(args[i])?; binary = true; copy = false; i += 1 }
         else { std.sys.Stdio.eprintln("unsupported installer option: $arg"); return 2 }
     }
+    if binary && no_copy { return 2 }
     if !job_key(profile.replace("-", "_")) || !std.path.is_abs_in(.Windows, home) || !std.path.is_abs_in(.Windows, local) { return 2 }
     let agents = targets(env, home, local, profile)
     for name in only {
@@ -143,7 +210,9 @@ priv fn install(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         }
         exe = move dest
     }
-    if no_mcp { return 0 }
+    let reg = Registration { exe: move exe, root: move root }
+    if no_mcp && !rules { return 0 }
+    let hooks = (rules && !no_hooks) || remove
     let failed = false
     for agent in agents {
         if !only.is_empty() && !only.contains(agent.id) { continue }
@@ -158,21 +227,34 @@ priv fn install(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         if !std.path.is_abs_in(.Windows, path) { failed = true; continue }
         let exists = std.sys.Fs.exists(path)?
         if !exists && (remove || agent.file_only || !std.sys.Fs.exists(agent.dir)?) { continue }
+        let rule = rule_file(agent, home, env)
+        if no_mcp {
+            if !sync_rule(agent, rule, remove, dry)? { failed = true }
+            continue
+        }
         let old = if exists {
             let .Some(text) = read_string(path) else { failed = true; continue }
             move text
         } else { "" }
-        let .Some(updated) = config_update(agent, old, exe, remove) else {
+        let changed = if remove { config_update(agent, old, prior_registration(old, reg), true) }
+            else { config_update(agent, old, reg, false) }
+        let .Some(updated) = changed else {
             std.sys.Stdio.eprintln("${agent.id}: unsupported or user-managed config left unchanged")
             failed = true
             continue
         }
-        if updated == old { continue }
+        if updated == old {
+            if (rules || remove) && !sync_rule(agent, rule, remove, dry)? { failed = true }
+            if hooks && !sync_hook(agent, reg.exe, home, remove, dry)? { failed = true }
+            continue
+        }
         std.sys.Stdio.write_out("${agent.id}: $path\n")?
         if !dry {
             if exists && (read_string(path) ?? "") != old { failed = true; continue }
             std.sys.Fs.write_atomic(path, updated)?
         }
+        if (rules || remove) && !sync_rule(agent, rule, remove, dry)? { failed = true }
+        if hooks && !sync_hook(agent, reg.exe, home, remove, dry)? { failed = true }
     }
     if failed { 1 } else { 0 }
 }

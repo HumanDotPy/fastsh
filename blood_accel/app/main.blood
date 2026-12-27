@@ -72,6 +72,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio,
         return 0
     }
     if args[0] == "install" || args[0] == "uninstall" { return install(args)? }
+    if args[0] == "hook" && args.len() == 2 { return hook_cli(args[1])? }
     if args[0] == "doctor" { return doctor(arg_at(args, 1) == "--json")? }
     if args[0] == "batch" { return cli_batch(args)? }
     if args[0] == "mcp" { return serve()? }
