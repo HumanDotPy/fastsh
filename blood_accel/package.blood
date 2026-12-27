@@ -13,4 +13,5 @@ Package {
             c_sources: ["c/win_dirscan.c"]
         }
     }
+    toolchain: "0.0.25"
 }

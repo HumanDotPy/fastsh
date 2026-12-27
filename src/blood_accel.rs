@@ -1,4 +1,4 @@
-//! Dynamic loader and watcher-validated cache for `fastsh_blood.dll`, the Blood v0.0.22
+//! Dynamic loader and watcher-validated cache for `fastsh_blood.dll`, the Blood v0.0.25
 //! native SIMD Git accelerator (`blood_accel/`).
 //!
 //! Architecture & safety guarantees:

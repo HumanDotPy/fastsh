@@ -2443,7 +2443,7 @@ pub(crate) fn try_run_pooled_git(
         _ => {}
     }
 
-    // Try Blood v0.0.22 native SIMD Git accelerator (`fastsh_blood.dll`) first!
+    // Try Blood v0.0.25 native SIMD Git accelerator (`fastsh_blood.dll`) first!
     // Handles ls-files, status, diff, rev-parse, and log --oneline in-process with zero
     // child `git.exe` spawns; falls back cleanly to `git_pool` workers or `git.exe`.
     let repo_dirs = GitRepoDirs {

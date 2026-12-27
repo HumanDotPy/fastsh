@@ -1,6 +1,6 @@
-# `fastsh_blood` — Native Blood `v0.0.22` Accelerator for `fastsh`
+# `fastsh_blood` — Native Blood `v0.0.25` Accelerator for `fastsh`
 
-`fastsh_blood.dll` is an optional, zero-Rust-dependency native `cdylib` written in [Blood](https://github.com/anomalyco/blood) (`v0.0.22`) plus a minimal Win32 C shim (`c/win_dirscan.c`). When placed next to `fastsh.exe` (or discovered during local development), `fastsh` loads it dynamically via `LoadLibraryW`/`GetProcAddress` (`src/blood_accel.rs`) and routes pure read-only Git queries and eligible JSON summary queries in-process — eliminating Windows `git.exe` spawns and per-file `lstat` overhead while keeping authoritative `git.exe` and Rust built-ins as automatic fail-closed fallbacks.
+`fastsh_blood.dll` is an optional, zero-Rust-dependency native `cdylib` written in [Blood](https://github.com/anomalyco/blood) (`v0.0.25`) plus a minimal Win32 C shim (`c/win_dirscan.c`). When placed next to `fastsh.exe` (or discovered during local development), `fastsh` loads it dynamically via `LoadLibraryW`/`GetProcAddress` (`src/blood_accel.rs`) and routes pure read-only Git queries and eligible JSON summary queries in-process — eliminating Windows `git.exe` spawns and per-file `lstat` overhead while keeping authoritative `git.exe` and Rust built-ins as automatic fail-closed fallbacks.
 
 If `fastsh_blood.dll` is absent (e.g., on CI runners or ARM64 builds without Blood), `fastsh.exe` falls back cleanly with zero errors.
 
@@ -17,7 +17,7 @@ If `fastsh_blood.dll` is absent (e.g., on CI runners or ARM64 builds without Blo
 | `lib.blood` & `fastsh_blood.h` | Stable C ABI exports (`ABI = 30002`, `fastsh_blood_*`) with `provide { std.sys.Host, WinDirScan }` effect handling and typed error propagation. |
 | `lib_tests.blood` | Native Blood unit tests (`blood test`). |
 
-## Building, Testing & Linting (Blood `v0.0.22`)
+## Building, Testing & Linting (Blood `v0.0.25`)
 
 Ensure `blood` and LLVM (`clang`, `lld-link`) are on `PATH`, then run inside `blood_accel/`:
 
