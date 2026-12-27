@@ -2,7 +2,7 @@
 
 The `blood-port` branch also builds an experimental [standalone Windows executable](blood_accel/README.md#standalone-executable). It runs without Rust or the accelerator DLL. The installation and release instructions below still describe the production Rust host.
 
-Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) keeps the Rust server and uses [Blood v0.0.22](https://github.com/anomalyco/blood) for selected read-only Git commands, JSON summaries and streaming `wc` counts on x64 CPUs with AVX2.
+Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) keeps the Rust server and uses [Blood v0.0.25](https://github.com/anomalyco/blood) for selected read-only Git commands, JSON summaries and streaming `wc` counts on x64 CPUs with AVX2.
 
 ## What changed with Blood
 

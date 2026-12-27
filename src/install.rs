@@ -3749,7 +3749,7 @@ fn install_blood_dll(
     if dry_run {
         let src_desc = match &source {
             BloodSource::File(p) => format!("{} -> ", p.display()),
-            BloodSource::Embedded(_) => "embedded Blood v0.0.22 -> ".to_string(),
+            BloodSource::Embedded(_) => "embedded Blood v0.0.25 -> ".to_string(),
         };
         return Ok(Some(format!(
             "Blood:  would install {src_desc}{} (ABI {abi})\n",
@@ -3762,7 +3762,7 @@ fn install_blood_dll(
         BloodSource::Embedded(bytes) => install_blood_dll_from_bytes(bytes, target_exe)?,
     };
     let mut msg = format!(
-        "Blood:  installed -> {} (Blood v0.0.22 native accelerator, ABI {abi})\n",
+        "Blood:  installed -> {} (Blood v0.0.25 native accelerator, ABI {abi})\n",
         target_dll.display()
     );
     if let Some(old_path) = retained_old {

@@ -667,7 +667,7 @@ fn prepare_and_run(
         (p.deep, p.reads_input)
     };
 
-    // Blood v0.0.22 AVX2 zero-DOM streaming JSON fast path for simple top-level length/keys/type
+    // Blood v0.0.25 AVX2 zero-DOM streaming JSON fast path for simple top-level length/keys/type
     // queries on a single regular file (preserves `--root` fencing and exact jq error fallbacks).
     if !o.raw_input
         && !o.null_input

@@ -455,7 +455,7 @@ if ($ExpectBlood) {
     if (-not $docJson.git_acceleration.blood_git_active) {
         throw "fastsh doctor --json reported inactive blood_git_active: $($docJsonRes.Stdout)"
     }
-    Write-Host "[OK] Blood v0.0.22 accelerator & Git accel verified active (ABI 30002)"
+    Write-Host "[OK] Blood v0.0.25 accelerator & Git accel verified active (ABI 30002)"
 }
 
 # 5. Verify live MCP tools/list & tools/call (run + run_batch) with drained stderr and timeouts

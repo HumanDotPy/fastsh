@@ -16,13 +16,13 @@ try {
     blood build fastsh_blood.main --release --emit ir -o $ir
     if ($LASTEXITCODE) { throw 'Blood compilation failed' }
     Set-Location -LiteralPath $ir
-    # Blood 0.0.22 emits a parallel bootstrap script and a compiler manifest.
+    # Blood 0.0.25 emits a parallel bootstrap script and a compiler manifest.
     # Both select the DLL CRT by default. Use the static set for all objects.
     $bootstrap = Get-Content -LiteralPath bootstrap.ps1 -Raw
     if (!$bootstrap.Contains('-Wl,/NODEFAULTLIB:libcmt') -or !$bootstrap.Contains('-lmsvcrt')) {
         throw 'Unrecognized Blood linker settings. Check the static CRT flags.'
     }
-    # The 0.0.22 IR bootstrap omits package-specific Windows import libraries.
+    # The 0.0.25 IR bootstrap omits package-specific Windows import libraries.
     $bootstrap = $bootstrap.Replace('-fms-runtime-lib=dll', '-fms-runtime-lib=static').
         Replace('-Wl,/NODEFAULTLIB:libcmt', '-Wl,/NODEFAULTLIB:msvcrt,/DEFAULTLIB:winhttp.lib').
         Replace('-lmsvcrt', '-llibcmt').Replace('-lucrt', '-llibucrt').Replace('-lvcruntime', '-llibvcruntime')

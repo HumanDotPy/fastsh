@@ -1,8 +1,8 @@
-# Fastsh in Blood 0.0.22
+# Fastsh in Blood 0.0.25
 
 ## Standalone executable
 
-From a Windows x64 developer shell with Blood 0.0.22, LLVM, the Windows SDK, MSVC build tools and PowerShell 7.2 or later, run
+From a Windows x64 developer shell with Blood 0.0.25, LLVM, the Windows SDK, MSVC build tools and PowerShell 7.2 or later, run
 
 ```powershell
 Push-Location blood_accel
@@ -47,7 +47,7 @@ To compare two executables, pass the reference path as `--baseline` and the Bloo
 
 ## Optional DLL for the Rust host
 
-`fastsh_blood.dll` is an optional, zero-Rust-dependency native `cdylib` written in [Blood](https://github.com/anomalyco/blood) (`v0.0.22`). When placed next to `fastsh.exe` (or discovered during local development), `fastsh` loads it dynamically via `LoadLibraryW`/`GetProcAddress` (`src/blood_accel.rs`) and routes eligible Git queries, JSON summaries and streaming word counts in-process — eliminating Windows `git.exe` spawns and per-file `lstat` overhead while keeping authoritative `git.exe` and Rust built-ins as automatic fail-closed fallbacks.
+`fastsh_blood.dll` is an optional, zero-Rust-dependency native `cdylib` written in [Blood](https://github.com/anomalyco/blood) (`v0.0.25`). When placed next to `fastsh.exe` (or discovered during local development), `fastsh` loads it dynamically via `LoadLibraryW`/`GetProcAddress` (`src/blood_accel.rs`) and routes eligible Git queries, JSON summaries and streaming word counts in-process — eliminating Windows `git.exe` spawns and per-file `lstat` overhead while keeping authoritative `git.exe` and Rust built-ins as automatic fail-closed fallbacks.
 
 If `fastsh_blood.dll` is absent (e.g., on CI runners or ARM64 builds without Blood), `fastsh.exe` falls back cleanly with zero errors.
 
@@ -65,7 +65,7 @@ If `fastsh_blood.dll` is absent (e.g., on CI runners or ARM64 builds without Blo
 | `lib.blood` & `fastsh_blood.h` | Stable C ABI exports (`ABI = 30002`, `fastsh_blood_*`) with `provide { std.sys.Host, WinDirScan }` effect handling and typed error propagation. |
 | `lib_tests.blood` | Native Blood unit tests (`blood test`). |
 
-## Building, Testing & Linting (Blood `v0.0.22`)
+## Building, Testing & Linting (Blood `v0.0.25`)
 
 Ensure `blood` and LLVM (`clang`, `lld-link`) are on `PATH`, then run inside `blood_accel/`:
 

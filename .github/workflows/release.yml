@@ -39,19 +39,19 @@ jobs:
           targets: ${{ matrix.target }}
           components: clippy
 
-      - name: Install pinned Blood v0.0.22 & build fastsh_blood.dll (x86_64)
+      - name: Install pinned Blood v0.0.25 & build fastsh_blood.dll (x86_64)
         if: matrix.arch == 'amd64'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $bloodUrl = 'https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip'
-          $expectedSha = '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff'
-          $zipPath = Join-Path $env:RUNNER_TEMP 'blood-0.0.22-windows-x86_64.zip'
-          $bloodRoot = Join-Path $env:RUNNER_TEMP 'blood-0.0.22'
+          $bloodUrl = 'https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip'
+          $expectedSha = '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'blood-0.0.25-windows-x86_64.zip'
+          $bloodRoot = Join-Path $env:RUNNER_TEMP 'blood-0.0.25'
           Invoke-WebRequest -Uri $bloodUrl -OutFile $zipPath -TimeoutSec 180
           $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actualSha -ne $expectedSha) {
-            throw "Blood v0.0.22 SHA-256 mismatch: expected $expectedSha, got $actualSha"
+            throw "Blood v0.0.25 SHA-256 mismatch: expected $expectedSha, got $actualSha"
           }
           Expand-Archive -LiteralPath $zipPath -DestinationPath $bloodRoot -Force
           $bloodExe = Get-ChildItem -LiteralPath $bloodRoot -Recurse -Filter 'blood.exe' | Select-Object -First 1
@@ -62,13 +62,16 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
           $env:PATH = "$llvmBin;$bloodBin;$env:PATH"
 
+          $env:BLOOD_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'blood-cache'
+          "BLOOD_CACHE_DIR=$env:BLOOD_CACHE_DIR" >> $env:GITHUB_ENV
           Push-Location blood_accel
           try {
+            if (!(Select-String -Path package.blood -SimpleMatch 'toolchain: "0.0.25"' -Quiet)) { throw 'Blood pin mismatch' }
             blood --version
             blood pkg fetch; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            blood lint lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood wc.blood wc_tests.blood
+            blood lint app lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood wc.blood wc_tests.blood
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood build fastsh_blood --release --emit cdylib -o fastsh_blood.dll
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -150,7 +153,7 @@ jobs:
             $licLines += "$($p.name) $($p.version) | $lic$repo"
           }
           if ($arch -eq 'amd64') {
-            $licLines += "blood 0.0.22 (runtime & pkg/git, pkg/walk, pkg/diff) | Apache-2.0 OR MIT - https://github.com/anomalyco/blood"
+            $licLines += "blood 0.0.25 (runtime & pkg/git, pkg/walk, pkg/diff) | Apache-2.0 OR MIT - https://github.com/anomalyco/blood"
           }
           $licPath = Join-Path (Get-Location).Path "dist\THIRD_PARTY_LICENSES-$arch.txt"
           [System.IO.File]::WriteAllText($licPath, (($licLines -join "`n") + "`n"), $utf8NoBom)
@@ -219,7 +222,7 @@ jobs:
           cat dist/SHA256SUMS-amd64.txt dist/SHA256SUMS-arm64.txt | sort -k2 > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
           {
-            echo "Third-Party Licenses bundled in fastsh (Windows x86_64 + Blood v0.0.22 & ARM64 MSVC)"
+            echo "Third-Party Licenses bundled in fastsh (Windows x86_64 + Blood v0.0.25 & ARM64 MSVC)"
             echo "===================================================================================="
             echo ""
             cat dist/THIRD_PARTY_LICENSES-amd64.txt dist/THIRD_PARTY_LICENSES-arm64.txt | LC_ALL=C sort -u
@@ -241,7 +244,7 @@ jobs:
           body: |
             ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64` & `ARM64`)
 
-            **Windows `x86_64` (Intel/AMD — includes embedded Blood `v0.0.22` native accelerator out of the box):**
+            **Windows `x86_64` (Intel/AMD — includes embedded Blood `v0.0.25` native accelerator out of the box):**
             Download **`fastsh-windows-x86_64.exe`** (single-file installer that automatically installs both `fastsh.exe` and `fastsh_blood.dll` to `%LOCALAPPDATA%\fastsh\`) or **`fastsh-windows-x86_64.zip`** (turnkey zip with both binaries). Prebuilt binaries compile directly on GitHub Actions (`+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt once.
 
             ```powershell
@@ -254,7 +257,7 @@ jobs:
             # 3. Install fastsh.exe + fastsh_blood.dll to %LOCALAPPDATA%\fastsh\ and wire MCP configs (.fastsh.bak backups)
             .\fastsh-windows-x86_64.exe install --with-rules
 
-            # 4. Confirm the Blood v0.0.22 native accelerator is active (look for: Blood: active (ABI 30002, ...))
+            # 4. Confirm the Blood v0.0.25 native accelerator is active (look for: Blood: active (ABI 30002, ...))
             & "$env:LOCALAPPDATA\fastsh\fastsh.exe" doctor
             ```
 
