@@ -85,6 +85,22 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Build and verify standalone Blood preview
+        if: matrix.arch == 'amd64'
+        shell: pwsh
+        run: |
+          ./scripts/build-blood.ps1
+          $exe = (Resolve-Path target/blood/fastsh.exe).Path
+          $tagArgs = @()
+          if ($env:GITHUB_REF -like 'refs/tags/v*') { $tagArgs = @('-CheckTag', $env:GITHUB_REF_NAME) }
+          pwsh -NoProfile -File scripts/verify-release.ps1 -ExePath $exe -ExpectedArch amd64 @tagArgs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/parity-blood.py $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-blood.py $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-blood-metrics.py $exe target/release/fastsh.exe
+
       - name: Package release assets, THIRD_PARTY_LICENSES & SHA256SUMS
         shell: pwsh
         run: |
@@ -101,6 +117,10 @@ jobs:
           $shaEntries.Add("$exeHash  $asset")
 
           if ($arch -eq 'amd64') {
+            $standalone = 'fastsh-blood-windows-x86_64.exe'
+            Copy-Item target/blood/fastsh.exe "dist/$standalone"
+            $standaloneHash = (Get-FileHash "dist/$standalone" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $shaEntries.Add("$standaloneHash  $standalone")
             $bloodAsset = 'fastsh_blood-windows-x86_64.dll'
             Copy-Item blood_accel\fastsh_blood.dll "dist\$bloodAsset"
             $bloodHash = (Get-FileHash "dist\$bloodAsset" -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -165,6 +185,7 @@ jobs:
           name: fastsh-windows-${{ matrix.arch }}
           path: |
             dist/${{ matrix.asset }}
+            dist/fastsh-blood-windows-x86_64.exe
             dist/fastsh_blood-windows-x86_64.dll
             dist/fastsh-windows-x86_64.zip
             dist/SHA256SUMS-${{ matrix.arch }}.txt
@@ -191,6 +212,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f dist/fastsh-windows-x86_64.exe
+          test -f dist/fastsh-blood-windows-x86_64.exe
           test -f dist/fastsh_blood-windows-x86_64.dll
           test -f dist/fastsh-windows-x86_64.zip
           test -f dist/fastsh-windows-arm64.exe
@@ -209,6 +231,7 @@ jobs:
         with:
           files: |
             dist/fastsh-windows-x86_64.exe
+            dist/fastsh-blood-windows-x86_64.exe
             dist/fastsh_blood-windows-x86_64.dll
             dist/fastsh-windows-x86_64.zip
             dist/fastsh-windows-arm64.exe

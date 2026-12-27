@@ -20,6 +20,9 @@ priv struct WebRequest {
     headers: str = ""
     body: str = ""
     output: str = ""
+    release: bool = false
+    max_bytes: u64 = 16777216
+    expected_digest: str = ""
     strict: bool = false
     fresh: bool = false
     timeout: u64 = 30000
@@ -194,7 +197,7 @@ priv fn web_send(req: WebRequest, addr: WebAddress, ip: str) -> JobResult needs 
     if !code.starts_with("2") { return error_text(1, "fetch: HTTP $code") }
     let mime = std.text.lower(header_value(handle, 1).split(";")[0].trim())
     if mime == "" { mime = "application/octet-stream" }
-    if req.output == "" && !mime.starts_with("text/") && !mime.contains("json") && !mime.contains("xml")
+    if !req.release && req.output == "" && !mime.starts_with("text/") && !mime.contains("json") && !mime.contains("xml")
         && !mime.contains("javascript") && !mime.contains("yaml") && !mime.contains("markdown") {
         let length = header_value(handle, 5)
         let label = if length == "" { "unknown size" } else { "${length}B" }
@@ -207,8 +210,13 @@ priv fn web_send(req: WebRequest, addr: WebAddress, ip: str) -> JobResult needs 
         let count: u32 = 0
         if WinHttp.read(handle, mut buf[0..32768], 32768, mut count) == 0 { return error_text(1, "fetch: read failed") }
         if count == 0 { break }
-        if bytes.len()+count.to_u64() > 16777216 { return error_text(1, "fetch: response too large") }
+        if bytes.len()+count.to_u64() > req.max_bytes { return error_text(1, "fetch: response too large") }
         bytes.push_bytes(buf[0..count.to_u64()])
+    }
+    if req.expected_digest != "" {
+        let digest: str = ""
+        std.enc.push_hex(mut digest, std.crypto.sha256(bytes.view_of()), 32)
+        if digest != req.expected_digest { return error_text(1, "update: SHA-256 mismatch") }
     }
     if req.output != "" {
         std.sys.Fs.write_atomic(req.output, bytes.view_of()) catch { std.sys.IoError { .. } => {

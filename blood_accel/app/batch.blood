@@ -144,7 +144,7 @@ priv fn cli_batch(args: Vec<str>) -> u8 needs { Workspace, std.sys.Fs, std.sys.C
     }
     let elapsed = (std.sys.Clock.now()-start)/1000000
     let text = render_batch(items, results, elapsed, json)
-    record_batch("cli", items, results, elapsed, text.len()+1, false)
+    flush_metric(record_batch("cli", items, results, elapsed, text.len()+1, false))
     std.sys.Stdio.write_out("$text\n")?
     for r in results { if r.result.exit_code != 0 { return 1 } }
     0

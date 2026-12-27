@@ -14,7 +14,7 @@ priv fn rpc_text(id: str, msg: str, error: bool, cap: u64) -> str {
     rpc(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":$error}")
 }
 
-priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap: u64, mut sessions: Vec<Session>, mut serial: u64)
+priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap: u64, mut sessions: Vec<Session>, mut serial: u64, mut pending: Option<MetricEvent>)
     -> str needs { std.sys.Net, Workspace, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad } {
     let name = params.field("name")?.as_str()?
     let args = params.field("arguments")?
@@ -28,7 +28,7 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
         let row = run_one(std.sys.Env.snapshot(), req)
         let raw = render_job(row)
         let text = bounded_output(raw, cap, [], [])
-        record_job(client_id, req.cmd, req.cwd, row.result, row.external, text.len(), raw.len() > text.len() && text.contains("fastsh-out-"))
+        pending = record_job(client_id, req.cmd, req.cwd, row.result, row.external, text.len(), raw.len() > text.len() && text.contains("fastsh-out-"))
         return rpc_text(id, text, row.result.exit_code != 0, cap)
     }
     if name == "run_batch" {
@@ -43,7 +43,7 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
         let elapsed = (std.sys.Clock.now()-start) / 1000000
         let raw = render_batch(plan.items, rows, elapsed, false)
         let text = bounded_output(raw, cap, plan.items, rows)
-        record_batch(client_id, plan.items, rows, elapsed, text.len(), raw.len() > text.len() && text.contains("fastsh-out-"))
+        pending = record_batch(client_id, plan.items, rows, elapsed, text.len(), raw.len() > text.len() && text.contains("fastsh-out-"))
         return rpc_text(id, text, false, cap)
     }
     if name == "session" {
@@ -60,14 +60,14 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
             let elapsed = (std.sys.Clock.now()-start)/1000000
             let event = MetricEvent { client: client_id.clone(), tool: "session", ms: elapsed, ops: [verb.clone()],
                 failed: if failed { 1 } else { 0 }, slowest_op: .Some(verb.clone()), slowest_ms: elapsed }
-            record_metric(move event, cwd, verb, text.len())
+            pending = record_metric(move event, cwd, verb, text.len())
         }
         return rpc_text(id, text, failed, cap)
     }
     rpc_error(id, -32602, "unknown tool")
 }
 
-priv fn handle_rpc(data: [u8], mut client_id: str, mut default_cap: u64, mut sessions: Vec<Session>, mut serial: u64) -> str
+priv fn handle_rpc(data: [u8], mut client_id: str, mut default_cap: u64, mut sessions: Vec<Session>, mut serial: u64, mut pending: Option<MetricEvent>) -> str
     needs { std.sys.Net, Workspace, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad } {
     let stream = std.json.Cursor.new(data)
     stream.skip_value()?
@@ -93,7 +93,7 @@ priv fn handle_rpc(data: [u8], mut client_id: str, mut default_cap: u64, mut ses
             rpc(id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fastsh\",\"version\":\"3.2.0\"}}")
         },
         "tools/list" => rpc(id, TOOL_LIST),
-        "tools/call" => { call_tool(id, doc.field("params")?, client_id, default_cap, mut sessions, mut serial) catch { std.json.Bad { .. } => rpc_error(id, -32602, "invalid tool arguments") } },
+        "tools/call" => { call_tool(id, doc.field("params")?, client_id, default_cap, mut sessions, mut serial, mut pending) catch { std.json.Bad { .. } => rpc_error(id, -32602, "invalid tool arguments") } },
         "ping" => rpc(id, "{}"),
         _ => rpc_error(id, -32601, "method not found"),
     }
@@ -116,8 +116,10 @@ priv fn serve() -> u8 needs { std.sys.Net, Workspace, std.sys.Process, std.sys.F
         for i in 0..n {
             if buf.view_of()[i] != 10 { continue }
             line.push_bytes(buf.view_of()[start..i])
-            let reply = handle_rpc(line.view_of(), mut client_id, mut default_cap, mut sessions, mut serial) catch { std.json.Bad { .. } => rpc_error("null", -32700, "parse error") }
+            let pending: Option<MetricEvent> = .None
+            let reply = handle_rpc(line.view_of(), mut client_id, mut default_cap, mut sessions, mut serial, mut pending) catch { std.json.Bad { .. } => rpc_error("null", -32700, "parse error") }
             if reply != "" { std.sys.Stdio.write_out("$reply\n")? }
+            flush_metric(pending)
             line.clear()
             start = i + 1
         }

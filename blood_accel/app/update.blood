@@ -1,0 +1,121 @@
+namespace fastsh_blood
+
+priv const STANDALONE_ASSET: str = "fastsh-blood-windows-x86_64.exe"
+priv const STANDALONE_VERSION: str = "3.2.0"
+priv const RELEASE_REPO: str = "https://github.com/HumanDotPy/fastsh/releases"
+
+priv fn release_host(addr: WebAddress) -> bool {
+    if !addr.secure || addr.port != 443 { return false }
+    match addr.host {
+        "api.github.com" | "github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com" => true,
+        _ => false,
+    }
+}
+
+priv fn stable_version(raw: str) -> Option<Vec<u64>> {
+    let version = raw.trim()
+    let start: u64 = if version.starts_with("v") { 1 } else { 0 }
+    if version.contains("-") { return .None }
+    for i in start..version.len() {
+        let c = version.byte(i)
+        if !identifier(c) && !decimal(c) && c != 43 && c != 46 { return .None }
+    }
+    let parts = version[start..version.len()].clone().split("+")
+    if parts.len() > 2 || (parts.len() == 2 && parts[1].is_empty()) { return .None }
+    let fields = parts[0].split(".")
+    if fields.len() != 3 { return .None }
+    let numbers: Vec<u64> = []
+    for field in fields {
+        let number = std.num.parse_u64(field) catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } }
+        numbers.push(number)
+    }
+    .Some(move numbers)
+}
+
+priv fn asset_digest(data: str, asset: str) -> Option<str> {
+    let digest: str = ""
+    for raw in data.lines() {
+        let line = raw.trim()
+        let words = std.text.split_whitespace(line)
+        if words.len() != 2 || (words[1] != asset && words[1] != "*$asset" && words[1] != "./$asset") { continue }
+        if !digest.is_empty() { return .None }
+        digest = std.text.lower(words[0])
+        if digest.starts_with("\u{feff}") { digest = digest[3..digest.len()].clone() }
+        if digest.len() != 64 { return .None }
+        for i in 0..64 {
+            let c = digest.byte(i)
+            if !decimal(c) && !(c >= 97 && c <= 102) { return .None }
+        }
+    }
+    if digest.is_empty() { .None } else { .Some(move digest) }
+}
+
+priv fn replace_install(path: str, staged: str) -> JobResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    defer { std.sys.Fs.close_quiet(move lock) }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File || info.nlink != 1 { return error_text(1, "update: refusing linked executable") }
+    let (_, seed) = std.sys.Fs.temp_seed(path)
+    let backup = "$path.old.$seed"
+    if std.sys.Fs.exists(backup)? { return error_text(1, "update: backup already exists") }
+    std.sys.Fs.rename(path, backup)?
+    std.sys.Fs.rename(staged, path) catch { std.sys.IoError { .. } => {
+        std.sys.Fs.rename(backup, path) catch { std.sys.IoError { .. } => {
+            return error_text(1, "update: restore the previous binary from $backup")
+        } }
+        return error_text(1, "update: replacement failed, previous executable restored")
+    } }
+    ok_text("Updated fastsh. The previous executable is at $backup\n")
+}
+
+priv fn update_command(check: bool) -> JobResult needs { Workspace, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if Workspace.root() != "" { return error_text(1, "update: disabled inside a root fence") }
+    let release = Workspace.web(WebRequest { url: "https://api.github.com/repos/HumanDotPy/fastsh/releases/latest",
+        strict: true, release: true, max_bytes: 524288, timeout: 60000 })
+    if release.exit_code != 0 { return release }
+    let doc = std.json.Cursor.new(release.stdout)
+    let tag = doc.str_or("tag_name", "") ?? ""
+    let .Some(latest) = stable_version(tag) else { return error_text(1, "update: invalid release version") }
+    let .Some(current) = stable_version(STANDALONE_VERSION) else { return error_text(1, "invalid build version") }
+    let newer = false
+    for i in 0..3 {
+        if latest[i] != current[i] { newer = latest[i] > current[i]; break }
+    }
+    if !newer { return ok_text("fastsh v$STANDALONE_VERSION is already up to date (latest: $tag).\n") }
+    if check { return ok_text("Update available: fastsh v$STANDALONE_VERSION -> $tag\nRelease: $RELEASE_REPO/tag/$tag\n") }
+    let exe = std.sys.Process.self_path()?
+    let lower = std.text.lower(canonical_path(exe))
+    for prefix in ["/target/", "/scoop/", "/winget/", "/windowsapps/", "/windows/system32/", "/chocolatey/"] {
+        if lower.contains(prefix) { return error_text(1, "update: use your package manager or rebuild this executable") }
+    }
+    let dir = std.path.parent(exe) ?? ""
+    if dir.is_empty() { return error_text(1, "update: missing executable directory") }
+    let base = "$RELEASE_REPO/download/$tag"
+    let sums = Workspace.web(WebRequest { url: "$base/SHA256SUMS.txt", strict: true, release: true, max_bytes: 524288, timeout: 60000 })
+    if sums.exit_code != 0 { return sums }
+    let .Some(digest) = asset_digest(sums.stdout, STANDALONE_ASSET) else {
+        return error_text(1, "update: no unambiguous standalone Blood SHA-256 entry for $tag")
+    }
+    let temp = make_temp(dir, "fastsh.exe.tmp.XXXXXXXXXXXX")
+    if temp.exit_code != 0 { return temp }
+    let staged = full_path(dir, temp.stdout.trim())
+    defer { let _ = try std.sys.Fs.remove(staged) }
+    let download = Workspace.web(WebRequest { url: "$base/$STANDALONE_ASSET", strict: true, release: true,
+        max_bytes: 67108864, timeout: 60000, expected_digest: digest, output: staged.clone() })
+    if download.exit_code != 0 { return download }
+    replace_install(exe, staged)?
+}
+
+test "standalone upgrades require a stable version and an unambiguous checksum" {
+    assert stable_version("v3.3.1+build").is_some()
+    assert stable_version("v4.0.0-rc1").is_none()
+    assert stable_version("v3.2.1/other").is_none()
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert asset_digest("$hash  fastsh-windows-x86_64.exe", STANDALONE_ASSET).is_none()
+    assert asset_digest("$hash *$STANDALONE_ASSET", STANDALONE_ASSET).is_some()
+    assert asset_digest("$hash  a\n$hash  a", "a").is_none()
+    assert asset_digest("abcdef a", "a").is_none()
+    let .Some(addr) = web_address("https://github.com.example.org/") else { assert false; return }
+    assert !release_host(addr)
+}

@@ -103,7 +103,7 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Wo
     defer drop_ledger(move ledger)
 
     fn web(req: WebRequest) -> JobResult {
-        let cacheable = enabled && req.output == "" && req.body == "" && req.headers == ""
+        let cacheable = enabled && !req.release && req.output == "" && req.body == "" && req.headers == ""
         let now = std.sys.Clock.now()
         if cacheable && !req.fresh {
             let hit: Option<str> = pages.with { mut store =>
@@ -120,9 +120,11 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Wo
         }
         let url = req.url.clone()
         let strict = req.strict
+        let allowed = if req.release { "" } else { cidrs.clone() }
         for attempt in 0..6 {
             let .Some(addr) = web_address(url) else { return error_text(1, "fetch: invalid or blocked URL") }
-            let .Some(ip) = pin_address(addr.host, strict, cidrs) else { return error_text(1, "fetch: blocked address or DNS failure") }
+            if req.release && !release_host(addr) { return error_text(1, "update: blocked release URL") }
+            let .Some(ip) = pin_address(addr.host, strict, allowed) else { return error_text(1, "fetch: blocked address or DNS failure") }
             let result = web_send(req, addr, ip)
             if result.exit_code != 3 {
                 if result.exit_code == 0 && cacheable && result.stdout.len() <= 1048576 {

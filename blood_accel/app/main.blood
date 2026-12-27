@@ -92,6 +92,13 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio,
     }
     if args[0] == "install" || args[0] == "uninstall" { return install(args)? }
     if args[0] == "hook" && args.len() == 2 { return hook_cli(args[1])? }
+    if args[0] == "update" {
+        if args.len() > 2 || (args.len() == 2 && args[1] != "--check") { return 2 }
+        let r = update_command(args.len() == 2)?
+        std.sys.Stdio.write_out(r.stdout)?
+        std.sys.Stdio.write_err_bytes(r.stderr)?
+        return r.exit_code
+    }
     if args[0] == "stats" { return stats_cli(args)? }
     if args[0] == "doctor" { return doctor(arg_at(args, 1) == "--json")? }
     if args[0] == "--session-worker" && args.len() == 2 && Workspace.root() == "" { return stream_commands(args[1])? }
@@ -133,7 +140,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio,
         std.sys.Stdio.write_out(r.stdout)?
         std.sys.Stdio.write_err_bytes(r.stderr)?
     }
-    record_job("cli", args[i], cwd, r, external, sent, false)
+    flush_metric(record_job("cli", args[i], cwd, r, external, sent, false))
     r.exit_code
 }
 

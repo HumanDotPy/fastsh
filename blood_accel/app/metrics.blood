@@ -118,8 +118,12 @@ priv fn rotate_metrics(path: str, last: str) needs { std.sys.Fs } fails { std.sy
 
 priv fn append_metric(path: str, event: MetricEvent) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let dir = std.path.parent(path) ?? ""
-    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow) catch {
+        std.sys.IoError { .. } => {
+            if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+        }
+    }
     defer { std.sys.Fs.close_quiet(move lock) }
     let started = std.sys.Clock.now()
     loop {
@@ -148,27 +152,32 @@ priv fn metrics_on() -> bool needs { std.sys.Env, Workspace } {
     Workspace.root() == "" && !enabled_flag(std.sys.Env.var("FASTSH_NO_METRICS"))
 }
 
-priv fn record_metric(move event: MetricEvent, cwd: str, cmd: str, sent: u64)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn record_metric(move event: MetricEvent, cwd: str, cmd: str, sent: u64) -> Option<MetricEvent>
+    needs { std.sys.Clock } {
     event.ts = (std.sys.Clock.wall().ns / 1000000).to_u64()
     event.sent_b = sent
     event.effective_raw_b = std.num.max(event.effective_raw_b, sent)
     event.project = metric_id("", cwd)
     event.op_sig = metric_id(event.project, cmd)
+    .Some(move event)
+}
+
+priv fn flush_metric(pending: Option<MetricEvent>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(event) = pending else { return }
     append_metric(ledger_path(), event) catch { std.sys.IoError { .. } => { return } }
 }
 
-priv fn record_job(client: str, cmd: str, cwd: str, r: JobResult, external: bool, sent: u64, spill: bool)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace } {
-    if !metrics_on() { return }
+priv fn record_job(client: str, cmd: str, cwd: str, r: JobResult, external: bool, sent: u64, spill: bool) -> Option<MetricEvent>
+    needs { std.sys.Env, std.sys.Clock, Workspace } {
+    if !metrics_on() { return .None }
     let event = MetricEvent { client: client.clone(), tool: if client == "cli" { "cli" } else { "run" }, ms: r.elapsed_ms, spilled: spill }
     measure_job(mut event, cmd, r, external)
     record_metric(move event, cwd, cmd, sent)
 }
 
-priv fn record_batch(client: str, items: Vec<Request>, rows: Vec<Finished>, elapsed: u64, sent: u64, spill: bool)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace } {
-    if !metrics_on() || items.is_empty() { return }
+priv fn record_batch(client: str, items: Vec<Request>, rows: Vec<Finished>, elapsed: u64, sent: u64, spill: bool) -> Option<MetricEvent>
+    needs { std.sys.Env, std.sys.Clock, Workspace } {
+    if !metrics_on() || items.is_empty() { return .None }
     let event = MetricEvent { client: client.clone(), tool: "batch", ms: elapsed, spilled: spill }
     for i in 0..items.len() {
         if !items[i].after.is_empty() || !items[i].after_any.is_empty() { event.dag = true }
