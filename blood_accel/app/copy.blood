@@ -1,7 +1,11 @@
 namespace fastsh_blood
 
 priv fn copy_files(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
-    let update = false
+    let verb = a[0]
+    let moving = verb == "mv"
+    let target_arg: str = ""
+    let state = CopyState {}
+    let recursive = false
     let no_clobber = false
     let exact = false
     let verbose = false
@@ -11,53 +15,105 @@ priv fn copy_files(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Workspace
         i += 1
         if opt == "--" { break }
         match opt {
+            "-t" | "--target-directory" => {
+                if !target_arg.is_empty() || i == a.len() { return .Some(error_text(1, "$verb: invalid target directory")) }
+                target_arg = a[i].clone()
+                i += 1
+            },
+            "-d" if !moving => state.preserve_links = true,
+            "-f" if !moving => state.force = true,
+            "-rL" if !moving => recursive = true,
+            "-a" | "-au" | "--archive" if !moving => {
+                recursive = true
+                state.preserve_time = true
+                state.preserve_links = true
+                if opt == "-au" { state.update = true }
+            },
+            "-r" | "-R" | "--recursive" if !moving => recursive = true,
+            "-p" | "--preserve" if !moving => state.preserve_time = true,
+            _ if opt.starts_with("--preserve=") && !moving => {
+                let attrs = opt[11..opt.len()].clone().split(",")
+                for attr in attrs {
+                    match attr {
+                        "mode" | "ownership" => {},
+                        "time" | "timestamps" => state.preserve_time = true,
+                        "links" => state.preserve_links = true,
+                        "all" => { state.preserve_links = true; state.preserve_time = true },
+                        _ => { return .Some(error_text(1, "$verb: invalid preservation attribute")) },
+                    }
+                }
+            },
             "-n" | "--no-clobber" => no_clobber = true,
-            "-u" | "--update" => update = true,
+            "-u" | "--update" => state.update = true,
             "-T" | "--no-target-directory" => exact = true,
             "-v" | "--verbose" => verbose = true,
             _ => { return .None },
         }
     }
-    if i+1 >= a.len() { return .Some(error_text(1, "cp: missing operand")) }
-    let last = a.len()-1
-    let dest = full_path(cwd, a[last])
+    state.exclusive = no_clobber
+    let last = if target_arg.is_empty() { a.len()-1 } else { a.len() }
+    if i >= last { return .Some(error_text(1, "$verb: missing operand")) }
+    let single = if last == a.len() { target_arg.clone() } else { a[last].clone() }
+    let dest = full_path(cwd, single)
     let target: Option<std.sys.Stat> = try std.sys.Fs.stat(dest)
     let directory = target is .Some(meta) && meta.kind == .Dir
-    if exact && directory { return .Some(error_text(1, "cp: cannot overwrite directory")) }
-    if !directory && last-i > 1 { return .Some(error_text(1, "cp: target is not a directory")) }
+    if target_arg != "" && (!directory || exact) { return .Some(error_text(1, "$verb: invalid target directory")) }
+    if exact && directory { return .Some(error_text(1, "$verb: cannot overwrite directory")) }
+    if !directory && last-i > 1 { return .Some(error_text(1, "$verb: target is not a directory")) }
     let result = JobResult {}
-    let single = a[last].clone()
+    let touched: Map<str, bool> = Map.new()
     for j in i..last {
         let src = a[j]
-        let leaf = std.path.file_name(src) ?? ""
-        if leaf == "" || leaf == "." || leaf == ".." { return .Some(error_text(1, "cp: invalid source")) }
-        let name = if directory { std.path.join_in(.Windows, a[last], leaf) } else { std.mem.take(mut single) }
+        let source = full_path(cwd, src)
+        let leaf = std.path.file_name(canonical_path(src)) ?? ""
+        let same_path = moving && last-i == 1 && target_arg == "" && std.text.lower(canonical_path(source)) == std.text.lower(canonical_path(dest))
+        if same_path && canonical_path(source) != canonical_path(dest) {
+            std.sys.Fs.rename(source, dest)?
+            continue
+        }
+        if same_path { return .Some(error_text(1, "mv: same source and destination")) }
+        let contents = recursive && (src.ends_with("/.") || src == ".")
+        if !contents && (leaf == "" || leaf == "." || leaf == "..") { return .Some(error_text(1, "$verb: invalid source")) }
+        let name = if contents { single.clone() } else if directory { std.path.join_in(.Windows, single, leaf) } else { std.mem.take(mut single) }
         let root = Workspace.root()
-        if root != "" && !file_allowed(root, cwd, name) { return .Some(error_text(1, "cp: denied by root fence")) }
+        if root != "" && !file_allowed(root, cwd, name) { return .Some(error_text(1, "$verb: denied by root fence")) }
         let path = full_path(cwd, name)
         let old: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-        let source = full_path(cwd, src)
-        if src == "/dev/null" {
+        let key = std.text.lower(path)
+        if !contents && touched.contains(key) {
+            if no_clobber { continue }
+            result.exit_code = 1
+            result.stderr.push("$verb: refusing to overwrite a target created earlier in this command\n")
+            continue
+        }
+        if src == "/dev/null" && !moving {
+            if recursive { return .Some(error_text(1, "cp: cannot copy a device recursively")) }
             // The null device represents empty input and has no newer
             // file timestamp. An update therefore preserves existing data.
-            if old.is_some() && (no_clobber || update) { continue }
+            if old.is_some() && (no_clobber || state.update) { continue }
+            if old is .Some(t) && t.kind != .File { return .Some(error_text(1, "cp: invalid destination")) }
+            if state.force && old.is_some() { let _ = Workspace.unlink_readonly(path) }
             std.sys.write_text(path, "")?
         } else {
             let info: Option<std.sys.Stat> = try std.sys.Fs.stat(source)
             let .Some(st) = info else {
                 result.exit_code = 1
-                result.stderr.push("cp: cannot stat '$src'\n")
+                result.stderr.push("$verb: cannot stat '$src'\n")
                 continue
             }
-            if st.kind != .File { return .Some(error_text(1, "cp: omitting directory")) }
+            if !moving && !recursive && st.kind != .File { return .Some(error_text(1, "$verb: omitting directory")) }
             if old is .Some(o) {
-                if no_clobber || (update && o.modified.ns >= st.modified.ns) { continue }
+                if moving && st.kind != o.kind { return .Some(error_text(1, "mv: incompatible destination")) }
+                if no_clobber || (moving && state.update && o.modified.ns >= st.modified.ns) { continue }
                 if o.dev == st.dev && o.inode == st.inode && o.inode_hi == st.inode_hi {
-                    return .Some(error_text(1, "cp: source and destination are the same file"))
+                    return .Some(error_text(1, "$verb: source and destination are the same file"))
                 }
             }
-            std.sys.Fs.copy_file(source, path)?
+            if moving { std.sys.Fs.rename(source, path)? }
+            else if !copy_entry(source, path, 0, mut state)? { return .Some(error_text(1, "cp: cannot copy $src")) }
         }
+        touched.insert(move key, true)
+        if verbose && moving { result.stdout.push("renamed ") }
         if verbose { result.stdout.push("'$src' -> '$name'\n") }
     }
     .Some(move result)

@@ -113,7 +113,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Change, WinHttp } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Change, WinHttp, FileApi } {
         let args = std.os.args()
         let fence = std.sys.Env.var("FASTSH_ROOT") ?? ""
         if arg_at(args, 0) == "mcp" && args.len() > 1 {

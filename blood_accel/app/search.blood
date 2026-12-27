@@ -21,6 +21,8 @@ priv fn collect_files(base: str, rel: str, depth: u64, mut files: Vec<str>) need
 
 priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
     let name = a[0]
+    let after: u64 = 0
+    let only = false
     let count = false
     let list = false
     let fixed = false
@@ -37,6 +39,14 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> n
         let flag = a[at]
         at += 1
         if flag == "--" { break }
+        if flag.starts_with("-A") || flag == "--after-context" {
+            let separate = flag == "-A" || flag == "--after-context"
+            let raw = if separate { arg_at(a, at) } else { flag[2..flag.len()].clone() }
+            after = std.num.parse_u64(raw) ?? std.u64.MAX
+            if after == std.u64.MAX { return .None }
+            if separate { at += 1 }
+            continue
+        }
         if flag == "-m" || flag == "--max-count" {
             let parsed: Option<u64> = try std.num.parse_u64(arg_at(a, at))
             let .Some(max) = parsed else { return .None }
@@ -57,15 +67,17 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> n
                 'i' => ignore_case = true, 'n' => number = true, 'N' => number = false,
                 'v' => invert = true, 'x' => whole = true, 'w' => word = true,
                 'q' => quiet_mode = true, 'I' => no_file = true,
-                'E' | 'r' | 'R' if name == "grep" => {},
+                'o' => only = true,
+                's' | 'E' | 'r' | 'R' if name == "grep" => {},
                 _ => { return .None },
             }
         }
     }
     let pattern = arg_at(a, at)
-    if at >= a.len() || a.len() > at + 2 { return .None }
+    let multiple = a.len() > at + 2
+    if at >= a.len() || (multiple && name == "fd") { return .None }
     let matcher: Option<regex.Matcher> = .None
-    if !fixed && !simple_pattern(pattern) || ignore_case || word {
+    if !fixed && !simple_pattern(pattern) || ignore_case || word || only {
         if fixed && !simple_pattern(pattern) { return .None }
         let expr = if ignore_case { "(?i)$pattern" } else { pattern.clone() }
         matcher = try regex.Matcher.compile(expr, regex.CompileOptions { budget: .Runtime, word: word })
@@ -79,6 +91,7 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> n
     let key: str = ""
     let watch: u64 = 0
     defer { if watch != 0 { Workspace.release(watch) } }
+    if multiple && recursive { return .None }
     if recursive && stamp is .Some(info) && info.kind == .Dir {
         key = "$cwd\u{0}${std.json.encode(a)}"
         if Workspace.tree(key, info) is .Some(hit) { return .Some(move hit) }
@@ -87,7 +100,7 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> n
     if recursive {
         collect_files(cwd, if path == "." { "" } else { path.clone() }, 0, mut files)?
         files.sort()
-    } else { files.push(path.clone()) }
+    } else if multiple { files = a.slice(at+1, a.len()) } else { files.push(path.clone()) }
     let out: str = ""
     let found = false
     let complete = true
@@ -106,10 +119,12 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> n
         let i: u64 = 0
         let n: u64 = 0
         let row: u64 = 1
+        let remaining: u64 = 0
+        let gap = !out.is_empty()
         while i < text.len() && n < limit {
             let start = i
             let end: u64 = 0
-            if matcher.is_none() && !invert && !whole && pattern != "" {
+            if after == 0 && matcher.is_none() && !invert && !whole && pattern != "" {
                 let pos = text.find_from(pattern, i) ?? text.len()
                 if pos == text.len() { break }
                 end = text.find_from("\n", pos) ?? text.len()
@@ -125,14 +140,42 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> n
                 let yes = if matcher is .Some(re) {
                     if whole { re.matches(line) } else { re.find_bytes_at(line, 0).is_some() }
                 } else if whole { line == pattern } else { line.contains(pattern) }
-                if yes == invert { i = end + 1; row += 1; continue }
+                if yes == invert {
+                    if remaining > 0 {
+                        if (multiple || recursive) && !no_file { out.push("$file-") }
+                        if number { out.push("$row-") }
+                        out.push(line)
+                        out.push("\n")
+                        remaining -= 1
+                    } else { gap = true }
+                    i = end + 1
+                    row += 1
+                    continue
+                }
             }
             n += 1
             found = true
             if quiet_mode { return .Some(JobResult {}) }
             if list { out.push("$file\n"); break }
-            if !count {
-                if recursive && !no_file { out.push("$file:") }
+            if only && !count {
+                if !invert && matcher is .Some(re) {
+                    let line = text[start..end]
+                    let offset: u64 = 0
+                    while offset < end-start {
+                        let .Some(hit) = re.find_bytes_at(line, offset) else { break }
+                        if hit.lo == hit.hi { offset = hit.hi+1; continue }
+                        if (multiple || recursive) && !no_file { out.push("$file:") }
+                        if number { out.push("$row:") }
+                        out.push(line[hit.lo..hit.hi])
+                        out.push("\n")
+                        offset = hit.hi
+                    }
+                }
+            } else if !count {
+                if after != 0 && gap && !out.is_empty() { out.push("--\n") }
+                gap = false
+                remaining = after
+                if (multiple || recursive) && !no_file { out.push("$file:") }
                 if number { out.push("$row:") }
                 out.push(text[start..end])
                 out.push("\n")
@@ -141,7 +184,7 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> n
             i = end + 1
         }
         if count && !list && !quiet_mode && (n != 0 || name == "grep") {
-            if recursive && !no_file { out.push("$file:") }
+            if (multiple || recursive) && !no_file { out.push("$file:") }
             out.push("$n\n")
         }
     }

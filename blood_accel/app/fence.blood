@@ -41,7 +41,7 @@ priv fn stage_allowed(stage: Stage, cwd: str, root: str) -> bool needs { std.sys
     match a[0] {
         "echo" | "printf" | "seq" | "true" | "false" | ":" | "exit" | "pwd" | "sleep" | "date"
         | "hostname" | "whoami" | "which" | "env" | "printenv" | "unset" | "tr" | "xargs" | "time" => { return true },
-        "git" | "fetch" | "websearch" | "mktemp" | "slice" => { return false },
+        "chmod" | "ln" | "git" | "fetch" | "websearch" | "mktemp" | "slice" => { return false },
         _ => {},
     }
     if !builtin_name(a[0]) { return false }

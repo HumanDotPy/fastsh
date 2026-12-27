@@ -16,6 +16,7 @@ $exe = (Resolve-Path target/blood/fastsh.exe).Path
 & $exe run 'rg -l "pub fn " src | wc -l'
 ./scripts/verify-release.ps1 -ExePath $exe -ExpectedArch amd64
 python scripts/test-blood.py $exe
+python scripts/parity-blood.py $exe --group files
 python scripts/parity-blood.py $exe --allow-bash
 ```
 
@@ -24,6 +25,8 @@ The build links the Blood compiler's LLVM output with the static CRT, icon and m
 The [application](app/) implements CLI dispatch, stdio MCP, job dependencies, session I/O, agent configuration and a bounded workspace cache. The file cache validates metadata. Recursive searches and Git HEAD lookups share up to eight directory watches. Each watch closes on invalidation, eviction or shutdown. The [integration test](../scripts/test-blood.py) runs in a disposable profile.
 
 The interpreter for arithmetic, variables, functions and loops has no file or process capabilities. Unsupported scripts can fall back without having applied external side effects. File operations and command pipelines use a separate command planner. Capped MCP output includes a preview and, when space permits outside fenced mode, a temporary file with a read handle. The last 64 handles are available to `cat`, `slice` and search in the same process.
+
+The fixture runner parses the original Rust test cases directly. By default it disables Bash fallback and fails on any unhandled command. CI runs the entire filesystem group in that mode, then runs all groups through the Rust harness with fallback available.
 
 ### Web requests
 

@@ -98,6 +98,13 @@ def check(home: Path) -> None:
 
     assert cli("run", "--stdin", "cat", data="hello\n") == "hello\n"
     env["FASTSH_NATIVE_ONLY"] = "1"
+    assert cli("run", "seq 6 | head -n -2 | tail -n +3") == "3\n4\n"
+    assert cli("run", "printf '123456' | tail -c +3 | head -c -2") == "34"
+    assert cli("run", "printf 'a\\nb\\nc\\nd\\n' | grep -A1 'a|c'") == "a\nb\nc\nd\n"
+    assert cli("run", "set -e; false || echo ok; echo done") == "ok\ndone\n"
+    assert cli("run", "mkdir copydir; echo keep >copydir/f; cp -r copydir copydir/sub "
+               '2>/dev/null; echo "$?"; cat copydir/f') == "1\nkeep\n"
+    assert not (home / "copydir/sub").exists()
     assert cli("run", "x=(3 7); ((x[1]+=2)); echo $((x[1]**2))") == "81\n"
     assert cli("run", "for ((i=0;i<3;i++)); do [ $i = 1 ] && continue; echo $i; done") == "0\n2\n"
     assert cli("run", "set -e; f() { false; echo yes; }; if f; then echo ok; fi") == "yes\nok\n"

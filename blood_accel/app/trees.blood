@@ -1,0 +1,61 @@
+namespace fastsh_blood
+
+priv struct CopyState {
+    links: Map<str, str> = Map.new()
+    preserve_links: bool = false
+    preserve_time: bool = false
+    update: bool = false
+    exclusive: bool = false
+    force: bool = false
+}
+
+priv fn copy_entry(source: str, dest: str, depth: u64, mut state: CopyState)
+    -> bool needs { std.sys.Fs, Workspace } fails { std.sys.IoError } {
+    if depth > 128 { return false }
+    let st = std.sys.Fs.stat(source)?
+    let target: Option<std.sys.Stat> = try std.sys.Fs.stat(dest)
+    if target is .Some(t) {
+        if t.kind != st.kind || (t.dev == st.dev && t.inode == st.inode && t.inode_hi == st.inode_hi) { return false }
+    }
+    if st.kind == .Dir {
+        if depth == 0 {
+            let src = std.text.lower(canonical_path(std.sys.Fs.resolve(source)?))
+            let dst = std.text.lower(canonical_path(std.sys.Fs.resolve(dest)?))
+            if inside(src, dst) { return false }
+        }
+        if target.is_none() { std.sys.Fs.create_dir(dest)? }
+        for child in std.sys.Fs.list(source)? {
+            if !copy_entry(full_path(source, child.name), full_path(dest, child.name), depth+1, mut state)? { return false }
+        }
+        if state.preserve_time { return Workspace.set_time(dest, file_ticks(st.modified.ns)) }
+        return true
+    }
+    if st.kind != .File { return false }
+    let linked = state.preserve_links && st.nlink > 1
+    let key = if linked { "${st.dev}:${st.inode_hi}:${st.inode}" } else { "" }
+    if target.is_some() && state.exclusive { return true }
+    if linked && state.links.lookup(key) is .Some(first) {
+        if target.is_some() { std.sys.Fs.remove(dest)? }
+        return Workspace.file_transfer(first, dest, true, true)
+    }
+    if linked { state.links.insert(move key, dest.clone()) }
+    if state.update && target is .Some(t) && t.modified.ns >= st.modified.ns { return true }
+    // Atomic replacement detaches existing hard links. Plain cp updates
+    // their shared contents, while --preserve=links creates a new group.
+    if state.preserve_links && target.is_some() {
+        std.sys.Fs.copy_file(source, dest)?
+        if state.preserve_time { return Workspace.set_time(dest, file_ticks(st.modified.ns)) }
+        return true
+    }
+    if Workspace.file_transfer(source, dest, false, state.exclusive) { return true }
+    state.force && target.is_some() && Workspace.unlink_readonly(dest) && Workspace.file_transfer(source, dest, false, true)
+}
+
+priv fn find_tree(path: str, label: str, depth: u64, mut out: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.push("$label\n")
+    if depth >= 128 || std.sys.Fs.stat(path)?.kind != .Dir { return }
+    for entry in std.sys.Fs.list(path)? {
+        find_tree(full_path(path, entry.name), "$label/${entry.name}", depth+1, mut out)?
+    }
+}

@@ -1,0 +1,80 @@
+namespace fastsh_blood
+
+// Use attributes-only handles and share reads, writes and deletes. Times
+// cross this boundary as FILETIME ticks (100 ns since 1601).
+priv shareable extern service FileApi {
+    fn attrs(@ptr name: [u16]) -> u32 = "GetFileAttributesW"
+    fn set_attrs(@ptr name: [u16], bits: u32) -> i32 = "SetFileAttributesW"
+    fn disposition(handle: u64, kind: u32, mut flags: u32, len: u32) -> i32 = "SetFileInformationByHandle"
+    fn link(@ptr dest: [u16], @ptr source: [u16], security: u64) -> i32 = "CreateHardLinkW"
+    fn copy(@ptr source: [u16], @ptr dest: [u16], exclusive: i32) -> i32 = "CopyFileW"
+    fn open(@ptr path: [u16], access: u32, share: u32, security: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn times(handle: u64, created: u64, mut accessed: u64, mut modified: u64) -> i32 = "SetFileTime"
+    fn utc(zone: u64, @ptr local: [u16], @ptr mut result: [u16]) -> i32 = "TzSpecificLocalTimeToSystemTime"
+    fn ticks(@ptr date: [u16], mut value: u64) -> i32 = "SystemTimeToFileTime"
+}
+
+priv fn local_ticks(stamp: str) -> u64 needs { FileApi } {
+    let digits = stamp.replace("-", "").replace(" ", "").replace(":", "").replace(".", "")
+    if digits.len() != 12 && digits.len() != 14 { return 0 }
+    for k in 0..digits.len() { if !decimal(digits.byte(k)) { return 0 } }
+    let fields: Vec<u16> = []
+    let utc: Vec<u16> = []
+    let start: u64 = 0
+    for i in 0..8 {
+        utc.push(0)
+        if i == 2 || i == 7 || start == digits.len() { fields.push(0); continue }
+        let end = start+(if i == 0 { 4 } else { 2 })
+        let n = std.num.parse_u64(digits[start..end]) ?? 65536
+        if n > 65535 { return 0 }
+        fields.push(n.to_u16())
+        start = end
+    }
+    let time: u64 = 0
+    if FileApi.utc(0, fields.view_of(), mut utc[0..8]) == 0 { return 0 }
+    if FileApi.ticks(utc.view_of(), mut time) == 0 { return 0 }
+    time
+}
+
+priv fn write_time(path: str, ticks: u64) -> bool needs { FileApi } {
+    let wide = scan_path(path, false)
+    if wide.is_empty() { return false }
+    let handle = FileApi.open(wide.view_of(), 256, 7, 0, 3, 0x02200000, 0)
+    if handle == std.u64.MAX { return false }
+    defer { let _ = FileApi.close(handle) }
+    let access = ticks
+    let modified = ticks
+    FileApi.times(handle, 0, mut access, mut modified) != 0
+}
+
+priv fn file_ticks(ns: i64) -> u64 { (ns/100 + 116444736000000000).to_u64() }
+
+priv fn touch_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Workspace, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let create = true
+    let stamp = file_ticks(std.sys.Clock.wall().ns)
+    let i: u64 = 1
+    while i < a.len() && a[i].starts_with("-") {
+        let flag = a[i]
+        i += 1
+        if flag == "--" { break }
+        if flag == "-c" || flag == "--no-create" { create = false; continue }
+        if flag == "-r" { stamp = file_ticks(std.sys.Fs.stat(full_path(cwd, arg_at(a, i)))?.modified.ns) }
+        else if flag == "-t" || flag == "-d" {
+            stamp = Workspace.date_ticks(arg_at(a, i))
+            if stamp == 0 { return .Some(error_text(1, "touch: invalid date")) }
+        } else { return .None }
+        i += 1
+    }
+    if i >= a.len() { return .Some(error_text(1, "touch: missing operand")) }
+    for j in i..a.len() {
+        let path = full_path(cwd, a[j])
+        if !std.sys.Fs.exists(path)? {
+            if !create { continue }
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            std.sys.Fs.close(move fd)?
+        }
+        if !Workspace.set_time(path, stamp) { return .Some(error_text(1, "touch: cannot set timestamp")) }
+    }
+    .Some(JobResult {})
+}

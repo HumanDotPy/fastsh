@@ -70,6 +70,11 @@ priv shareable service Workspace {
     fn save_tree(key: str, stamp: std.sys.Stat, handle: u64, result: JobResult) -> bool
     fn register(path: str) -> u64
     fn spill_path(id: u64) -> str
+    fn writable(path: str, enable: bool) -> bool
+    fn unlink_readonly(path: str) -> bool
+    fn date_ticks(value: str) -> u64
+    fn set_time(path: str, ticks: u64) -> bool
+    fn file_transfer(source: str, dest: str, link: bool, exclusive: bool) -> bool
     fn root() -> str
     fn read(path: str) -> Option<str>
     fn reset()
@@ -89,7 +94,7 @@ priv fn drop_ledger(move ledger: std.sync.Mutex<Ledger>) {
     let _ = std.sync.Mutex.into_inner(move ledger)
 }
 
-priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Workspace needs { std.sys.Fs, Change, std.sys.Clock, std.sys.Dns, WinHttp } {
+priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Workspace needs { std.sys.Fs, Change, std.sys.Clock, std.sys.Dns, WinHttp, FileApi } {
     let files: std.sync.Mutex<FileStore> = std.sync.Mutex.new(FileStore {})
     let ledger: std.sync.Mutex<Ledger> = std.sync.Mutex.new(Ledger {})
     let pages: std.sync.Mutex<Vec<WebPage>> = std.sync.Mutex.new([])
@@ -164,6 +169,34 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Wo
         }
     }
 
+    fn writable(path: str, enable: bool) -> bool {
+        let wide = scan_path(path, false)
+        if wide.is_empty() { return false }
+        let attrs = FileApi.attrs(wide.view_of())
+        if attrs & 0x410 != 0 { return false }
+        let bits = if enable { attrs & 0xfffffffe } else { attrs | 1 }
+        FileApi.set_attrs(wide.view_of(), if bits == 0 { 128 } else { bits }) != 0
+    }
+    // Remove only this directory entry. Clearing FILE_ATTRIBUTE_READONLY
+    // would change permissions on every other hard link as well.
+    fn unlink_readonly(path: str) -> bool {
+        let wide = scan_path(path, false)
+        if wide.is_empty() || FileApi.attrs(wide.view_of()) & 0x411 != 1 { return false }
+        let h = FileApi.open(wide.view_of(), 65536, 7, 0, 3, 0x00200000, 0)
+        if h == std.u64.MAX { return false }
+        defer { let _ = FileApi.close(h) }
+        let flags: u32 = 0x13
+        FileApi.disposition(h, 21, mut flags, 4) != 0
+    }
+    fn date_ticks(value: str) -> u64 { local_ticks(value) }
+    fn set_time(path: str, ticks: u64) -> bool { write_time(path, ticks) }
+    fn file_transfer(source: str, dest: str, link: bool, exclusive: bool) -> bool {
+        let src = scan_path(source, false)
+        let dst = scan_path(dest, false)
+        if src.is_empty() || dst.is_empty() { return false }
+        if link { return FileApi.link(dst.view_of(), src.view_of(), 0) != 0 }
+        FileApi.copy(src.view_of(), dst.view_of(), if exclusive { 1 } else { 0 }) != 0
+    }
     fn root() -> str { fence.clone() }
     fn release(handle: u64) { let _ = Change.close(handle) }
     fn watch(dir: str) -> u64 {

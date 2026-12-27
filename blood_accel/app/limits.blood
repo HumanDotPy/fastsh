@@ -1,0 +1,74 @@
+namespace fastsh_blood
+
+priv fn scaled_count(value: str) -> Option<u64> {
+    let start: u64 = if value.starts_with("+") || value.starts_with("-") { 1 } else { 0 }
+    let i = start
+    while i < value.len() && value.byte(i) >= '0' && value.byte(i) <= '9' { i += 1 }
+    if value.is_empty() || (start != 0 && i == start) { return .None }
+    let n = if i == 0 { 1 } else { std.num.parse_u64(value[start..i]) ?? std.u64.MAX }
+    if i == value.len() { return .Some(n) }
+    let suffix = value[i+1..value.len()]
+    let base: u64 = match suffix { "" | "iB" => 1024, "B" => 1000, _ => { return .None } }
+    let power: u64 = match value.byte(i) {
+        'b' if suffix == "" => { return .Some(std.num.min(n, std.u64.MAX/512)*512) },
+        'k' | 'K' => 1, 'm' | 'M' => 2, 'G' => 3, 'T' => 4, 'P' => 5,
+        'E' => 6, 'Z' => 7, 'Y' => 8, 'R' => 9, 'Q' => 10,
+        _ => { return .None },
+    }
+    for j in 0..power {
+        if n > std.u64.MAX/base { return .Some(std.u64.MAX) }
+        n *= base
+    }
+    .Some(n)
+}
+
+priv fn line_limit(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace } {
+    let tail = a[0] == "tail"
+    let pos: u64 = 1
+    let bytes = false
+    let value: str = "10"
+    let header = false
+    let quiet = false
+    while pos < a.len() && a[pos].starts_with("-") && a[pos] != "-" {
+        let flag = a[pos]
+        pos += 1
+        if flag == "--" { break }
+        if flag == "-q" || flag == "--quiet" { quiet = true; header = false; continue }
+        if flag == "-v" || flag == "--verbose" { header = true; quiet = false; continue }
+        bytes = flag.starts_with("-c") || flag.starts_with("--bytes=")
+        if flag == "-c" || flag == "-n" {
+            value = arg_at(a, pos)
+            if pos == a.len() { return .Some(error_text(1, "missing count")) }
+            pos += 1
+        } else if flag.starts_with("--lines=") || flag.starts_with("--bytes=") { value = flag[8..flag.len()].clone() }
+        else if bytes || flag.starts_with("-n") { value = flag[2..flag.len()].clone() }
+        else if flag.byte(1) >= '0' && flag.byte(1) <= '9' { value = flag[1..flag.len()].clone() }
+        else { return .None }
+    }
+    let .Some(n) = scaled_count(value) else { return .Some(error_text(1, "invalid count: $value")) }
+    let from = tail && value.starts_with("+")
+    let exclude = !tail && value.starts_with("-")
+    let amount = if from { n-std.num.min(n, 1) } else { n }
+    let out: str = ""
+    if tail && !from && n == 0 { return .Some(JobResult {}) }
+    for j in pos..std.num.max(pos+1, a.len()) {
+        let path = if j == a.len() { "-" } else { a[j].clone() }
+        let data: Option<str> = if path == "-" { .Some(stdin.clone()) } else { Workspace.read(read_path(cwd, path)) }
+        let .Some(s) = data else { return .Some(error_text(1, "cannot read $path")) }
+        if header || (!quiet && a.len() > pos+1) {
+            if j != pos { out.push("\n") }
+            out.push("==> $path <==\n")
+        }
+        let backward = (tail && !from) || exclude
+        let size = if bytes { std.num.min(amount, s.len()) } else { extract_lines(s, amount, backward).len() }
+        let cut = if backward { s.len()-size } else { size }
+        let lo = if tail { cut } else { 0 }
+        let hi = if tail { s.len() } else { cut }
+        if s.floor_char_boundary(cut) == cut { out.push(s[lo..hi]) }
+        else {
+            let raw = std.bytes.of_str(s)
+            out.push(std.text.from_utf8_lossy(raw.view_of()[lo..hi]))
+        }
+    }
+    .Some(ok_text(move out))
+}

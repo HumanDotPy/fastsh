@@ -31,9 +31,13 @@ def fixtures(source: str) -> list[tuple[str, str, str, int]]:
     return cases
 
 
-def replay(exe: Path, allow_bash: bool) -> int:
+def replay(exe: Path, allow_bash: bool, group: str | None = None) -> int:
     src = Path(__file__).resolve().parents[1] / "src/shell/parity_tests.rs"
     cases = fixtures(src.read_text(encoding="utf-8"))
+    if group is not None:
+        cases = [case for case in cases if case[0] == group]
+        if not cases:
+            raise ValueError(f"unknown fixture group {group!r}")
     env = os.environ.copy()
     env["FASTSH_NO_METRICS"] = "1"
     if allow_bash:
@@ -64,5 +68,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("--allow-bash", action="store_true")
+    parser.add_argument("--group", help="Replay one named Rust fixture group")
     options = parser.parse_args()
-    raise SystemExit(replay(options.exe.resolve(strict=True), options.allow_bash))
+    raise SystemExit(replay(options.exe.resolve(strict=True), options.allow_bash, options.group))

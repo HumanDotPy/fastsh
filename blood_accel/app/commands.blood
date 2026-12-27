@@ -1,17 +1,32 @@
 namespace fastsh_blood
 
+priv fn octal_mode(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 55 { return false } }
+    true
+}
+
 priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { std.sys.Fs } fails { std.sys.IoError } {
     let name = a[0]
     let opt = arg_at(a, 1)
     let file = full_path(cwd, opt)
     let out: str = ""
     if name == "test" || name == "[" {
+        if ((name == "[" && a.len() == 5 && a[4] == "]") || (name == "test" && a.len() == 4)) && (a[2] == "-nt" || a[2] == "-ot") {
+            let left: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
+            let right: Option<std.sys.Stat> = try std.sys.Fs.stat(full_path(cwd, a[3]))
+            let yes = if left is .Some(l) && right is .Some(r) {
+                if a[2] == "-nt" { l.modified.ns > r.modified.ns } else { l.modified.ns < r.modified.ns }
+            } else if a[2] == "-nt" { left.is_some() } else { right.is_some() }
+            return .Some(JobResult { exit_code: if yes { 0 } else { 1 } })
+        }
         if name == "[" && (a.len() != 4 || a[3] != "]") { return .None }
         if name == "test" && a.len() != 3 { return .None }
         let p = full_path(cwd, a[2])
         let yes = match opt {
             "-z" => a[2].is_empty(), "-n" => !a[2].is_empty(),
-            "-e" => std.sys.Fs.exists(p) ?? false,
+            "-e" => a[2] == "/dev/null" || (std.sys.Fs.exists(p) ?? false),
+            "-c" => a[2] == "/dev/null",
+            "-x" => executable_file(p),
             "-d" | "-f" | "-s" => {
                 let info: Option<std.sys.Stat> = try std.sys.Fs.stat(p)
                 if info is .Some(st) {
@@ -23,9 +38,20 @@ priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
         }
         return .Some(JobResult { exit_code: if yes { 0 } else { 1 } })
     }
-    if name == "stat" && a.len() == 4 && opt == "-c" && a[2] == "%s" {
+    if name == "stat" && a.len() == 4 && opt == "-c" {
         let st = std.sys.Fs.stat(full_path(cwd, a[3]))?
-        return .Some(ok_text("${st.len}\n"))
+        let value = match a[2] {
+            "%s" => "${st.len}", "%h" => "${st.nlink}", "%Y" => "${st.modified.ns/1000000000}",
+            "%F" => if st.kind == .Dir { "directory" } else if st.kind == .Symlink { "symbolic link" } else if st.len == 0 { "regular empty file" } else { "regular file" },
+            _ => { return .None },
+        }
+        return .Some(ok_text("$value\n"))
+    }
+    if name == "find" && !a.contains("-name") {
+        for arg in a { if arg.starts_with("-") { return .None } }
+        if a.len() == 1 { find_tree(cwd, ".", 0, mut out)? }
+        for i in 1..a.len() { find_tree(full_path(cwd, a[i]), a[i], 0, mut out)? }
+        return .Some(ok_text(move out))
     }
     if name == "find" && a.len() == 4 && a[2] == "-name" {
         let paths: Vec<str> = []
@@ -39,27 +65,7 @@ priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
         return .Some(ok_text(move out))
     }
     if opt.starts_with("-") { return .None }
-    if name == "ls" && a.len() <= 2 {
-        let dir = if opt == "" { cwd.clone() } else { file.clone() }
-        if std.sys.Fs.stat(dir)?.kind == .Dir {
-            let entries: Vec<str> = []
-            for e in std.sys.Fs.list(dir)? {
-                if !e.hidden && !e.name.starts_with(".") { entries.push(e.name.clone()) }
-            }
-            entries.sort()
-            for entry in entries { out.push("$entry\n") }
-        } else { out.push("$opt\n") }
-        return .Some(ok_text(move out))
-    }
     if opt == "" { return .None }
-    if a.len() == 3 {
-        let dst = full_path(cwd, a[2])
-        match name {
-            "mv" => std.sys.Fs.rename(file, dst)?,
-            _ => { return .None },
-        }
-        return .Some(JobResult {})
-    }
     if a.len() != 2 { return .None }
     match name {
         "basename" => { out.push(std.path.file_name(opt) ?? opt.clone()); out.push("\n") },
@@ -70,13 +76,7 @@ priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
             if st.kind != .File { return .None }
             out.push("${(st.len + 1023) / 1024}\t$opt\n")
         },
-        "mkdir" => std.sys.Fs.create_dir(file)?,
         "rm" => std.sys.Fs.remove(file)?,
-        "touch" => {
-            if std.sys.Fs.exists(file)? { return .None }
-            let fd = std.sys.Fs.open(file, .CreateNew)?
-            std.sys.Fs.close(move fd)?
-        },
         "tee" => { std.sys.write_text(file, stdin)?; out.push(stdin) },
         "cd" => { if std.sys.Fs.stat(file)?.kind != .Dir { return .None } },
         _ => { return .None },
@@ -151,7 +151,20 @@ priv fn local_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms
             out.push("\n")
         },
         "mktemp" if a.len() <= 2 && !opt.starts_with("-") => { return .Some(make_temp(cwd, opt)) },
-        "cp" => { return copy_files(a, cwd)? },
+        "ls" => { return ls_command(a, cwd)? },
+        "touch" => { return touch_command(a, cwd)? },
+        "chmod" if a.len() >= 3 => {
+            let mode = if opt == "+w" || opt == "u+w" { true } else if opt == "-w" || opt == "a-w" { false }
+                else if opt.len() == 3 && octal_mode(opt) { (opt.byte(0) & 2) != 0 } else { return .None }
+            for i in 2..a.len() {
+                if !Workspace.writable(full_path(cwd, a[i]), mode) { return .Some(error_text(1, "chmod: cannot set file attributes")) }
+            }
+        },
+        "ln" if a.len() == 3 && !opt.starts_with("-") => {
+            if !Workspace.file_transfer(full_path(cwd, opt), full_path(cwd, a[2]), true, true) { return .Some(error_text(1, "ln: cannot create hard link")) }
+        },
+        "mkdir" => { return mkdir_command(a, cwd) },
+        "cp" | "mv" => { return copy_files(a, cwd)? },
         "wc" => { return wc_command(a, cwd, stdin) },
         "fd" | "rg" | "grep" => { return search_command(a, cwd, stdin)? },
         "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => { return hash_command(a, cwd, stdin)? },
@@ -190,11 +203,11 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
         if root != "" && !stage_allowed(stage, cwd, root) { return .Some(error_text(1, "fastsh: denied by root fence")) }
         let name = stage.argv[0]
         // No fallback after a stage with side effects.
-        if stages.len() > 1 && (name == "git" || (name == "fetch" && (stage.argv.contains("-o") || stage.argv.contains("--output"))) || name == "mktemp" || name == "tee" || name == "mkdir" || name == "touch"
+        if stages.len() > 1 && (name == "git" || (name == "fetch" && (stage.argv.contains("-o") || stage.argv.contains("--output"))) || name == "mktemp" || name == "tee" || name == "mkdir" || name == "chmod" || name == "ln" || name == "touch"
             || name == "cp" || name == "mv" || name == "rm" || name == "sleep") { return .None }
         if stage.input != "" { let .Some(data) = Workspace.read(full_path(cwd, stage.input)) else { return .None }; result.stdout = move data }
         let .Some(next) = local_command(env, stage.argv, cwd, result.stdout, ms)? else { return .None }
-        if name == "mv" || name == "rm" || name == "tee" || name == "cp" || name == "mkdir" || name == "touch" || name == "mktemp" { Workspace.reset() }
+        if name == "mv" || name == "rm" || name == "tee" || name == "cp" || name == "mkdir" || name == "chmod" || name == "ln" || name == "touch" || name == "mktemp" { Workspace.reset() }
         result = move next
         if stage.discard_errors { result.stderr = "" }
     }

@@ -1,0 +1,114 @@
+namespace fastsh_blood
+
+priv fn mkdir_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.Fs } {
+    let parents = false
+    let verbose = false
+    let i: u64 = 1
+    while i < a.len() && a[i].starts_with("-") {
+        let flag = a[i]
+        i += 1
+        match flag {
+            "-p" | "--parents" => parents = true,
+            "-v" | "--verbose" => verbose = true,
+            "-pv" | "-vp" => { parents = true; verbose = true },
+            "--" => { break },
+            _ => { return .None },
+        }
+    }
+    if i == a.len() { return .Some(error_text(1, "mkdir: missing operand")) }
+    let result = JobResult {}
+    for j in i..a.len() {
+        let path = full_path(cwd, a[j])
+        let existed = verbose && (std.sys.Fs.exists(path) ?? false)
+        try {
+            if parents { std.sys.Fs.make_dir_all(path)? }
+            else { std.sys.Fs.create_dir(path)? }
+        } catch { std.sys.IoError { .. } => {
+            result.stderr.push("mkdir: cannot create directory '${a[j]}'\n")
+            result.exit_code = 1
+            continue
+        } }
+        if verbose && !existed { result.stdout.push("mkdir: created directory '${a[j]}'\n") }
+    }
+    .Some(move result)
+}
+
+@derive(Copy)
+priv struct Listing {
+    recursive: bool = false
+    all: bool = false
+    slash: bool = false
+    directory: bool = false
+}
+
+priv fn list_folder(path: str, label: str, opts: Listing, depth: u64, mut out: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 128 { return }
+    let entries: Vec<str> = []
+    let dirs: Vec<str> = []
+    for e in std.sys.Fs.list(path)? {
+        if !opts.all && (e.hidden || e.name.starts_with(".")) { continue }
+        let suffix = if opts.slash && e.kind == .Dir { "/" } else { "" }
+        entries.push("${e.name}$suffix")
+        if opts.recursive && e.kind == .Dir { dirs.push(e.name.clone()) }
+    }
+    entries.sort()
+    if opts.recursive {
+        if !out.is_empty() { out.push("\n") }
+        out.push("$label:\n")
+    }
+    for entry in entries { out.push("$entry\n") }
+    dirs.sort()
+    for dir in dirs {
+        list_folder(full_path(path, dir), "$label/$dir", opts, depth+1, mut out)?
+    }
+}
+
+priv fn ls_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opts = Listing {}
+    let i: u64 = 1
+    while i < a.len() && a[i].starts_with("-") {
+        let flag = a[i]
+        i += 1
+        if flag == "--" { break }
+        if flag == "--indicator-style=none" { opts.slash = false; continue }
+        if flag == "--indicator-style=file-type" || flag == "--indicator-style=slash" { opts.slash = true; continue }
+        if flag.starts_with("--indicator-style=") { return .Some(error_text(1, "ls: invalid indicator style")) }
+        for j in 1..flag.len() {
+            match flag.byte(j) {
+                'R' => opts.recursive = true,
+                'a' | 'A' => opts.all = true,
+                'd' => opts.directory = true,
+                'p' | 'F' => opts.slash = true,
+                '1' => {},
+                _ => { return .None },
+            }
+        }
+    }
+    if i+1 < a.len() { return .None }
+    let label = if i == a.len() { "." } else { a[i].clone() }
+    let path = full_path(cwd, label)
+    let out: str = ""
+    let dir = std.sys.Fs.stat(path)?.kind == .Dir
+    if dir && !opts.directory { list_folder(path, label, opts, 0, mut out)? }
+    else {
+        out.push(label)
+        if dir && opts.slash { out.push("/") }
+        out.push("\n")
+    }
+    .Some(ok_text(move out))
+}
+
+priv fn executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let lower = std.text.lower(path)
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = meta else { return false }
+    if st.kind == .Dir { return true }
+    if st.kind != .File { return false }
+    if lower.ends_with(".exe") || lower.ends_with(".com") || lower.ends_with(".bat") || lower.ends_with(".cmd") { return true }
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return false } }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let buf = std.bytes.Bytes.with_capacity(2)
+    let n = std.sys.Fs.read_some(fd, mut buf) ?? 0
+    n >= 2 && buf.view_of()[0] == 35 && buf.view_of()[1] == 33
+}

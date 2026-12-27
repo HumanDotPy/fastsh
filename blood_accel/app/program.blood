@@ -10,12 +10,16 @@ priv struct Instruction {
     redirect: str
     append: bool
     conditional: bool
+    on_error: bool
 }
 
 priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
     let plan: Vec<Instruction> = []
     let i: u64 = 0
     let conditional = false
+    let on_error = false
+    let loop_var: str = ""
+    let need_do = false
     while i < script.len() {
         let words: Vec<str> = []
         let chain: Vec<Vec<str>> = []
@@ -39,7 +43,22 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
                 i += 2
                 continue
             }
+            if c == 36 && !redirect {
+                if script[i..script.len()].starts_with("\u{24}(ls)") {
+                    words.push("\u{24}(ls)")
+                    i += 5
+                    continue
+                }
+                let start = i
+                i += 1
+                while i < script.len() && (identifier(script.byte(i)) || decimal(script.byte(i))) { i += 1 }
+                if i == start+1 || !var_name(script[start+1..i]) { return .None }
+                if i < script.len() && script.byte(i) != 32 && script.byte(i) != ';' && script.byte(i) != '|' { return .None }
+                words.push(script[start..i].clone())
+                continue
+            }
             if c == '|' {
+                if i+1 < script.len() && script.byte(i+1) == '|' { break }
                 if words.is_empty() || redirect || dest != "" { return .None }
                 chain.push(move words)
                 words = []
@@ -86,7 +105,17 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
                 redirect = false
             } else { words.push(move token) }
         }
-        if words.is_empty() || redirect || !builtin_name(words[0]) { return .None }
+        if words.is_empty() || redirect { return .None }
+        if need_do {
+            if !chain.is_empty() {
+                if chain[0][0] != "do" || chain[0].len() < 2 { return .None }
+                chain[0] = chain[0].slice(1, chain[0].len())
+            } else {
+                if words[0] != "do" || words.len() < 2 { return .None }
+                words = words.slice(1, words.len())
+            }
+            need_do = false
+        }
         let filters: Vec<Vec<str>> = []
         if !chain.is_empty() {
             chain.push(move words)
@@ -102,20 +131,39 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
         // Statements which may require Bash must be rejected before running
         // an earlier command that mutates the directory.
         match words[0] {
+            "for" => {
+                if !loop_var.is_empty() || words.len() < 4 || words[2] != "in" || !var_name(words[1]) || !filters.is_empty() || conditional || on_error { return .None }
+                loop_var = words[1].clone()
+                need_do = true
+            },
+            "done" => {
+                if loop_var.is_empty() || words.len() != 1 || !filters.is_empty() { return .None }
+                loop_var = ""
+            },
             "echo" | "pwd" | "true" | "false" | ":" | "cd" | "mkdir" | "rm" | "cp" | "mv"
-            | "printf" | "seq" | "diff" | "wc" | "mktemp" | "touch" | "test" | "[" | "cat" | "export" | "unset" | "set" | "shopt" | "exit" => {},
+            | "grep" | "head" | "tail" | "ls" | "printf" | "seq" | "diff" | "wc" | "mktemp" | "touch" | "ln" | "chmod" | "stat" | "find" | "test" | "[" | "cat" | "export" | "unset" | "set" | "shopt" | "exit" => {},
             _ => { return .None },
         }
         let opt = arg_at(words, 1)
         match words[0] {
-            "mkdir" | "touch" | "rm" | "cd" if words.len() != 2 || opt.starts_with("-") => { return .None },
-            "mv" if silent || words.len() != 3 || opt.starts_with("-") => { return .None },
-            "echo" if opt == "-e" || opt == "-E" => { return .None },
-            "cp" => {
+            "rm" | "cd" if words.len() != 2 || opt.starts_with("-") => { return .None },
+            "mkdir" => {
                 for k in 1..words.len() {
                     if !words[k].starts_with("-") || words[k] == "--" { break }
                     match words[k] {
-                        "-T" | "--no-target-directory" | "-u" | "--update" | "-n" | "--no-clobber" | "-v" | "--verbose" => {},
+                        "-p" | "-v" | "-pv" | "-vp" | "--parents" | "--verbose" => {},
+                        _ => { return .None },
+                    }
+                }
+            },
+            "echo" if opt == "-e" || opt == "-E" => { return .None },
+            "cp" | "mv" => {
+                for k in 1..words.len() {
+                    if !words[k].starts_with("-") || words[k] == "--" { break }
+                    match words[k] {
+                        "-t" | "--target-directory" | "-T" | "--no-target-directory" | "-u" | "--update" | "-n" | "--no-clobber" | "-v" | "--verbose" => {},
+                        "-d" | "-f" | "-rL" | "-r" | "-R" | "--recursive" | "-a" | "-au" | "--archive" | "-p" | "--preserve" if words[0] == "cp" => {},
+                        _ if words[0] == "cp" && words[k].starts_with("--preserve=") => {},
                         _ => { return .None },
                     }
                 }
@@ -124,21 +172,28 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
         }
         for word in words {
             if word.starts_with("\"") && word.contains("\u{24}") {
+                if !word.contains("(") && !word.contains("{") { continue }
+                if word.contains("\u{24}?") {
+                    let rest = word.replace("\u{24}?", "")
+                    if !rest.contains("\u{24}") || (rest.contains("\u{24}(cat ") && rest.ends_with(")\"")) { continue }
+                }
                 if !word.starts_with("\"\u{24}") { return .None }
                 if word.contains("(") && (!word.starts_with("\"\u{24}(cat ") || !word.ends_with(")\"")) { return .None }
             }
             if word == "\u{24}?" { continue }
             if word.contains("?") || (word.contains("*") && !word.starts_with("*.")) { return .None }
         }
-        plan.push(Instruction { filters: move filters, input: move input, silent: silent, args: move words, redirect: move dest, append: append, conditional: conditional })
+        plan.push(Instruction { filters: move filters, input: move input, silent: silent, args: move words, redirect: move dest, append: append, conditional: conditional, on_error: on_error })
         if i == script.len() { break }
         conditional = script.byte(i) == '&'
-        if conditional {
-            if i+1 >= script.len() || script.byte(i+1) != '&' { return .None }
+        on_error = script.byte(i) == '|'
+        if conditional || on_error {
+            if i+1 >= script.len() || script.byte(i+1) != script.byte(i) { return .None }
             i += 2
             if i == script.len() { return .None }
         } else { i += 1 }
     }
+    if !loop_var.is_empty() { return .None }
     .Some(move plan)
 }
 
@@ -148,15 +203,41 @@ priv fn expanded_args(words: Vec<str>, env: std.sys.EnvMap, dir: str, nullglob: 
     for word in words {
         let n = word.len()
         if word == "\u{24}?" || word == "\"\u{24}?\"" { args.push("$status") }
-        else if word.starts_with("\"\u{24}(cat ") && word.ends_with(")\"") {
-            let path = full_path(dir, word[7..n-2].clone())
+        else if word.starts_with("\"") && word.contains("\u{24}(cat ") && word.ends_with(")\"") {
+            let offset = word.find("\u{24}(cat ") ?? 1
+            let prefix = word[1..offset].clone().replace("\u{24}?", "$status")
+            let path = full_path(dir, word[offset+6..n-2].clone())
             let data = std.sys.Fs.read(path)?
             let text = std.text.from_utf8_lossy(data.view_of())
             let end = text.len()
             while end > 0 && text.byte(end-1) == 10 { end -= 1 }
-            args.push(text[0..end].clone())
-        } else if word.starts_with("\"\u{24}") {
-            args.push(env.get(word[2..n-1].clone()) ?? "")
+            prefix.push(text[0..end])
+            args.push(move prefix)
+        } else if word == "\u{24}(ls)" {
+            let names: Vec<str> = []
+            for entry in std.sys.Fs.list(dir)? {
+                if !entry.hidden && !entry.name.starts_with(".") { names.push(entry.name.clone()) }
+            }
+            names.sort()
+            for name in names { for part in name.split_whitespace() { args.push(part.clone()) } }
+        } else if word.starts_with("\u{24}") {
+            let value = env.get(word[1..n].clone()) ?? ""
+            for field in value.split_whitespace() { args.push(field.clone()) }
+        } else if word.starts_with("\"") && word.contains("\u{24}") {
+            let out: str = ""
+            let p: u64 = 1
+            while p < n-1 {
+                let mark = word.find_from("\u{24}", p) ?? n-1
+                out.push(word[p..mark])
+                if mark == n-1 { break }
+                p = mark+1
+                if word.byte(p) == 63 { out.push("$status"); p += 1; continue }
+                let start = p
+                while p < n-1 && (identifier(word.byte(p)) || decimal(word.byte(p))) { p += 1 }
+                if start == p { out.push("\u{24}") }
+                else { out.push(env.get(word[start..p].clone()) ?? "") }
+            }
+            args.push(move out)
         } else if word.starts_with("\"") || word.starts_with("'") {
             args.push(word[1..n-1].clone())
         } else if word.starts_with("*.") {
@@ -180,8 +261,35 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
     let result = JobResult {}
     let errexit = false
     let nullglob = false
-    for line in plan {
-        if line.conditional && result.exit_code != 0 { continue }
+    let pc: u64 = 0
+    let loop_start: u64 = 0
+    let items: Vec<str> = []
+    let item: u64 = 0
+    while pc < plan.len() {
+        let line = plan[pc]
+        pc += 1
+        if line.args[0] == "for" || line.args[0] == "done" {
+            if line.args[0] == "for" {
+                loop_start = pc
+                items = expanded_args(line.args.slice(3, line.args.len()), vars, directory, nullglob, result.exit_code)?
+                item = 0
+                if items.is_empty() {
+                    while pc < plan.len() && plan[pc].args[0] != "done" { pc += 1 }
+                    pc += 1
+                    result.exit_code = 0
+                    continue
+                }
+            }
+            if item < items.len() {
+                vars = std.sys.EnvMap.set(move vars, plan[loop_start-1].args[1], items[item]) catch {
+                    std.Malformed { .. } => { return .Some(error_text(2, "invalid loop variable")) }
+                }
+                item += 1
+                pc = loop_start
+            }
+            continue
+        }
+        if (line.conditional && result.exit_code != 0) || (line.on_error && result.exit_code == 0) { continue }
         let a = expanded_args(line.args, vars, directory, nullglob, result.exit_code)?
         let name = a[0]
         let option = arg_at(a, 1)
@@ -208,7 +316,9 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             let args = if invert { a.slice(1, a.len()) } else { a.clone() }
             if invert { args[0] = "test" }
             let input = if line.input == "" || line.input == "/dev/null" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(full_path(directory, line.input))?.view_of()) }
-            let .Some(part) = local_command(vars, args, directory, input, ms)? else {
+            let .Some(part) = local_command(vars, args, directory, input, ms) catch {
+                std.sys.IoError { .. } => .Some(error_text(1, "$name: I/O error"))
+            } else {
                 return .Some(error_text(2, "unsupported arguments for $name"))
             }
             for filter in line.filters {
@@ -220,18 +330,19 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
                 part = move next
             }
             if line.redirect == "" { result.stdout.push(part.stdout) }
-            else {
+            else if line.redirect != "/dev/null" {
                 let path = full_path(directory, line.redirect)
                 let fd = std.sys.Fs.open(path, if line.append { .Append } else { .Truncate })?
                 defer { std.sys.Fs.close_quiet(move fd) }
                 std.sys.Fs.write_all(fd, part.stdout)?
             }
             if !line.silent { result.stderr.push(part.stderr) }
-            if line.redirect != "" || name == "cp" || name == "mv" || name == "touch" || name == "rm" || name == "mkdir" || name == "mktemp" {
+            if line.redirect != "" || name == "cp" || name == "mv" || name == "chmod" || name == "ln" || name == "touch" || name == "rm" || name == "mkdir" || name == "mktemp" {
                 Workspace.reset()
             }
             result.exit_code = if !invert { part.exit_code } else if part.exit_code == 0 { 1 } else { 0 }
-            if name == "exit" || (errexit && result.exit_code != 0) { break }
+            let tested = pc < plan.len() && (plan[pc].conditional || plan[pc].on_error)
+            if name == "exit" || (errexit && !tested && result.exit_code != 0) { break }
         }
     }
     .Some(move result)

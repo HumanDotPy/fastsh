@@ -124,6 +124,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-blood.py $exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/parity-blood.py $exe --group files
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:FASTSH_PARITY_EXE = $exe
           cargo test --locked shell::parity_tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

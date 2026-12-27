@@ -2,7 +2,7 @@ namespace fastsh_blood
 
 priv fn builtin_name(name: str) -> bool {
     match name {
-        "rg" | "grep" | "fd" | "find" | "ls" | "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "sed" | "diff" | "[" | "cut" | "tr" | "tee" | "xargs" | "seq" | "nl" | "stat" | "du" | "basename" | "dirname" | "realpath" | "mktemp" | "touch" | "printf" | "which" | "env" | "date" | "hostname" | "whoami" | "printenv" | "time" | "fold" | "compact" | "awk" | "jq" | "iconv" | "outline" | "slice" | "fetch" | "websearch" | "mkdir" | "rm" | "cp" | "mv" | "unset" | "cd" | "export" | "test" | "echo" | "true" | "false" | ":" | "pwd" | "exit" | "set" | "shopt" | "sleep" | "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => true,
+        "rg" | "grep" | "fd" | "find" | "ls" | "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "sed" | "diff" | "[" | "cut" | "tr" | "tee" | "xargs" | "seq" | "nl" | "stat" | "du" | "basename" | "dirname" | "realpath" | "mktemp" | "touch" | "printf" | "which" | "env" | "date" | "hostname" | "whoami" | "printenv" | "time" | "fold" | "compact" | "awk" | "jq" | "iconv" | "outline" | "slice" | "fetch" | "websearch" | "chmod" | "ln" | "mkdir" | "rm" | "cp" | "mv" | "unset" | "cd" | "export" | "test" | "echo" | "true" | "false" | ":" | "pwd" | "exit" | "set" | "shopt" | "sleep" | "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => true,
         _ => false,
     }
 }
