@@ -1,0 +1,95 @@
+namespace fastsh_blood
+
+priv fn run_file(env: std.sys.EnvMap, path: str, argv: Vec<str>) -> JobResult needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(meta) = st else { return error_text(127, "${argv[0]}: command not found") }
+    if meta.kind != .File || meta.len > 262144 { return error_text(126, "${argv[0]}: cannot execute") }
+    let .Some(source) = read_string(path) else { return error_text(126, "${argv[0]}: cannot read script") }
+    let start: u64 = 0
+    let errexit = false
+    if source.starts_with("#!") {
+        let end = source.find("\n") ?? source.len()
+        let parts = std.text.split_whitespace(source[2..end])
+        let i: u64 = 0
+        if arg_at(parts, 0) == "/usr/bin/env" { i = if arg_at(parts, 1) == "-S" { 2 } else { 1 } }
+        match arg_at(parts, i) {
+            "/bin/bash" | "/usr/bin/bash" | "/bin/sh" | "/usr/bin/sh" | "bash" | "sh" => {},
+            _ => { return error_text(126, "${argv[0]}: unsupported interpreter") },
+        }
+        errexit = arg_at(parts, i+1) == "-e"
+        start = std.num.min(end+1, source.len())
+    }
+    let result: Option<JobResult> = try run_pure(env, source[start..source.len()].clone(), argv, errexit, false)
+    result ?? error_text(126, "${argv[0]}: unsupported shell script")
+}
+
+priv fn shell_path(value: str, cwd: str, env: std.sys.EnvMap) -> str {
+    let expanded = value.replace("\u{24}PWD", cwd.replace("\\", "/"))
+    expanded.replace("\u{24}PATH", env.get("PATH") ?? "")
+}
+
+priv fn path_program(env: std.sys.EnvMap, path: str, argv: Vec<str>, cwd: str) -> JobResult needs { std.sys.Fs } {
+    if argv.is_empty() || !var_name(argv[0]) { return error_text(127, "invalid command") }
+    let start: u64 = 0
+    for i in 0..path.len()+1 {
+        if i < path.len() {
+            if path.byte(i) == 58 && i == start+1 && i+1 < path.len() && (path.byte(i+1) == 47 || path.byte(i+1) == 92) { continue }
+            if path.byte(i) != 58 && path.byte(i) != 59 { continue }
+        }
+        let candidate = if i == start { full_path(cwd, argv[0]) }
+            else { full_path(full_path(cwd, path[start..i].clone()), argv[0]) }
+        if std.sys.Fs.exists(candidate) ?? false { return run_file(env, candidate, argv) }
+        start = i+1
+    }
+    error_text(127, "${argv[0]}: command not found")
+}
+
+priv fn list_command(env: std.sys.EnvMap, args: Vec<str>, cwd: str, input: str, ms: u64, functions: Map<str, str>)
+    -> Option<JobResult> needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let name = args[0]
+    if functions.lookup(name) is .Some(body) {
+        let result: Option<JobResult> = try run_pure(env, body, args, false, true)
+        return result
+    }
+    if name == "return" { return .Some(error_text(2, "return: outside a function or sourced script")) }
+    if (name == "." || name == "source") && args.len() >= 2 {
+        let .Some(body) = read_string(full_path(cwd, args[1])) else { return .Some(error_text(1, "source: cannot open file")) }
+        let result: Option<JobResult> = try run_pure(env, body, args.slice(1, args.len()), false, true)
+        return result
+    }
+    if name == "type" && args.len() == 2 {
+        if functions.contains(args[1]) { return .Some(ok_text("${args[1]} is a function\n")) }
+        if builtin_name(args[1]) { return .Some(ok_text("${args[1]} is a shell builtin\n")) }
+        return .Some(error_text(1, "type: unknown command"))
+    }
+    if name == "/bin/echo" || name == "/usr/bin/echo" || name == "/bin/printf" || name == "/usr/bin/printf" {
+        let argv = args.clone()
+        argv[0] = if name.ends_with("/echo") { "echo" } else { "printf" }
+        return local_command(env, argv, cwd, input, ms)?
+    }
+    if name == "cmd" || (name.contains("/") && std.text.lower(name).ends_with(".exe")) {
+        let argv = args.clone()
+        argv[0] = if name == "cmd" { env.get("COMSPEC") ?? "cmd.exe" } else { full_path(cwd, name) }
+        for k in 1..args.len() {
+            if args[k].starts_with("//") { argv[k] = args[k][1..args[k].len()].clone() }
+        }
+        let cmd = std.sys.argv_command(argv)
+        cmd.stdout = .Capture
+        std.sys.in_dir(mut cmd, cwd)
+        std.sys.timeout(mut cmd, std.num.min(ms, 86400000)*1000000)
+        return .Some(child(cmd))
+    }
+    if name.starts_with("PATH=") {
+        return .Some(path_program(env, shell_path(name[5..name.len()].clone(), cwd, env), args.slice(1, args.len()), cwd))
+    }
+    if name == "bash" && args.len() == 3 && args[1] == "-c" {
+        let .Some(stages) = parse_stages(args[2]) else { return .None }
+        if stages.len() != 1 { return .None }
+        return .Some(path_program(env, env.get("PATH") ?? "", stages[0].argv, cwd))
+    }
+    if !builtin_name(name) && name != "expr" && name != "egrep" && name != "fgrep" && var_name(name) {
+        return .Some(path_program(env, env.get("PATH") ?? "", args, cwd))
+    }
+    if name.contains("/") { return .Some(run_file(env, full_path(cwd, name), args)) }
+    local_command(env, args, cwd, input, ms)?
+}

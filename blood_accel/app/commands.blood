@@ -64,12 +64,39 @@ priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
         }
         return .Some(ok_text(move out))
     }
+    if name == "dirname" && a.len() > 1 {
+        for i in 1..a.len() {
+            if a[i].starts_with("-") { return .None }
+            let path = canonical_path(a[i])
+            let dir = std.path.parent(path) ?? ""
+            if dir.is_empty() { out.push(if a[i].starts_with("/") { "/\n" } else { ".\n" }) }
+            else { out.push("$dir\n") }
+        }
+        return .Some(ok_text(move out))
+    }
+    if name == "expr" && a.len() == 4 && a[2] == ":" {
+        let bre = a[3]
+        if bre.contains("+") || bre.contains("|") || bre.contains("?") { return .None }
+        let pattern = bre.replace("\\(", "(").replace("\\)", ")")
+        let compiled: Option<regex.Matcher> = try regex.Matcher.compile("^$pattern", regex.CompileOptions { budget: .Runtime })
+        let .Some(re) = compiled else { return .Some(error_text(2, "expr: invalid regex")) }
+        let group = bre.contains("\\(")
+        let value: str = if re.captures(opt) is .Some(hit) {
+            if group { hit.text(opt, 1) ?? "" }
+            else {
+                let s = hit.text(opt, 0) ?? ""
+                let length: u64 = 0
+                for k in 0..s.len() { if (s.byte(k) & 192) != 128 { length += 1 } }
+                "$length"
+            }
+        } else if group { "" } else { "0" }
+        return .Some(JobResult { stdout: "$value\n", exit_code: if value == "" || value == "0" { 1 } else { 0 } })
+    }
     if opt.starts_with("-") { return .None }
     if opt == "" { return .None }
     if a.len() != 2 { return .None }
     match name {
         "basename" => { out.push(std.path.file_name(opt) ?? opt.clone()); out.push("\n") },
-        "dirname" => { out.push(std.path.parent(opt) ?? "."); out.push("\n") },
         "realpath" => { out.push(std.sys.Fs.resolve(file)?.replace("\\", "/")); out.push("\n") },
         "du" => {
             let st = std.sys.Fs.stat(file)?
@@ -145,8 +172,26 @@ priv fn local_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms
             }
             std.sys.Clock.sleep(std.time.seconds(seconds.to_i64()))
         },
-        "xargs" if a.len() == 2 && opt == "echo" => {
+        "xargs" if a.len() > 1 && !opt.starts_with("-") && opt != "echo" => {
+            if Workspace.root() != "" { return .None }
             if stdin.contains("'") || stdin.contains("\"") || stdin.contains("\\") { return .None }
+            if opt == "false" { return .Some(JobResult { exit_code: 123 }) }
+            if opt == "true" { return .Some(JobResult {}) }
+            let argv = a.slice(1, a.len())
+            for word in std.text.split_whitespace(stdin) { argv.push(word.clone()) }
+            let cmd = std.sys.argv_command(argv)
+            cmd.stdout = .Capture
+            std.sys.in_dir(mut cmd, cwd)
+            std.sys.timeout(mut cmd, std.num.min(ms, 86400000)*1000000)
+            let r = child(cmd)
+            if !r.timed_out && r.exit_code != 0 && r.exit_code != 127 {
+                r.exit_code = if r.exit_code == 255 { 124 } else { 123 }
+            }
+            return .Some(move r)
+        },
+        "xargs" if a.len() == 1 || opt == "echo" => {
+            if stdin.contains("'") || stdin.contains("\"") || stdin.contains("\\") { return .None }
+            if a.len() > 2 { out.push(tail_args(a, 2)); if !stdin.trim().is_empty() { out.push(" ") } }
             out.push(std.text.join(std.text.split_whitespace(stdin), " "))
             out.push("\n")
         },
@@ -166,6 +211,11 @@ priv fn local_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms
         "mkdir" => { return mkdir_command(a, cwd) },
         "cp" | "mv" => { return copy_files(a, cwd)? },
         "wc" => { return wc_command(a, cwd, stdin) },
+        "egrep" | "fgrep" => {
+            let argv: Vec<str> = ["grep", if name == "egrep" { "-E" } else { "-F" }]
+            for i in 1..a.len() { argv.push(a[i].clone()) }
+            return search_command(argv, cwd, stdin)?
+        },
         "fd" | "rg" | "grep" => { return search_command(a, cwd, stdin)? },
         "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => { return hash_command(a, cwd, stdin)? },
         "cat" | "compact" | "head" | "tail" | "sort" | "uniq" | "slice" | "nl" | "cut" | "tr"
@@ -205,6 +255,7 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
         // No fallback after a stage with side effects.
         if stages.len() > 1 && (name == "git" || (name == "fetch" && (stage.argv.contains("-o") || stage.argv.contains("--output"))) || name == "mktemp" || name == "tee" || name == "mkdir" || name == "chmod" || name == "ln" || name == "touch"
             || name == "cp" || name == "mv" || name == "rm" || name == "sleep") { return .None }
+        if name == "xargs" && i+1 < stages.len() { return .None }
         if stage.input != "" { let .Some(data) = Workspace.read(full_path(cwd, stage.input)) else { return .None }; result.stdout = move data }
         let .Some(next) = local_command(env, stage.argv, cwd, result.stdout, ms)? else { return .None }
         if name == "mv" || name == "rm" || name == "tee" || name == "cp" || name == "mkdir" || name == "chmod" || name == "ln" || name == "touch" || name == "mktemp" { Workspace.reset() }

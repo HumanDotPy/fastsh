@@ -22,6 +22,12 @@ priv fn tilde(s: str, mut v: Variables) -> str from {} fails { Unsupported } {
 
 priv fn parameter(s: str, mut v: Variables) -> str from {} fails { Unsupported } {
     if s == "?" { return "${v.status}" }
+    if s.starts_with("#") && s.ends_with("[@]") && s.len() > 4 {
+        let key = s[1..s.len()-3].clone()
+        if !var_name(key) { fail Unsupported {} }
+        let count = v.length.lookup(key) ?? 0
+        return "$count"
+    }
     if s.ends_with("[@]") {
         let name = s[0..s.len()-3]
         if !var_name(name) || v.assoc.contains(name) { fail Unsupported {} }
@@ -87,12 +93,18 @@ priv fn expand_word(s: str, mut v: Variables, assignment: bool) -> str from {} f
                 out.push("$n")
             } else if s.byte(i) == 40 {
                 if v.nesting >= 12 { fail Unsupported {} }
-                let end = s.find_from(")", i+1) ?? s.len()
+                let end = i+1
+                let depth: u64 = 1
+                while end < s.len() {
+                    if s.byte(end) == 40 { depth += 1 }
+                    if s.byte(end) == 41 { depth -= 1; if depth == 0 { break } }
+                    end += 1
+                }
                 if end == s.len() { fail Unsupported {} }
                 let nested = statements(s[i+1..end].clone())?
                 let sub = Shell { vars: v.clone() }
                 sub.vars.nesting += 1
-                run_block(nested, 0, nested.len(), mut sub)?
+                run_isolated(nested, 0, nested.len(), mut sub)?
                 v.fuel = sub.vars.fuel
                 v.expansion_bytes = sub.vars.expansion_bytes
                 v.substitution_status = sub.vars.status
@@ -106,6 +118,15 @@ priv fn expand_word(s: str, mut v: Variables, assignment: bool) -> str from {} f
                 if end == s.len() { fail Unsupported {} }
                 out.push(parameter(s[i+1..end].clone(), mut v)?)
                 i = end+1
+            } else if !v.positional.is_empty() && decimal(s.byte(i)) {
+                out.push(arg_at(v.positional, s.byte(i).to_u64()-48))
+                i += 1
+            } else if !v.positional.is_empty() && s.byte(i) == 35 {
+                out.push("${v.positional.len()-1}")
+                i += 1
+            } else if !v.positional.is_empty() && s.byte(i) == 42 {
+                out.push(tail_args(v.positional, 1))
+                i += 1
             } else if s.byte(i) == 63 {
                 out.push("${v.status}")
                 i += 1

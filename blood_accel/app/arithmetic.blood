@@ -3,9 +3,10 @@ namespace fastsh_blood
 // Arithmetic uses Bash's signed machine-word wraparound. A parse refusal
 // propagates out of the pure interpreter before any process or file I/O.
 @derive(Copy)
-priv struct Unsupported {}
+priv struct Unsupported { division: bool = false }
 
 priv struct Variables {
+    positional: Vec<str> = []
     values: Map<str, str> = Map.new()
     assoc: Map<str, bool> = Map.new()
     length: Map<str, u64> = Map.new()
@@ -50,7 +51,7 @@ priv fn math_op(op: str, a: i64, b: i64) -> i64 fails { Unsupported } {
     match op {
         "+" => a.wrapping_add(b), "-" => a.wrapping_sub(b), "*" => a.wrapping_mul(b),
         "/" | "%" => {
-            if b == 0 { fail Unsupported {} }
+            if b == 0 { fail Unsupported { division: true } }
             if a == std.i64.MIN && b == -1 { return if op == "/" { a } else { 0 } }
             if op == "/" { a/b } else { a%b }
         },
@@ -96,7 +97,14 @@ priv fn expression(s: str, mut i: u64, mut v: Variables, min_prec: u64, depth: u
     let start = i
     let key: str = ""
     let left: i64 = 0
-    if first == 40 {
+    if first == 34 || first == 39 {
+        i += 1
+        let begin = i
+        while i < s.len() && s.byte(i) != first { i += 1 }
+        if i == s.len() { fail Unsupported {} }
+        left = arithmetic(s[begin..i], mut v, depth+1)?
+        i += 1
+    } else if first == 40 {
         i += 1
         left = expression(s, mut i, mut v, 0, depth+1)?
         if i >= s.len() || s.byte(i) != 41 { fail Unsupported {} }

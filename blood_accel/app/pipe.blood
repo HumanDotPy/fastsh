@@ -1,0 +1,66 @@
+namespace fastsh_blood
+
+priv fn run_isolated(code: Vec<Statement>, start: u64, end: u64, mut sub: Shell) fails { Unsupported } {
+    run_block(code, start, end, mut sub) catch {
+        Unsupported { division } => {
+            if !division { fail Unsupported {} }
+            sub.vars.status = 1
+        }
+    }
+}
+
+priv fn producer_output(words: Vec<str>, mut vars: Variables) -> str from {} fails { Unsupported } {
+    if words.is_empty() { return "" }
+    let args: Vec<str> = []
+    for word in words { args.push(expand_word(word, mut vars, false)?) }
+    if args[0] == "printf" {
+        let .Some(result) = printf_command(args) else { fail Unsupported {} }
+        if result.exit_code != 0 { fail Unsupported {} }
+        return move result.stdout
+    }
+    if args[0] == "echo" { return "${tail_args(args, 1)}\n" }
+    if args[0] == "seq" && args.len() == 2 {
+        let last = std.num.parse_u64(args[1]) ?? 1000001
+        if last > 1000000 { fail Unsupported {} }
+        let result: str = ""
+        for k in 1..last+1 { result.push("$k\n") }
+        return move result
+    }
+    fail Unsupported {}
+}
+
+priv fn pipe_block(code: Vec<Statement>, i: u64, mut sh: Shell) fails { Unsupported } {
+    let line = code[i]
+    if sh.calls >= 32 || line.body == 0 { fail Unsupported {} }
+    let sub = Shell { vars: sh.vars.clone(), calls: sh.calls+1, errexit: sh.errexit }
+    let source = producer_output(line.producer, mut sub.vars)?
+    sub.feed = source.lines()
+    if line.words[0] == "while" { loop_statement(code, i, mut sub)? }
+    else if line.words[0] == "{" { run_isolated(code, line.body, line.end, mut sub)? }
+    else { fail Unsupported {} }
+    sh.vars.fuel = sub.vars.fuel
+    sh.vars.status = if line.pipe_out { 0 } else { sub.vars.status }
+    sh.out.push(sub.out)
+}
+
+priv fn map_input(a: Vec<str>, mut vars: Variables) fails { Unsupported } {
+    if a.len() != 6 || a[1] != "-d" || a[4] != "<" || !a[5].starts_with("<(") || !a[5].ends_with(")") || !var_name(a[3]) { fail Unsupported {} }
+    let delimiter = expand_word(a[2], mut vars, false)?
+    if delimiter != "" { fail Unsupported {} }
+    let src = a[5][2..a[5].len()-1].clone()
+    let code = statements(src)?
+    if code.len() != 1 { fail Unsupported {} }
+    let data = producer_output(code[0].words, mut vars)?
+    let name = a[3]
+    let start: u64 = 0
+    let n: u64 = 0
+    while start < data.len() {
+        if vars.fuel == 0 { fail Unsupported {} }
+        vars.fuel -= 1
+        let end = data.find_from("\u{0}", start) ?? data.len()
+        vars.values.insert("$name[$n]", data[start..end].clone())
+        start = end+1
+        n += 1
+    }
+    vars.length.insert(name.clone(), n)
+}

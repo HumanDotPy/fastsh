@@ -200,10 +200,10 @@ priv fn fetch_command(a: Vec<str>, cwd: str, ms: u64) -> JobResult needs { Works
     let data = move res.stdout
     if !raw && data.trim().starts_with("<") { data = html_text(data, links) }
     if find != "" || section != "" || query != "" {
-        data = filter_page(data, Filters { section: move section, find: move find, query: move query }) catch { Unsupported {} => { return error_text(2, "fetch: invalid filter") } }
+        data = filter_page(data, Filters { section: move section, find: move find, query: move query }) catch { Unsupported { .. } => { return error_text(2, "fetch: invalid filter") } }
     }
     if range != "" {
-        data = select_lines(data, range) catch { Unsupported {} => { return error_text(2, "fetch: invalid line range") } }
+        data = select_lines(data, range) catch { Unsupported { .. } => { return error_text(2, "fetch: invalid line range") } }
     }
     if limit > 0 { data = cap_chars(data, limit) }
     if data != "" && !data.ends_with("\n") { data.push("\n") }

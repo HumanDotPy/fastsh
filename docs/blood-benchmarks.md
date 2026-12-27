@@ -2,19 +2,22 @@
 
 ## Standalone Blood executable
 
-The following Windows x64 measurements compare the standalone implementation at `fe4680a` with the Rust 3.2.0 reference. They predate the new HTTP client. Each value is a median in milliseconds. The harness checked the output for every trial, with 60 samples per warm MCP workload and 11 per fresh CLI workload. A warm server can reuse cached results. These measurements do not establish shell compatibility.
+The following Windows x64 measurements compare the standalone implementation at `9b281d1` with the Rust 3.2.0 reference. Each value is a median in milliseconds. The harness checked the output for every trial, with 60 samples per warm MCP workload and 11 per fresh CLI workload. A warm server can reuse cached results. Both file search rows use the same Fastsh command with different PowerShell comparisons.
 
 | Workload | Rust warm | Blood warm | Rust fresh | Blood fresh |
 | --- | ---: | ---: | ---: | ---: |
-| Dispatch | 0.516 | 0.207 | 17.897 | 9.081 |
-| Head | 0.964 | 0.307 | 18.140 | 9.585 |
-| Tail | 0.958 | 0.322 | 18.526 | 9.782 |
-| File search | 5.332 | 0.358 | 23.619 | 10.025 |
-| Tree search | 2.720 | 0.274 | 33.703 | 23.631 |
-| File hash | 0.885 | 0.459 | 18.399 | 9.546 |
-| Git HEAD | 0.712 | 0.267 | 66.198 | 10.651 |
+| Dispatch | 0.495 | 0.208 | 17.493 | 9.675 |
+| Head | 0.904 | 0.302 | 18.026 | 10.191 |
+| Tail | 0.924 | 0.304 | 17.968 | 10.380 |
+| File search (select-string) | 5.316 | 0.353 | 24.239 | 10.483 |
+| File search (rg) | 5.368 | 0.353 | 24.122 | 10.369 |
+| Tree search | 2.687 | 0.277 | 33.722 | 23.051 |
+| File hash | 0.851 | 0.461 | 17.984 | 10.114 |
+| Git HEAD | 0.695 | 0.258 | 68.436 | 11.021 |
 
-On the same machine, warm `wc -lwmcL` on 4 MiB took 2.567 ms for ASCII, 2.733 ms for mixed UTF-8 and 2.698 ms for binary data. The corresponding Rust medians were 11.952, 13.752 and 31.343 ms. The tree and HEAD results use directory change notifications. The first call pays the scan and watch setup costs. The tests cover file edits, renames and two updates to the same Git ref.
+On the same machine, warm `wc -lwmcL` on 4 MiB took 2.646 ms for ASCII, 2.736 ms for mixed UTF-8 and 2.713 ms for binary data. The corresponding Rust medians were 11.955, 13.540 and 31.443 ms. Fresh CLI latency varied. The ASCII `wc -m` p95 was 80.663 ms for Blood and 22.456 ms for Rust, even though Blood had the lower median. With only 11 fresh trials a single slow launch can determine that p95.
+
+The tree and HEAD results use directory change notifications. The first call pays the scan and watch setup costs. The tests cover file edits, renames and two updates to the same Git ref.
 
 Run `python scripts/bench-windows.py --baseline target/base.exe --exe target/blood/fastsh.exe` with a reference executable at the supplied path. Repeat with `--wc --csv target/wc.csv` to measure the counting paths separately.
 

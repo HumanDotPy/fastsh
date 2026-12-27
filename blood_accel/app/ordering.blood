@@ -1,0 +1,97 @@
+namespace fastsh_blood
+
+// Byte offsets need not be UTF-8 boundaries. Keep the input line intact
+// so a sort key can start or end in the middle of a scalar.
+priv struct SortRow {
+    text: str
+    lo: u64
+    hi: u64
+    index: u64
+    reverse: bool
+    stable: bool
+}
+
+priv fn key_order(a: SortRow, b: SortRow) -> std.Ordering {
+    let na = a.hi-a.lo
+    let nb = b.hi-b.lo
+    for k in 0..std.num.min(na, nb) {
+        let x = a.text.byte(a.lo+k)
+        let y = b.text.byte(b.lo+k)
+        if x != y { return if (x < y) != a.reverse { .Less } else { .Greater } }
+    }
+    if na == nb { .Equal } else if (na < nb) != a.reverse { .Less } else { .Greater }
+}
+
+priv fn sort_bound(line: str, spec: str, end: bool) -> Option<u64> {
+    if spec == "" { return .Some(if end { line.len() } else { 0 }) }
+    let fields = spec.split(".")
+    let field = std.num.parse_u64(fields[0]) ?? 0
+    if field == 0 || fields.len() > 2 { return .None }
+    let i: u64 = 0
+    let start: u64 = 0
+    let j: u64 = 0
+    while j < field {
+        start = i
+        if i == line.len() { break }
+        while i < line.len() && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
+        while i < line.len() && line.byte(i) != 32 && line.byte(i) != 9 { i += 1 }
+        j += 1
+    }
+    if fields.len() == 1 { return .Some(if end { i } else { start }) }
+    let col = std.num.parse_u64(fields[1]) ?? std.u64.MAX
+    if col == std.u64.MAX || (col == 0 && !end) { return .None }
+    if col == 0 { return .Some(i) }
+    .Some(start+std.num.min(line.len()-start, if end { col } else { col-1 }))
+}
+
+priv fn sorted_text(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace } {
+    let pos: u64 = 1
+    let unique = false
+    let stable = false
+    let reverse = false
+    let spec: str = ""
+    while pos < a.len() && a[pos].starts_with("-") {
+        let opt = a[pos]
+        pos += 1
+        if opt == "--" { break }
+        if opt.starts_with("-k") {
+            if !spec.is_empty() { return .None }
+            if opt == "-k" {
+                spec = arg_at(a, pos)
+                pos += 1
+            } else { spec = opt[2..opt.len()].clone() }
+            if spec.is_empty() { return .None }
+            continue
+        }
+        for i in 1..opt.len() {
+            match opt.byte(i) {
+                'u' => unique = true, 's' => stable = true, 'r' => reverse = true,
+                _ => { return .None },
+            }
+        }
+    }
+    let .Some(text) = text_input(a, pos, cwd, stdin) else { return .None }
+    let parts = spec.split(",")
+    if parts.len() > 2 { return .None }
+    let rows: Vec<SortRow> = []
+    for line in text.lines() {
+        let .Some(lo) = sort_bound(line, arg_at(parts, 0), false) else { return .None }
+        let .Some(hi) = sort_bound(line, arg_at(parts, 1), true) else { return .None }
+        let index = rows.len()
+        rows.push(SortRow { text: line.clone(), lo: lo, hi: std.num.max(lo, hi), index: index, stable: stable || unique, reverse: reverse })
+    }
+    rows.sort_by(|x: SortRow, y: SortRow| -> std.Ordering {
+        let order = key_order(x, y)
+        if order != .Equal { order }
+        else if !x.stable && x.text != y.text {
+            if (x.text < y.text) != x.reverse { .Less } else { .Greater }
+        } else if x.index < y.index { .Less } else if x.index > y.index { .Greater } else { .Equal }
+    })
+    let out: str = ""
+    for i in 0..rows.len() {
+        if unique && i > 0 && key_order(rows[i-1], rows[i]) == .Equal { continue }
+        out.push(rows[i].text)
+        out.push("\n")
+    }
+    .Some(ok_text(move out))
+}

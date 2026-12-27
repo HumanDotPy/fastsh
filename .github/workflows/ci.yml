@@ -124,12 +124,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-blood.py $exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python scripts/parity-blood.py $exe --group files
+          python scripts/parity-blood.py $exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:FASTSH_PARITY_EXE = $exe
+          $env:FASTSH_NATIVE_ONLY = '1'
           cargo test --locked shell::parity_tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $env:FASTSH_NATIVE_ONLY = '1'
           python scripts/compare-builtins.py --baseline target/release/fastsh.exe --exe $exe
 
       - name: Exercise stable fork update and rollback offline
