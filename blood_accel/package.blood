@@ -9,6 +9,7 @@ Package {
         Dep { name: "regex", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["fastsh_blood_*", "FindFirstFileExW", "FindNextFileW", "FindClose", "GetFileAttributesExW", "GetLastError", "FindFirstChangeNotificationW", "FindCloseChangeNotification", "WaitForSingleObject"]
+        symbols: ["fastsh_blood_*", "FindFirstFileExW", "FindNextFileW", "FindClose", "GetFileAttributesExW", "GetLastError", "FindFirstChangeNotificationW", "FindCloseChangeNotification", "WaitForSingleObject", "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSetOption", "WinHttpSetTimeouts", "WinHttpSendRequest", "WinHttpReceiveResponse", "WinHttpQueryHeaders", "WinHttpReadData", "WinHttpCloseHandle"]
+        windows: Link { libs: ["winhttp"] }
     }
 }

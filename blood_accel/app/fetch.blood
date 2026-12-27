@@ -1,0 +1,217 @@
+namespace fastsh_blood
+
+priv fn compact_spaces(s: str) -> str {
+    std.text.join(std.text.split_whitespace(s), " ")
+}
+
+priv fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+priv fn html_text(s: str, links: bool) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let skip: str = ""
+    let href: str = ""
+    let pre = false
+    let main = false
+    while i < s.len() {
+        if s.byte(i) != 60 {
+            let end = s.find_from("<", i) ?? s.len()
+            if skip == "" { out.push(decode_entities(s[i..end].clone())) }
+            i = end
+            continue
+        }
+        if s[i..s.len()].starts_with("<!--") {
+            i = (s.find_from("-->", i+4) ?? s.len())+3
+            continue
+        }
+        let end = s.find_from(">", i+1) ?? s.len()
+        if end == s.len() { break }
+        let tag = s[i+1..end].trim()
+        i = end+1
+        if tag == "" { continue }
+        let name = std.text.lower(tag.split(" ")[0])
+        if skip != "" {
+            if name == "/$skip" { skip = "" }
+            continue
+        }
+        match name {
+            "script" | "style" | "head" | "nav" | "footer" | "noscript" | "svg" => skip = move name,
+            "main" => { out = ""; main = true },
+            "/main" if main => { break },
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                out.push("\n\n")
+                out.push("#".repeat(name.byte(1).to_u64()-48))
+                out.push(" ")
+            },
+            "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6" | "/p" => out.push("\n\n"),
+            "p" | "br" | "br/" | "/div" | "/tr" | "/li" => out.push("\n"),
+            "li" => out.push("\n- "),
+            "pre" => { pre = true; out.push("\n```\n") },
+            "/pre" => { pre = false; out.push("\n```\n") },
+            "code" | "/code" if !pre => out.push("`"),
+            "a" if links => {
+                let p = tag.find("href=\"") ?? tag.len()
+                if p < tag.len() {
+                    let start = p+6
+                    let stop = tag.find_from("\"", start) ?? tag.len()
+                    if stop < tag.len() {
+                        href = tag[start..stop].clone()
+                        if href != "" { out.push("[") }
+                    }
+                }
+            },
+            "/a" if href != "" => { out.push("]($href)"); href = "" },
+            _ => {},
+        }
+    }
+    let lines: str = ""
+    let blank = false
+    pre = false
+    for line in out.lines() {
+        let text = if pre { line.clone() } else { compact_spaces(line) }
+        if text == "" && !pre { blank = true; continue }
+        if blank && !lines.is_empty() { lines.push("\n") }
+        blank = false
+        if text.starts_with("```") { pre = !pre }
+        lines.push("$text\n")
+    }
+    lines
+}
+
+priv fn cap_chars(s: str, limit: u64) -> str {
+    if limit == 0 || s.len() <= limit { return s.clone() }
+    let count: u64 = 0
+    let end = s.len()
+    for i in 0..s.len() {
+        if (s.byte(i)&192) != 128 {
+            if count == limit { end = i }
+            count += 1
+        }
+    }
+    if end == s.len() { return s.clone() }
+    let out = s[0..end].trim_end()
+    let fenced = false
+    for line in out.lines() { if line.trim().starts_with("```") { fenced = !fenced } }
+    if fenced { out.push("\n```") }
+    out.push("\n\n[truncated at $limit / $count chars — pass --max-chars 0 for full output]")
+    out
+}
+
+priv fn select_lines(body: str, range: str) -> str fails { Unsupported } {
+    let fields = range.split("-")
+    if fields.len() > 2 { fail Unsupported {} }
+    let start: u64 = if fields.len() == 1 { 1 } else { std.num.parse_u64(fields[0]) ?? 0 }
+    let stop = std.num.parse_u64(fields[fields.len()-1]) ?? 0
+    if start == 0 || stop < start { fail Unsupported {} }
+    let lines = body.lines()
+    let n = lines.len()
+    if start > n { return "[lines $start-$stop out of range (document has $n lines)]" }
+    let last = std.num.min(stop, n)
+    let out: str = ""
+    for i in start-1..last {
+        if i > start-1 { out.push("\n") }
+        out.push(lines[i])
+    }
+    if start > 1 || last < n { out.push("\n\n[showing lines $start-$last of $n — omit --lines for all]") }
+    out
+}
+
+priv struct Filters {
+    section: str
+    find: str
+    query: str
+}
+
+priv fn filter_page(body: str, opts: Filters) -> str fails { Unsupported } {
+    let section = opts.section
+    let find = opts.find
+    let query = opts.query
+    let matcher: Option<regex.Matcher> = .None
+    if find != "" {
+        matcher = try regex.Matcher.compile(find, regex.CompileOptions { budget: .Runtime })
+        if matcher.is_none() { fail Unsupported {} }
+    }
+    let out: str = ""
+    let row: u64 = 0
+    let level: u64 = 0
+    let wanted = std.text.lower(section)
+    let words = std.text.split_whitespace(std.text.lower(query))
+    for line in body.lines() {
+        row += 1
+        if section != "" {
+            let n: u64 = 0
+            while n < line.len() && line.byte(n) == 35 { n += 1 }
+            if level == 0 {
+                if n == 0 || !std.text.lower(line).contains(wanted) { continue }
+                level = n
+            } else if n != 0 && n <= level { break }
+        }
+        if matcher is .Some(re) && !re.find_bytes_at(line, 0).is_some() { continue }
+        if query != "" {
+            let lower = std.text.lower(line)
+            let hit = for w in words { if lower.contains(w) { break true } } else { false }
+            if !hit { continue }
+        }
+        if find != "" || query != "" { out.push("L$row: ") }
+        out.push("$line\n")
+    }
+    out
+}
+
+priv fn fetch_command(a: Vec<str>, cwd: str, ms: u64) -> JobResult needs { Workspace } {
+    let req = WebRequest { url: "", timeout: ms }
+    let raw = false
+    let links = false
+    let limit: u64 = 0
+    let range: str = ""
+    let find: str = ""
+    let section: str = ""
+    let query: str = ""
+    let i: u64 = 1
+    while i < a.len() {
+        let flag = a[i]
+        i += 1
+        if flag == "--raw" { raw = true; continue }
+        if flag == "--fresh" { req.fresh = true; continue }
+        if flag == "--links" { links = true; continue }
+        if !flag.starts_with("-") && req.url == "" { req.url = flag.clone(); continue }
+        if i == a.len() { return error_text(2, FETCH_USAGE) }
+        let value = a[i]
+        i += 1
+        match flag {
+            "-o" | "--output" => req.output = full_path(cwd, value),
+            "-n" | "--lines" => range = value.clone(),
+            "--max-chars" => limit = std.num.parse_u64(value) ?? std.u64.MAX,
+            "--timeout" => req.timeout = std.num.min(ms, std.num.parse_u64(value) ?? 0),
+            "--find" => find = value.clone(),
+            "--section" => section = value.clone(),
+            "-q" | "--query" => query = value.clone(),
+            _ => { return error_text(2, FETCH_USAGE) },
+        }
+    }
+    if req.timeout == 0 || limit == std.u64.MAX || req.url == "" { return error_text(2, FETCH_USAGE) }
+    let res = Workspace.web(req)
+    if req.output != "" { Workspace.reset(); return res }
+    if res.exit_code != 0 { return res }
+    let data = move res.stdout
+    if !raw && data.trim().starts_with("<") { data = html_text(data, links) }
+    if find != "" || section != "" || query != "" {
+        data = filter_page(data, Filters { section: move section, find: move find, query: move query }) catch { Unsupported {} => { return error_text(2, "fetch: invalid filter") } }
+    }
+    if range != "" {
+        data = select_lines(data, range) catch { Unsupported {} => { return error_text(2, "fetch: invalid line range") } }
+    }
+    if limit > 0 { data = cap_chars(data, limit) }
+    if data != "" && !data.ends_with("\n") { data.push("\n") }
+    ok_text(move data)
+}
+
+test "distill readable headings, exclude script payloads and retain code" {
+    let text = html_text("<nav>Home</nav><main><h1>Guide</h1><p>Hello &amp; welcome</p><script>secret</script></main>", false)
+    assert text == "# Guide\n\nHello & welcome\n"
+    assert select_lines(text, "2-3")?.starts_with("\nHello")
+}

@@ -22,8 +22,9 @@ try {
     if (!$bootstrap.Contains('-Wl,/NODEFAULTLIB:libcmt') -or !$bootstrap.Contains('-lmsvcrt')) {
         throw 'Unrecognized Blood linker settings. Check the static CRT flags.'
     }
+    # The 0.0.22 IR bootstrap omits package-specific Windows import libraries.
     $bootstrap = $bootstrap.Replace('-fms-runtime-lib=dll', '-fms-runtime-lib=static').
-        Replace('/NODEFAULTLIB:libcmt', '/NODEFAULTLIB:msvcrt').
+        Replace('-Wl,/NODEFAULTLIB:libcmt', '-Wl,/NODEFAULTLIB:msvcrt,/DEFAULTLIB:winhttp.lib').
         Replace('-lmsvcrt', '-llibcmt').Replace('-lucrt', '-llibucrt').Replace('-lvcruntime', '-llibvcruntime')
     Set-Content -LiteralPath bootstrap-static.ps1 -Value $bootstrap -Encoding utf8NoBOM
     $manifest = (Get-Content -LiteralPath MANIFEST.txt -Raw).Replace('-fms-runtime-lib=dll','-fms-runtime-lib=static')

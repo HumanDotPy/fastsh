@@ -1,0 +1,166 @@
+namespace fastsh_blood
+
+priv fn url_query(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if identifier(c) || decimal(c) || c == 45 || c == 46 || c == 126 { out.push(s[i..i+1]) }
+        else {
+            let hi = (c >> 4).to_u64()
+            let lo = (c & 15).to_u64()
+            out.push("%${hex[hi..hi+1]}${hex[lo..lo+1]}")
+        }
+    }
+    out
+}
+
+priv struct WebSearch {
+    query: str = ""
+    limit: u64 = 8
+    fetch: u64 = 0
+    chars: u64 = 4000
+    timeout: u64 = 30000
+    fresh: bool = false
+}
+
+priv fn search_provider(env: std.sys.EnvMap, opts: WebSearch) -> Option<WebRequest> {
+    let req = WebRequest { url: "", strict: true, timeout: opts.timeout, fresh: opts.fresh }
+    let q = std.json.encode(opts.query)
+    let limit = opts.limit
+    let json = "Content-Type: application/json\r\nAccept: application/json\r\n"
+    for name in ["BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY", "SEARXNG_URL", "KEENABLE_API_KEY", "KEENABLE_KEYLESS"] {
+        let .Some(value) = env.get(name) else { continue }
+        let key = value.trim()
+        if key.is_empty() { continue }
+        if key.contains("\r") || key.contains("\n") || key.contains("\u{0}") { return .None }
+        match name {
+            "BRAVE_API_KEY" => {
+                req.url = "https://api.search.brave.com/res/v1/web/search?q=${url_query(opts.query)}&count=$limit"
+                req.headers = "X-Subscription-Token: $key\r\nAccept: application/json\r\n"
+            },
+            "TAVILY_API_KEY" => {
+                req.url = "https://api.tavily.com/search"
+                req.headers = json.clone()
+                req.body = "{\"api_key\":${std.json.encode(key)},\"query\":$q,\"max_results\":$limit,\"search_depth\":\"basic\"}"
+            },
+            "EXA_API_KEY" => {
+                req.url = "https://api.exa.ai/search"
+                req.headers = "${json}x-api-key: $key\r\n"
+                req.body = "{\"query\":$q,\"numResults\":$limit,\"contents\":{\"highlights\":{\"numSentences\":2}}}"
+            },
+            "SEARXNG_URL" => {
+                let end = key.len()
+                while end > 0 && key.byte(end-1) == 47 { end -= 1 }
+                req.url = "${key[0..end]}/search?q=${url_query(opts.query)}&format=json"
+                req.strict = false
+                req.headers = "Accept: application/json\r\n"
+            },
+            _ => {
+                if name == "KEENABLE_KEYLESS" {
+                    if key != "1" && std.text.lower(key) != "true" { return .None }
+                    req.url = "https://api.keenable.ai/v1/search/public"
+                    req.headers = "${json}X-Keenable-Title: fastsh\r\n"
+                } else {
+                    req.url = "https://api.keenable.ai/v1/search"
+                    req.headers = "${json}X-API-Key: $key\r\n"
+                }
+                req.body = "{\"query\":$q,\"max_results\":$limit}"
+            },
+        }
+        return .Some(move req)
+    }
+    .None
+}
+
+priv struct Hit {
+    url: str
+    title: str
+    snippet: str
+}
+
+priv fn parse_hits(data: str, limit: u64) -> Vec<Hit> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    let info = if root.opt_field("web")? is .Some(web) { web } else { root }
+    let hits: Vec<Hit> = []
+    let .Some(list) = info.opt_field("results")? else { return hits }
+    let seen: Map<str, bool> = Map.new()
+    while hits.len() < limit {
+        let .Some(item) = list.next_elem()? else { break }
+        let url = item.str_or("url", "")?.trim()
+        if url == "" || seen.contains(url) || url.contains("\n") || url.contains("\r") { continue }
+        seen.insert(url.clone(), true)
+        let title = compact_spaces(item.str_or("title", url)?)
+        let text = item.str_or("description", item.str_or("snippet", item.str_or("content", item.str_or("text", "")?)?)?)?
+        if item.opt_field("highlights")? is .Some(array) {
+            let highlights = array
+            text = ""
+            loop {
+                let .Some(part) = highlights.next_elem()? else { break }
+                text.push(part.as_str()?)
+                text.push(" ")
+            }
+        }
+        hits.push(Hit { url: move url, title: move title, snippet: compact_spaces(text) })
+    }
+    hits
+}
+
+priv fn websearch_command(env: std.sys.EnvMap, a: Vec<str>, ms: u64) -> JobResult needs { Workspace } {
+    let opts = WebSearch { timeout: ms }
+    let i: u64 = 1
+    while i < a.len() {
+        let opt = a[i]
+        i += 1
+        if opt == "--fresh" { opts.fresh = true; continue }
+        if !opt.starts_with("-") {
+            if opts.query != "" { opts.query.push(" ") }
+            opts.query.push(opt)
+            continue
+        }
+        if i >= a.len() { return error_text(2, WEBSEARCH_USAGE) }
+        let n = std.num.parse_u64(a[i]) ?? std.u64.MAX
+        if n == std.u64.MAX { return error_text(2, WEBSEARCH_USAGE) }
+        i += 1
+        match opt {
+            "-n" | "--limit" => opts.limit = std.num.clamp(n, 1, 50),
+            "--fetch" => opts.fetch = n,
+            "--max-chars" => opts.chars = n,
+            "--timeout" => opts.timeout = std.num.min(n, ms),
+            _ => { return error_text(2, WEBSEARCH_USAGE) },
+        }
+    }
+    if opts.query == "" || opts.timeout == 0 { return error_text(2, WEBSEARCH_USAGE) }
+    let .Some(req) = search_provider(env, opts) else {
+        return error_text(1, "websearch: no search provider configured — set BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, SEARXNG_URL, or KEENABLE_API_KEY")
+    }
+    let reply = Workspace.web(req)
+    if reply.exit_code != 0 { return reply }
+    if reply.stdout.len() > 2097152 { return error_text(1, "websearch: response exceeded 2MB cap") }
+    let hits = parse_hits(reply.stdout, opts.limit) catch { std.json.Bad { .. } => { return error_text(1, "websearch: invalid response") } }
+    if hits.is_empty() { return ok_text("No results for '${opts.query}'\n") }
+    let out = "[untrusted web results]\n"
+    let success = opts.fetch == 0
+    for j in 0..hits.len() {
+        let hit = hits[j]
+        if opts.fetch == 0 { out.push("${j+1}. ${hit.title} | ${hit.url} | ${hit.snippet}\n"); continue }
+        if j >= opts.fetch { break }
+        out.push("## [${j+1}] ${hit.title}\nURL: ${hit.url}\n")
+        let page = Workspace.web(WebRequest { url: hit.url.clone(), strict: true, timeout: opts.timeout, fresh: opts.fresh })
+        if page.exit_code != 0 { out.push("[skipped: ${page.stderr.trim()}]\n") }
+        else {
+            success = true
+            let body = if page.stdout.trim().starts_with("<") { html_text(page.stdout, false) } else { page.stdout.clone() }
+            out.push(cap_chars(body, opts.chars))
+            out.push("\n")
+        }
+        if hit.snippet != "" { success = true; out.push("Snippet: ${hit.snippet}\n") }
+    }
+    JobResult { stdout: move out, exit_code: if success { 0 } else { 1 } }
+}
+
+test "web search normalizes snippets and suppresses duplicate URLs" {
+    let items = parse_hits("{\"web\":{\"results\":[{\"url\":\"https://a\",\"description\":\"x   y\"},{\"url\":\"https://a\"}]}}", 3)?
+    assert items.len() == 1 && items[0].snippet == "x y"
+    assert url_query("a b+β") == "a%20b%2B%CE%B2"
+}

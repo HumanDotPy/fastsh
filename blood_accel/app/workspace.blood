@@ -55,7 +55,15 @@ priv fn save_file(mut store: FileStore, path: str, stat: std.sys.Stat, text: str
     store.slots.push(Snapshot { path: path.clone(), stat: stat, text: text.clone(), used: store.tick })
 }
 
+priv struct WebPage {
+    url: str
+    strict: bool
+    text: str
+    loaded: u64
+}
+
 priv shareable service Workspace {
+    fn web(req: WebRequest) -> JobResult
     fn watch(dir: str) -> u64
     fn release(handle: u64)
     fn tree(key: str, stamp: std.sys.Stat) -> Option<JobResult>
@@ -68,6 +76,10 @@ priv shareable service Workspace {
     fn stats() -> str
 }
 
+priv fn drop_pages(move pages: std.sync.Mutex<Vec<WebPage>>) {
+    let _ = std.sync.Mutex.into_inner(move pages)
+}
+
 priv fn drop_store(move files: std.sync.Mutex<FileStore>) needs { Change } {
     let store = std.sync.Mutex.into_inner(move files)
     while !store.trees.is_empty() { discard_tree(mut store.trees, 0) }
@@ -77,11 +89,64 @@ priv fn drop_ledger(move ledger: std.sync.Mutex<Ledger>) {
     let _ = std.sync.Mutex.into_inner(move ledger)
 }
 
-priv layer CachedFiles(move enabled: bool, move fence: str): Workspace needs { std.sys.Fs, Change } {
+priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Workspace needs { std.sys.Fs, Change, std.sys.Clock, std.sys.Dns, WinHttp } {
     let files: std.sync.Mutex<FileStore> = std.sync.Mutex.new(FileStore {})
     let ledger: std.sync.Mutex<Ledger> = std.sync.Mutex.new(Ledger {})
+    let pages: std.sync.Mutex<Vec<WebPage>> = std.sync.Mutex.new([])
+    defer drop_pages(move pages)
     defer drop_store(move files)
     defer drop_ledger(move ledger)
+
+    fn web(req: WebRequest) -> JobResult {
+        let cacheable = enabled && req.output == "" && req.body == "" && req.headers == ""
+        let now = std.sys.Clock.now()
+        if cacheable && !req.fresh {
+            let hit: Option<str> = pages.with { mut store =>
+                let found: Option<str> = .None
+                for page in store {
+                    if page.url == req.url && page.strict == req.strict && now >= page.loaded && now-page.loaded < 3600000000000 {
+                        found = .Some(page.text.clone())
+                        break
+                    }
+                }
+                found
+            }
+            if hit is .Some(data) { return ok_text(move data) }
+        }
+        let url = req.url.clone()
+        let strict = req.strict
+        for attempt in 0..6 {
+            let .Some(addr) = web_address(url) else { return error_text(1, "fetch: invalid or blocked URL") }
+            let .Some(ip) = pin_address(addr.host, strict, cidrs) else { return error_text(1, "fetch: blocked address or DNS failure") }
+            let result = web_send(req, addr, ip)
+            if result.exit_code != 3 {
+                if result.exit_code == 0 && cacheable && result.stdout.len() <= 1048576 {
+                    pages.with { mut store =>
+                        let index = store.len()
+                        for k in 0..store.len() {
+                            if store[k].url == req.url && store[k].strict == req.strict { index = k; break }
+                        }
+                        if index < store.len() { let _ = store.swap_remove(index) ?? WebPage { url: "", text: "", strict: true, loaded: 0 } }
+                        if store.len() == 16 {
+                            let oldest: u64 = 0
+                            for k in 1..store.len() { if store[k].loaded < store[oldest].loaded { oldest = k } }
+                            let _ = store.swap_remove(oldest) ?? WebPage { url: "", text: "", strict: true, loaded: 0 }
+                        }
+                        store.push(WebPage { url: req.url.clone(), strict: req.strict, loaded: now, text: result.stdout.clone() })
+                    }
+                }
+                return move result
+            }
+            if req.headers != "" || req.body != "" || result.stdout == "" || result.stdout.starts_with("//") {
+                return error_text(1, "fetch: redirect refused")
+            }
+            url = if result.stdout.starts_with("/") { "${addr.origin}${result.stdout}" } else { result.stdout.clone() }
+            let .Some(next) = web_address(url) else { return error_text(1, "fetch: invalid redirect") }
+            if addr.secure && !next.secure { return error_text(1, "fetch: HTTPS downgrade refused") }
+            if next.origin != addr.origin { strict = true }
+        }
+        error_text(1, "fetch: too many redirects")
+    }
 
     fn register(path: str) -> u64 {
         ledger.with { mut ring =>

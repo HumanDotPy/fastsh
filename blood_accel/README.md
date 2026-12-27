@@ -25,6 +25,12 @@ The [application](app/) implements CLI dispatch, stdio MCP, job dependencies, se
 
 The interpreter for arithmetic, variables, functions and loops has no file or process capabilities. Unsupported scripts can fall back without having applied external side effects. File operations and command pipelines use a separate command planner. Capped MCP output includes a preview and, when space permits outside fenced mode, a temporary file with a read handle. The last 64 handles are available to `cat`, `slice` and search in the same process.
 
+### Web requests
+
+`fetch` uses WinHTTP, validates resolved addresses and checks redirects individually. The cache holds up to 16 responses of at most 1 MiB each for an hour in the current process. Use `--fresh` to refresh a page or `-o` for binary downloads. Requests use direct connections. Environments requiring a proxy should keep using the production host. The standalone build lacks WinINET proxy detection, disk persistence, ETag revalidation and full document ranking.
+
+`websearch` reads provider settings from the environment. The integration test uses a local SearXNG fixture and checks that linked pages cannot trigger loopback requests. Live keyed search providers are unverified.
+
 ### Compatibility limits
 
 Use a separate executable path while evaluating this branch. The Rust source remains the reference implementation and test harness. The command comparison covers representative invocations, including help for the two web commands. It does not establish flag coverage. Complex shell scripts can pass the CLI parity suite via Git Bash. The native parser, text tools, encoding handling, root restrictions, session concurrency, long-call handover, output spills, installer hooks and rules, web commands, dashboard, metrics and updater still need work. Avoid replacing an existing installation with this build.

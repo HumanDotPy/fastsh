@@ -158,6 +158,7 @@ priv fn local_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms
         "cat" | "compact" | "head" | "tail" | "sort" | "uniq" | "slice" | "nl" | "cut" | "tr"
         | "sed" | "awk" | "fold" | "outline" | "iconv" | "jq" => { return line_tools(a, cwd, stdin) },
         "fetch" if opt == "--help" || opt == "-h" => out.push(FETCH_USAGE),
+        "fetch" => { return .Some(fetch_command(a, cwd, ms)) },
         "websearch" if opt == "--help" || opt == "-h" => out.push(WEBSEARCH_USAGE),
         "git" => {
             let cmd = std.sys.argv_command(a)
@@ -166,6 +167,7 @@ priv fn local_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms
             std.sys.timeout(mut cmd, std.num.min(ms, 86400000) * 1000000)
             return .Some(child(cmd))
         },
+        "websearch" => { return .Some(websearch_command(env, a, ms)) },
         _ => { return simple_file(a, cwd, stdin)? },
     }
     .Some(ok_text(move out))
@@ -188,7 +190,7 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
         if root != "" && !stage_allowed(stage, cwd, root) { return .Some(error_text(1, "fastsh: denied by root fence")) }
         let name = stage.argv[0]
         // No fallback after a stage with side effects.
-        if stages.len() > 1 && (name == "git" || name == "mktemp" || name == "tee" || name == "mkdir" || name == "touch"
+        if stages.len() > 1 && (name == "git" || (name == "fetch" && (stage.argv.contains("-o") || stage.argv.contains("--output"))) || name == "mktemp" || name == "tee" || name == "mkdir" || name == "touch"
             || name == "cp" || name == "mv" || name == "rm" || name == "sleep") { return .None }
         if stage.input != "" { let .Some(data) = Workspace.read(full_path(cwd, stage.input)) else { return .None }; result.stdout = move data }
         let .Some(next) = local_command(env, stage.argv, cwd, result.stdout, ms)? else { return .None }

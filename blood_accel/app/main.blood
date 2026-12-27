@@ -113,7 +113,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Change } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Change, WinHttp } {
         let args = std.os.args()
         let fence = std.sys.Env.var("FASTSH_ROOT") ?? ""
         if arg_at(args, 0) == "mcp" && args.len() > 1 {
@@ -127,7 +127,7 @@ pub fn main() -> u8 {
             if resolved.is_empty() || st.kind != .Dir { return 2 }
             fence = canonical_path(resolved)
         }
-        provide { CachedFiles(std.sys.Env.var("FASTSH_NO_CACHE").is_none(), move fence) } {
+        provide { CachedFiles(std.sys.Env.var("FASTSH_NO_CACHE").is_none(), move fence, std.sys.Env.var("FASTSH_SSRF_ALLOW_CIDRS") ?? "") } {
             cli(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("fastsh: I/O error"); 1 } }
         }
     }

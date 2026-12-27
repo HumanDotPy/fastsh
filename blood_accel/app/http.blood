@@ -1,0 +1,234 @@
+namespace fastsh_blood
+
+// Use a fresh WinHTTP session per origin. Never let WinHTTP follow
+// redirects, send Windows credentials or reuse a connection for another IP.
+priv shareable extern service WinHttp {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn request(conn: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn option(req: u64, key: u32, @ptr data: [u16], size: u32) -> i32 = "WinHttpSetOption"
+    fn timeouts(req: u64, resolve: i32, connect: i32, send: i32, recv: i32) -> i32 = "WinHttpSetTimeouts"
+    fn send(req: u64, @ptr headers: [u16], n: u32, @ptr body: [u8], len: u32, total: u32, ctx: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(req: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query(req: u64, kind: u32, name: u64, @ptr mut buf: [u16], mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(req: u64, @ptr mut buf: [u8], len: u32, mut count: u32) -> i32 = "WinHttpReadData"
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+priv struct WebRequest {
+    url: str
+    headers: str = ""
+    body: str = ""
+    output: str = ""
+    strict: bool = false
+    fresh: bool = false
+    timeout: u64 = 30000
+}
+
+priv struct WebAddress {
+    host: str
+    port: u16
+    secure: bool
+    path: str
+    origin: str
+}
+
+priv fn web_address(url: str) -> Option<WebAddress> {
+    if url.len() > 16384 || url.contains("\\") { return .None }
+    for i in 0..url.len() { if url.byte(i) <= 32 || url.byte(i) == 127 { return .None } }
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return .None }
+    let start: u64 = if secure { 8 } else { 7 }
+    let end = url.find("#") ?? url.len()
+    let slash = std.num.min(url.find_from("/", start) ?? end, url.find_from("?", start) ?? end)
+    if slash > end || slash <= start { return .None }
+    let authority = std.text.lower(url[start..slash])
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? authority.len()
+        if close == authority.len() { return .None }
+        let v6: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse(authority[1..close])
+        let .Some(addr) = v6 else { return .None }
+        let port: u64 = if secure { 443 } else { 80 }
+        if close+1 < authority.len() {
+            if authority.byte(close+1) != 58 { return .None }
+            port = std.num.parse_u64(authority[close+2..authority.len()]) ?? 0
+        }
+        if port == 0 || port > 65535 { return .None }
+        let suffix = url[slash..end].clone()
+        let path = if suffix.starts_with("/") { suffix.clone() } else { "/$suffix" }
+        return .Some(WebAddress { host: addr.text(), port: port.to_u16(), path: move path, secure: secure, origin: url[0..slash].clone() })
+    }
+    let parts = authority.split(":")
+    let host = parts[0]
+    if parts.len() > 2 || host.is_empty() || host.len() > 253 || host.ends_with(".") || host.starts_with(".")
+        || host.contains("..") || host.ends_with(".local") || host.ends_with(".internal")
+        || host == "metadata" || host.starts_with("metadata.") { return .None }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !decimal(c) && !(c >= 97 && c <= 122) && c != 45 && c != 46 { return .None }
+    }
+    let port: u64 = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else if secure { 443 } else { 80 }
+    if port == 0 || port > 65535 { return .None }
+    let suffix = url[slash..end].clone()
+    let path = if suffix.starts_with("/") { suffix.clone() } else { "/$suffix" }
+    .Some(WebAddress { host: host.clone(), port: port.to_u16(), path: move path, secure: secure, origin: url[0..slash].clone() })
+}
+
+priv fn permit_ipv4(ip: std.sys.Ipv4Addr, strict: bool) -> bool {
+    let b = ip.octets()
+    if b[0] == 127 { return !strict }
+    !(b[0] == 0 || b[0] == 10 || b[0] >= 224
+      || (b[0] == 100 && (b[1] & 192) == 64)
+      || (b[0] == 169 && b[1] == 254)
+      || (b[0] == 172 && (b[1] & 240) == 16)
+      || (b[0] == 192 && (b[1] == 168 || (b[1] == 0 && (b[2] == 0 || b[2] == 2)) || (b[1] == 88 && b[2] == 99)))
+      || (b[0] == 198 && ((b[1] & 254) == 18 || (b[1] == 51 && b[2] == 100)))
+      || (b[0] == 203 && b[1] == 0 && b[2] == 113))
+}
+
+priv fn permit_ipv6(ip: std.sys.Ipv6Addr, strict: bool) -> bool {
+    if ip == std.sys.Ipv6Addr.LOCALHOST { return !strict }
+    let b = ip.octets()
+    // Only globally routable unicast. Exclude transition, documentation
+    // and benchmarking ranges even within 2000::/3.
+    if (b[0] & 224) != 32 { return false }
+    if b[0] == 63 && b[1] == 255 && b[2] < 16 { return false }
+    if b[0] != 32 { return true }
+    if b[1] == 2 { return false }
+    if b[1] != 1 { return true }
+    let segment = b[2].to_u32()*256+b[3].to_u32()
+    !(segment == 0 || segment == 2 || (segment >= 16 && segment < 48) || segment == 3512)
+}
+
+priv fn cidr_match(ip: [u8], network: [u8], bits: u64) -> bool {
+    if network.len != ip.len || bits > ip.len*8 { return false }
+    for i in 0..bits/8 { if ip[i] != network[i] { return false } }
+    let tail = bits%8
+    if tail == 0 { return true }
+    (ip[bits/8] >> (8-tail).to_u8()) == (network[bits/8] >> (8-tail).to_u8())
+}
+
+priv fn permitted_exception(address: str, cidrs: str) -> bool {
+    if cidrs.is_empty() { return false }
+    for rule in cidrs.replace(";", ",").split(",") {
+        let parts = rule.trim().split("/")
+        if parts.len() > 2 { continue }
+        let net = parts[0].trim()
+        let ipv6 = address.contains(":")
+        let width: u64 = if ipv6 { 128 } else { 32 }
+        let bits = if parts.len() == 1 { width } else { std.num.parse_u64(parts[1].trim()) ?? 129 }
+        if bits > width { continue }
+        if bits != width && (address == "169.254.169.254" || address == "169.254.170.2" || address == "fd00:ec2::254") { continue }
+        if ipv6 {
+            let ip = std.sys.Ipv6Addr.parse(address) catch { std.Malformed { .. } => { continue } }
+            let prefix = std.sys.Ipv6Addr.parse(net) catch { std.Malformed { .. } => { continue } }
+            if cidr_match(ip.octets(), prefix.octets(), bits) { return true }
+        } else {
+            let ip = std.sys.Ipv4Addr.parse(address) catch { std.Malformed { .. } => { continue } }
+            let prefix = std.sys.Ipv4Addr.parse(net) catch { std.Malformed { .. } => { continue } }
+            if cidr_match(ip.octets(), prefix.octets(), bits) { return true }
+        }
+    }
+    false
+}
+
+priv fn pin_address(host: str, strict: bool, cidrs: str) -> Option<str> needs { std.sys.Dns } {
+    if strict && (host == "localhost" || host.ends_with(".localhost")) { return .None }
+    let addresses: Option<Vec<str>> = try std.sys.Dns.resolve(host)
+    let .Some(ips) = addresses else { return .None }
+    let selected: str = ""
+    for value in ips {
+        if value.contains(":") {
+            let ip: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse(value)
+            let .Some(v6) = ip else { return .None }
+            if !permit_ipv6(v6, strict) && !permitted_exception(v6.text(), cidrs) { return .None }
+            if selected == "" { selected = v6.text() }
+            continue
+        }
+        let ip: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(value)
+        let .Some(v4) = ip else { return .None }
+        if !permit_ipv4(v4, strict) && !permitted_exception(v4.text(), cidrs) { return .None }
+        if selected == "" || selected.contains(":") { selected = v4.text() }
+    }
+    if selected == "" { return .None }
+    .Some(move selected)
+}
+
+priv fn header_value(handle: u64, kind: u32) -> str needs { WinHttp } {
+    let buf = [0u16; 8192]
+    let size: u32 = 16384
+    if WinHttp.query(handle, kind, 0, mut buf[0..8192], mut size, 0) == 0 || size > 16384 { return "" }
+    std.sys.utf16_slice_to_utf8(buf[0..size.to_u64()/2]) ?? ""
+}
+
+priv fn web_send(req: WebRequest, addr: WebAddress, ip: str) -> JobResult needs { WinHttp, std.sys.Clock, std.sys.Fs } {
+    let t = std.num.clamp(req.timeout, 1, 120000).to_i32()
+    let start = std.sys.Clock.now()
+    let agent = std.sys.utf8_to_utf16_nul("fastsh/3.2.0")
+    let session = WinHttp.open(agent.view_of(), 1, 0, 0, 0)
+    if session == 0 { return error_text(1, "fetch: cannot initialize WinHTTP") }
+    defer { WinHttp.close(session) }
+    if WinHttp.timeouts(session, t, t, t, t) == 0 { return error_text(1, "fetch: timeout configuration failed") }
+    let host = std.sys.utf8_to_utf16_nul(if addr.host.contains(":") { "[${addr.host}]" } else { addr.host.clone() })
+    let conn = WinHttp.connect(session, host.view_of(), addr.port, 0)
+    if conn == 0 { return error_text(1, "fetch: cannot connect") }
+    defer { WinHttp.close(conn) }
+    let verb = std.sys.utf8_to_utf16_nul(if req.body == "" { "GET" } else { "POST" })
+    let path = std.sys.utf8_to_utf16_nul(addr.path)
+    let handle = WinHttp.request(conn, verb.view_of(), path.view_of(), 0, 0, 0, if addr.secure { 8388608 } else { 0 })
+    if handle == 0 { return error_text(1, "fetch: invalid request") }
+    defer { WinHttp.close(handle) }
+    // WINHTTP_OPTION_DISABLE_FEATURE and WINHTTP_OPTION_RESOLUTION_HOSTNAME.
+    let flags = [7u16, 0u16]
+    let pinned = std.sys.utf8_to_utf16_nul(ip)
+    if WinHttp.option(handle, 63, flags[0..2], 4) == 0 ||
+        WinHttp.option(handle, 165, pinned.view_of(), (pinned.len()*2).to_u32()) == 0 {
+        return error_text(1, "fetch: cannot enforce network policy")
+    }
+    let headers = std.sys.utf8_to_utf16_nul(req.headers)
+    let size = req.body.len().to_u32()
+    if WinHttp.send(handle, headers.view_of(), (headers.len()-1).to_u32(), req.body, size, size, 0) == 0
+        || WinHttp.receive(handle, 0) == 0 { return error_text(1, "fetch: request failed") }
+    let code = header_value(handle, 19)
+    if code.starts_with("3") { return JobResult { exit_code: 3, stdout: header_value(handle, 33) } }
+    if !code.starts_with("2") { return error_text(1, "fetch: HTTP $code") }
+    let mime = std.text.lower(header_value(handle, 1).split(";")[0].trim())
+    if mime == "" { mime = "application/octet-stream" }
+    if req.output == "" && !mime.starts_with("text/") && !mime.contains("json") && !mime.contains("xml")
+        && !mime.contains("javascript") && !mime.contains("yaml") && !mime.contains("markdown") {
+        let length = header_value(handle, 5)
+        let label = if length == "" { "unknown size" } else { "${length}B" }
+        return ok_text("[binary: $mime, $label — pass -o <path> to save]\n")
+    }
+    let bytes = std.bytes.Bytes.new()
+    let buf = [0u8; 32768]
+    loop {
+        if std.sys.Clock.now()-start > t.to_u64()*1000000 { return JobResult { exit_code: 124, timed_out: true } }
+        let count: u32 = 0
+        if WinHttp.read(handle, mut buf[0..32768], 32768, mut count) == 0 { return error_text(1, "fetch: read failed") }
+        if count == 0 { break }
+        if bytes.len()+count.to_u64() > 16777216 { return error_text(1, "fetch: response too large") }
+        bytes.push_bytes(buf[0..count.to_u64()])
+    }
+    if req.output != "" {
+        std.sys.Fs.write_atomic(req.output, bytes.view_of()) catch { std.sys.IoError { .. } => {
+            return error_text(1, "fetch: output write failed")
+        } }
+        return ok_text("[saved: $mime, ${bytes.len()}B -> ${req.output}]\n")
+    }
+    ok_text(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+test "fetch validates authority and excludes private addresses" {
+    assert web_address("http://a@localhost/").is_none()
+    assert web_address("file:///x").is_none()
+    assert web_address("http://[::1]:9001/test").is_some()
+    assert !permit_ipv6(std.sys.Ipv6Addr.parse("::ffff:127.0.0.1")?, false)
+    assert !permitted_exception("169.254.169.254", "169.254.0.0/16")
+    assert permitted_exception("10.0.0.127", "10.0.0.0/25")
+    assert !permitted_exception("10.0.0.128", "10.0.0.0/25")
+    assert permitted_exception("fd00::2", "fd00::/64")
+    assert !permit_ipv4(std.sys.Ipv4Addr.parse("169.254.169.254")?, false)
+    assert !permit_ipv4(std.sys.Ipv4Addr.LOCALHOST, true)
+    assert permit_ipv4(std.sys.Ipv4Addr.LOCALHOST, false)
+}

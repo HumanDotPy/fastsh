@@ -1,5 +1,25 @@
 # Fastsh on Windows with Blood
 
+## Standalone Blood executable
+
+The following Windows x64 measurements compare the standalone implementation at `fe4680a` with the Rust 3.2.0 reference. They predate the new HTTP client. Each value is a median in milliseconds. The harness checked the output for every trial, with 60 samples per warm MCP workload and 11 per fresh CLI workload. A warm server can reuse cached results. These measurements do not establish shell compatibility.
+
+| Workload | Rust warm | Blood warm | Rust fresh | Blood fresh |
+| --- | ---: | ---: | ---: | ---: |
+| Dispatch | 0.516 | 0.207 | 17.897 | 9.081 |
+| Head | 0.964 | 0.307 | 18.140 | 9.585 |
+| Tail | 0.958 | 0.322 | 18.526 | 9.782 |
+| File search | 5.332 | 0.358 | 23.619 | 10.025 |
+| Tree search | 2.720 | 0.274 | 33.703 | 23.631 |
+| File hash | 0.885 | 0.459 | 18.399 | 9.546 |
+| Git HEAD | 0.712 | 0.267 | 66.198 | 10.651 |
+
+On the same machine, warm `wc -lwmcL` on 4 MiB took 2.567 ms for ASCII, 2.733 ms for mixed UTF-8 and 2.698 ms for binary data. The corresponding Rust medians were 11.952, 13.752 and 31.343 ms. The tree and HEAD results use directory change notifications. The first call pays the scan and watch setup costs. The tests cover file edits, renames and two updates to the same Git ref.
+
+Run `python scripts/bench-windows.py --baseline target/base.exe --exe target/blood/fastsh.exe` with a reference executable at the supplied path. Repeat with `--wc --csv target/wc.csv` to measure the counting paths separately.
+
+## Rust host with the accelerator DLL
+
 What happens when a coding agent asks for the same Git information twice? On SpaceRTS, the first `git status --porcelain=v1 -b` in the default configuration took about 12 ms. A repeat took **0.74 ms**. With Git result caching disabled, a warm query still took just **11.50 ms**, down from **50.39 ms** with Blood disabled.
 
 ## Why Blood fit

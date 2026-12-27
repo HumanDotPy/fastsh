@@ -1,5 +1,7 @@
 """Black-box tests for the Blood executable. All writes use a disposable home."""
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -153,6 +155,65 @@ def check(home: Path) -> None:
     assert len(output(batch).encode()) <= 1500
     assert "12: line011" in output(batch) and "13: line012" in output(batch)
     assert len(json.dumps(output(quoted), ensure_ascii=False).encode()) - 2 <= 9200
+    requests: list[str] = []
+
+    class Pages(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            requests.append(self.path)
+            mime = "text/plain"
+            body = b"# First\none\ntwo\n# Second\nthree\n"
+            if self.path in ("/redirect", "/cross"):
+                self.send_response(302)
+                location = "/doc" if self.path == "/redirect" else base.replace("127.0.0.1", "localhost") + "/private"
+                self.send_header("Location", location)
+                self.end_headers()
+                return
+            if self.path.startswith("/search?"):
+                mime = "application/json"
+                hit = {"title": "Example", "url": base + "/private", "content": "text  snippet"}
+                body = json.dumps({"results": [hit, hit]}).encode()
+            elif self.path == "/html":
+                mime = "text/html"
+                body = b"<main><h1>Title</h1><p>Body</p><script>hidden</script></main>"
+            elif self.path == "/binary":
+                mime = "application/octet-stream"
+                body = bytes(range(256))
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Pages) as http:
+        base = f"http://127.0.0.1:{http.server_port}"
+        worker = Thread(target=http.serve_forever, daemon=True)
+        worker.start()
+        env.update(SEARXNG_URL=base, FASTSH_NATIVE_ONLY="1")
+        try:
+            calls = [("run", dict(cmd=cmd)) for cmd in [
+                f"fetch {base}/doc", f"fetch {base}/doc --lines 2-3",
+                f"fetch {base}/doc --section First", f"fetch {base}/doc --find 'tw.'",
+                f"fetch {base}/doc --fresh", f"fetch {base}/html",
+                f"fetch {base}/binary -o saved.bin", f"fetch {base}/redirect",
+                f"fetch {base}/cross", "fetch http://metadata.internal/",
+                "websearch 'two words'", "websearch query --fetch 1"]]
+            web = rpc(calls=calls)
+            assert [i for i, r in enumerate(web) if r["isError"]] == [8, 9], web
+            assert output(web[1]).startswith("one\ntwo\n")
+            assert "Second" not in output(web[2]) and "two" in output(web[3])
+            assert output(web[5]).startswith("# Title\n\nBody") and "hidden" not in output(web[5])
+            assert (home / "saved.bin").read_bytes() == bytes(range(256))
+            assert requests.count("/doc") == 3 and "/private" not in requests, requests
+            assert "/search?q=two%20words&format=json" in requests
+            assert output(web[10]).count("text snippet") == 1
+            assert "[skipped:" in output(web[11])
+        finally:
+            del env["SEARXNG_URL"], env["FASTSH_NATIVE_ONLY"]
+            http.shutdown()
+            worker.join()
     assert cli("run", "--stdin", "rg -in -m 1 '^ab[0-9]+'", data="zz\nAB123\nab4\n") == "2:AB123\n"
 
     root, other = home / "work", home / "work2"
