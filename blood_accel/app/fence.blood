@@ -1,0 +1,52 @@
+namespace fastsh_blood
+
+// Compare whole components, never string prefixes such as work/work2.
+// Decline unusual Win32 path forms and reparse points in fenced mode.
+priv fn canonical_path(p: str) -> str {
+    let s = p.replace("\\", "/")
+    let end = s.len()
+    while end > 0 && s.byte(end-1) == 47 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn inside(root: str, p: str) -> bool {
+    let s = canonical_path(p)
+    s == root || s.starts_with("$root/")
+}
+
+priv fn file_allowed(root: str, cwd: str, raw: str) -> bool needs { std.sys.Fs } {
+    if raw.is_empty() { return false }
+    let name = raw.replace("\\", "/")
+    if name.starts_with("//") || name.contains("\u{0}") { return false }
+    let path = full_path(cwd, name).replace("\\", "/")
+    if !inside(root, path) || path.len() < root.len() { return false }
+    let current = root.clone()
+    for part in path[root.len()..path.len()].clone().split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part.contains(":") || part.ends_with(".") || part.ends_with(" ") { return false }
+        let base = std.text.ascii_upper_str(part.split(".")[0])
+        if base == "CON" || base == "PRN" || base == "NUL" || base == "AUX" || base == "CONIN$" || base == "CONOUT$"
+            || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() <= 5) { return false }
+        current.push("/$part")
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(current)
+        if st is .Some(info) && info.kind == .Symlink { return false }
+    }
+    let resolved = std.sys.Fs.resolve(path) ?? ""
+    inside(root, resolved)
+}
+
+priv fn stage_allowed(stage: Stage, cwd: str, root: str) -> bool needs { std.sys.Fs } {
+    if stage.input != "" && !file_allowed(root, cwd, stage.input) { return false }
+    let a = stage.argv
+    match a[0] {
+        "echo" | "printf" | "seq" | "true" | "false" | ":" | "exit" | "pwd" | "sleep" | "date"
+        | "hostname" | "whoami" | "which" | "env" | "printenv" | "unset" | "tr" | "xargs" | "time" => { return true },
+        "git" | "fetch" | "websearch" | "mktemp" | "slice" => { return false },
+        _ => {},
+    }
+    if !builtin_name(a[0]) { return false }
+    for i in 1..a.len() {
+        if !file_allowed(root, cwd, a[i]) { return false }
+    }
+    true
+}

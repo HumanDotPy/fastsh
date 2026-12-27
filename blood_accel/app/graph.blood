@@ -1,0 +1,170 @@
+namespace fastsh_blood
+
+priv struct JobPlan {
+    items: Vec<Request> = []
+    ids: Map<str, u64> = Map.new()
+    error: str = ""
+}
+
+priv fn job_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !(c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return false }
+    }
+    true
+}
+
+priv fn dependencies(job: Request) -> Vec<str> {
+    let names = job.after.clone()
+    for dep in job.after_any { names.push(dep.clone()) }
+    names
+}
+
+// Validate even disconnected components before allowing the first job to run.
+priv fn validate_graph(plan: JobPlan) -> str {
+    let pending: Vec<u64> = []
+    let children: Vec<Vec<u64>> = []
+    let ready: Vec<u64> = []
+    for i in 0..plan.items.len() { children.push([]) }
+    for i in 0..plan.items.len() {
+        let deps = dependencies(plan.items[i])
+        for dep in deps {
+            let .Some(parent) = plan.ids.lookup(dep) else { return "unknown dependency id '$dep'" }
+            children[parent].push(i)
+        }
+        pending.push(deps.len())
+        if deps.is_empty() { ready.push(i) }
+    }
+    let at: u64 = 0
+    while at < ready.len() {
+        let node = ready[at]
+        at += 1
+        for j in children[node] {
+            pending[j] -= 1
+            if pending[j] == 0 { ready.push(j) }
+        }
+    }
+    if at < plan.items.len() { "dependency cycle detected" } else { "" }
+}
+
+priv fn parse_jobs(mut list: std.json.Cursor, cwd: str, timeout: u64) -> JobPlan fails { std.json.Bad } {
+    let plan = JobPlan {}
+    let seen: Set<str> = Set.new()
+    loop {
+        let .Some(obj) = list.next_elem()? else { break }
+        if obj.kind()? == .Str {
+            plan.items.push(Request { cmd: obj.as_str()?, cwd: cwd.clone(), timeout: timeout })
+            continue
+        }
+        let id = obj.str_or("id", "")?
+        if obj.opt_field("id")?.is_some() {
+            if !job_key(id) || !seen.insert(std.text.ascii_lower_str(id)) {
+                return JobPlan { error: "invalid or duplicate job id '$id'" }
+            }
+            plan.ids.insert(id.clone(), plan.items.len())
+        }
+        let after: Vec<str> = if obj.opt_field("after")? is .Some(v) { v.decode()? } else { [] }
+        let any: Vec<str> = if obj.opt_field("after_any")? is .Some(v) { v.decode()? } else { [] }
+        plan.items.push(Request { id: id, cmd: obj.field("cmd")?.as_str()?,
+            cwd: obj.str_or("cwd", cwd)?, timeout: obj.u64_or("timeout_ms", timeout)?,
+            after: move after, after_any: move any, reserve: obj.u64_or("reserve_output_bytes", 0)? })
+    }
+    let error = validate_graph(plan)
+    plan.error = move error
+    plan
+}
+
+priv fn skipped(reason: str) -> Finished {
+    Finished { result: JobResult { stdout: "skipped: $reason\n", exit_code: 1 }, external: false, skipped: true }
+}
+
+priv fn output_vars(mut item: Request, dep: str, text: str, mut files: Map<str, str>)
+    -> bool needs { std.sys.Fs, std.sys.Env } {
+    let cmd = std.text.ascii_upper_str(item.cmd)
+    let upper = std.text.ascii_upper_str(dep)
+    if !cmd.contains("OUT_$upper") && !cmd.contains("FILE_$upper") { return true }
+    let end = text.len()
+    while end > 0 && (text.byte(end-1) == 10 || text.byte(end-1) == 13) { end -= 1 }
+    let stop = std.num.min(end, text.find("\u{0}") ?? end)
+    let cut = text.floor_char_boundary(std.num.min(16384, stop))
+    item.bindings.push("OUT_$dep=${text[0..cut]}")
+    if cut < end { item.bindings.push("OUT_${dep}_TRUNCATED=1") }
+    if !files.contains(dep) {
+        let dir = std.sys.temp_dir()
+        let tmp = make_temp(dir, "fastsh-job-XXXXXXXXXXXX")
+        if tmp.exit_code != 0 { return false }
+        let path = full_path(dir, tmp.stdout.trim())
+        files.insert(dep.clone(), path.clone())
+        std.sys.write_text(path, text) catch { std.sys.IoError { .. } => { return false } }
+    }
+    item.bindings.push("FILE_$dep=${files.lookup(dep) ?? ""}")
+    true
+}
+
+priv fn run_graph(plan: JobPlan, width: u64, fail_fast: bool) -> Vec<Finished>
+    needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let size = plan.items.len()
+    let results = Vec.filled<Finished>(size, skipped("unstarted"))
+    let done = Vec.filled<bool>(size, false)
+    let files: Map<str, str> = Map.new()
+    let left = size
+    let failed = false
+    while left > 0 {
+        let wave: Vec<Request> = []
+        let order: Vec<u64> = []
+        let before = left
+        for i in 0..size {
+            if done[i] { continue }
+            let job = plan.items[i].clone()
+            let deps = dependencies(job)
+            let blocked = false
+            let reason: str = ""
+            for dep in deps {
+                let parent = plan.ids.lookup(dep) ?? size
+                if parent == size || !done[parent] { blocked = true; break }
+                if job.after.contains(dep) && results[parent].result.exit_code != 0 {
+                    reason = "dependency '$dep' failed"
+                }
+            }
+            if blocked { continue }
+            if fail_fast && failed && job.after_any.is_empty() { reason = "fail_fast" }
+            if reason == "" {
+                for dep in deps {
+                    let parent = plan.ids.lookup(dep) ?? size
+                    if Workspace.root() != "" || !output_vars(mut job, dep, results[parent].result.stdout, mut files) {
+                        reason = "cannot save dependency output"
+                    }
+                }
+            }
+            if reason != "" {
+                results[i] = skipped(reason)
+                done[i] = true
+                left -= 1
+            } else {
+                wave.push(move job)
+                order.push(i)
+                if wave.len() >= std.num.clamp(width, 1, 32) { break }
+            }
+        }
+        if !wave.is_empty() {
+            let rows = run_many(wave, width)
+            for k in 0..order.len() {
+                let i = order[k]
+                if rows[k].result.exit_code != 0 { failed = true }
+                results[i] = rows[k].clone()
+                done[i] = true
+                left -= 1
+            }
+        }
+        if before == left { break }
+    }
+    for key in files.keys_view() {
+        if files.lookup(key) is .Some(path) {
+            std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {
+                results[0].result.stderr.push("fastsh: dependency file cleanup failed\n")
+            } }
+        }
+    }
+    results
+}

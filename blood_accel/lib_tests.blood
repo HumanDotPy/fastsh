@@ -77,14 +77,13 @@ priv fn check_win_dirscan_roundtrip() needs { std.sys.Env, std.sys.Fs, WinDirSca
         .Ok(_) => true,
         .Err(_) => false,
     }
-    let raw: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let dents: Vec<DirStatEntry> = []
-    let rc: i32 = if w_ok { scan_dir_entries(root, mut raw, mut dents) } else { -1i32 }
+    let rc: i32 = if w_ok { scan_dir_entries(root, mut dents) } else { -1i32 }
     let found_count: u64 = dents.len()
     let found_name: str = if found_count == 1u64 { dents[0u64].name.clone() } else { "" }
     let found_kind: u8 = if found_count == 1u64 { dents[0u64].kind } else { 255u8 }
     let found_size: u64 = if found_count == 1u64 { dents[0u64].size } else { 0u64 }
-    let rc_miss: i32 = scan_dir_entries(join_win(root, "does_not_exist"), mut raw, mut dents)
+    let rc_miss: i32 = scan_dir_entries(join_win(root, "does_not_exist"), mut dents)
     tmp.close()?
     assert w_ok
     assert rc == 0i32

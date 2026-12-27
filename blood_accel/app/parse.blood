@@ -1,0 +1,103 @@
+namespace fastsh_blood
+
+// Only accept syntax we can evaluate in full. A rejected script has not
+// opened files, spawned processes or executed a prefix.
+priv struct Stage {
+    argv: Vec<str> = []
+    input: str = ""
+    discard_errors: bool = false
+}
+
+priv fn parse_stages(s: str) -> Option<Vec<Stage>> {
+    let stages: Vec<Stage> = []
+    let stage = Stage {}
+    let i: u64 = 0
+    let input = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 { i += 1; continue }
+        if b == '|' {
+            if input || stage.argv.is_empty() { return .None }
+            stages.push(move stage)
+            stage = Stage {}
+            i += 1
+            continue
+        }
+        if b == '<' {
+            if input || stage.input != "" { return .None }
+            input = true
+            i += 1
+            continue
+        }
+        if s[i..s.len()].starts_with("2>/dev/null") && i + 11 == s.len() {
+            stage.discard_errors = true
+            break
+        }
+        let word: str = ""
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == 32 || c == 9 || c == '|' || c == '<' { break }
+            if c == 39 || c == 34 {
+                i += 1
+                let start = i
+                while i < s.len() && s.byte(i) != c {
+                    let d = s.byte(i)
+                    if c == 34 && (d == 36 || d == 96 || d == 92) { return .None }
+                    i += 1
+                }
+                if i == s.len() { return .None }
+                word.push(s[start..i])
+                i += 1
+            } else {
+                let start = i
+                while i < s.len() {
+                    let d = s.byte(i)
+                    if d == 32 || d == 9 || d == '|' || d == '<' || d == 39 || d == 34 { break }
+                    if d <= 13 || d == ';' || d == '&' || d == '>' || d == 36 || d == 96
+                        || d == 92 || d == '*' || d == '?' || d == '(' || d == ')' || d == '~'
+                        || d == '#' || d == '{' || d == '}' { return .None }
+                    i += 1
+                }
+                word.push(s[start..i])
+            }
+        }
+        if input {
+            if word.is_empty() { return .None }
+            stage.input = move word
+            input = false
+        } else { stage.argv.push(move word) }
+    }
+    if input || stage.argv.is_empty() { return .None }
+    stages.push(move stage)
+    .Some(move stages)
+}
+
+priv fn full_path(cwd: str, name: str) -> str {
+    if name.len() >= 3 && name.byte(0) == 47 && name.byte(2) == 47 {
+        let drive = std.text.ascii_lower(name.byte(1))
+        if drive >= 97 && drive <= 122 { return "${name[1..2]}:${name[2..name.len()]}" }
+    }
+    std.path.join_in(.Windows, cwd, name)
+}
+
+priv fn arg_at(a: Vec<str>, i: u64) -> str {
+    a.get_cloned(i) ?? ""
+}
+
+priv fn tail_args(a: Vec<str>, start: u64) -> str {
+    let text: str = ""
+    for i in start..a.len() {
+        if i > start { text.push(" ") }
+        text.push(a[i])
+    }
+    text
+}
+
+test "lexer rejects unsupported syntax before execution" {
+    assert parse_stages("echo x && echo y").is_none()
+    assert parse_stages("echo x |").is_none()
+    assert parse_stages("echo 'unfinished").is_none()
+    let .Some(parts) = parse_stages("echo 'a|b' \"\" | tr a b <file") else { assert false; return }
+    assert parts.len() == 2 && parts[0].argv.len() == 3
+    assert parts[0].argv[1] == "a|b" && parts[1].input == "file"
+}

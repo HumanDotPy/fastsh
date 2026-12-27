@@ -1,0 +1,11 @@
+namespace fastsh_blood
+
+priv fn builtin_name(name: str) -> bool {
+    match name {
+        "rg" | "grep" | "fd" | "find" | "ls" | "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "sed" | "diff" | "[" | "cut" | "tr" | "tee" | "xargs" | "seq" | "nl" | "stat" | "du" | "basename" | "dirname" | "realpath" | "mktemp" | "touch" | "printf" | "which" | "env" | "date" | "hostname" | "whoami" | "printenv" | "time" | "fold" | "compact" | "awk" | "jq" | "iconv" | "outline" | "slice" | "fetch" | "websearch" | "mkdir" | "rm" | "cp" | "mv" | "unset" | "cd" | "export" | "test" | "echo" | "true" | "false" | ":" | "pwd" | "exit" | "set" | "shopt" | "sleep" | "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => true,
+        _ => false,
+    }
+}
+
+priv const FETCH_USAGE: str = "Usage: fetch <url> [OPTIONS]\nOptions:\n  --raw              Print raw response without HTML-to-markdown or smart digest\n  --fresh            Bypass 1-hour cache\n  --links            Preserve markdown links in output\n  --max-chars N      Maximum output characters (0 = full markdown without smart digest)\n  -n, --lines A-B    Extract line range (or N for 1..=N)\n  --find REGEX       Filter lines matching regex\n  --section HEADING  Extract matching section\n  -q, --query TEXT   Search/rank sections by query\n  --timeout MS       Request timeout in milliseconds\n  -o, --output FILE  Save response body to file\n  -h, --help         Show this help message\n"
+priv const WEBSEARCH_USAGE: str = "Usage: websearch <query>... [OPTIONS]\nOptions:\n  -n, --limit N      Maximum search results (default 8)\n  --fetch N          Fetch and digest top N result pages\n  --max-chars N      Maximum output characters per page\n  --fresh            Bypass search/page cache\n  --timeout MS       Request timeout in milliseconds\n  -h, --help         Show this help message\n"

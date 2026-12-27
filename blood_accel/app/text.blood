@@ -1,0 +1,158 @@
+namespace fastsh_blood
+
+priv fn read_string(path: str) -> Option<str> needs { std.sys.Fs } { try std.sys.Fs.read_text(path) }
+
+priv fn text_input(a: Vec<str>, pos: u64, cwd: str, stdin: str) -> Option<str> needs { Workspace } {
+    if pos == a.len() { return .Some(stdin.clone()) }
+    if pos + 1 != a.len() || a[pos].starts_with("-") { return .None }
+    Workspace.read(full_path(cwd, a[pos]))
+}
+
+priv fn extract_lines(s: str, n: u64, tail: bool) -> str {
+    if n == 0 || s.is_empty() { return "" }
+    let i: u64 = if tail { s.len() } else { 0 }
+    let remain = n
+    if tail {
+        if s.byte(i-1) == 10 { i -= 1 }
+        while i > 0 {
+            i -= 1
+            if s.byte(i) == 10 {
+                remain -= 1
+                if remain == 0 { i += 1; break }
+            }
+        }
+        return s[i..s.len()].clone()
+    }
+    while i < s.len() {
+        let next = s.find_from("\n", i) ?? s.len()
+        if next == s.len() { return s.clone() }
+        i = next + 1
+        remain -= 1
+        if remain == 0 { break }
+    }
+    s[0..i].clone()
+}
+
+priv fn line_tools(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace } {
+    let name = a[0]
+    let opt = arg_at(a, 1)
+    let out: str = ""
+    if name == "head" || name == "tail" {
+        let pos: u64 = 1
+        let n: u64 = 10
+        if opt == "-n" || opt.starts_with("-") {
+            let value = if opt == "-n" { arg_at(a, 2) } else { opt[1..opt.len()].clone() }
+            n = std.num.parse_u64(value) ?? std.u64.MAX
+            if n == std.u64.MAX { return .None }
+            pos = if opt == "-n" { 3 } else { 2 }
+        }
+        let .Some(s) = text_input(a, pos, cwd, stdin) else { return .None }
+        return .Some(ok_text(extract_lines(s, n, name == "tail")))
+    }
+    if name == "cat" || name == "compact" {
+        if a.len() == 1 { return .Some(ok_text(stdin.clone())) }
+        for i in 1..a.len() {
+            if a[i].starts_with("-") { return .None }
+            let .Some(s) = Workspace.read(full_path(cwd, a[i])) else { return .None }
+            out.push(s)
+        }
+        return .Some(ok_text(move out))
+    }
+    if name == "slice" && a.len() == 2 {
+        let pair = opt.split(":")
+        if pair.len() != 2 { return .None }
+        let span = pair[1].split("-")
+        if span.len() != 2 { return .None }
+        let lo = std.num.parse_u64(span[0]) ?? 0
+        let hi = std.num.parse_u64(span[1]) ?? 0
+        if lo == 0 || hi < lo { return .None }
+        let .Some(s) = Workspace.read(full_path(cwd, pair[0])) else { return .None }
+        let lines = s.lines()
+        let end = std.num.min(hi, lines.len())
+        out.push("==> ${pair[0]}:$lo-$end (of ${lines.len()}) <==\n")
+        for i in lo..=end { out.push("$i: ${lines[i-1]}\n") }
+        return .Some(ok_text(move out))
+    }
+    if name == "tr" && a.len() == 3 && opt.len() == 1 && a[2].len() == 1 {
+        return .Some(ok_text(stdin.replace(opt, a[2])))
+    }
+    if name == "iconv" && a.len() >= 5 && opt == "-f" && a[3] == "-t"
+        && std.text.lower(a[2]) == "utf-8" && std.text.lower(a[4]) == "utf-8" {
+        let .Some(s) = text_input(a, 5, cwd, stdin) else { return .None }
+        return .Some(ok_text(move s))
+    }
+    if name == "jq" && opt.starts_with(".") {
+        let .Some(s) = text_input(a, 2, cwd, stdin) else { return .None }
+        let cur = std.json.Cursor.new(s)
+        let key = opt[1..opt.len()].clone()
+        if key.contains(".") { return .None }
+        let field = cur.field(key) catch { std.json.Bad { .. } => { return .None } }
+        let raw = field.raw() catch { std.json.Bad { .. } => { return .None } }
+        let pretty = std.json.format_pretty(std.text.from_utf8_lossy(raw)) ?? ""
+        if pretty == "" { return .None }
+        return .Some(ok_text("$pretty\n"))
+    }
+    let pos: u64 = match name {
+        "nl" | "uniq" | "sort" | "outline" => 1,
+        "cut" | "fold" if opt == "-c" || opt == "-w" => 3,
+        "sed" | "awk" => 2,
+        _ => { return .None },
+    }
+    if pos > a.len() { return .None }
+    let .Some(s) = text_input(a, pos, cwd, stdin) else { return .None }
+    let lines = s.lines()
+    if name == "sort" { lines.sort() }
+    let number: u64 = 0
+    let spec = opt.split("/")
+    let size = std.num.parse_u64(arg_at(a, 2)) ?? 0
+    if name == "sed" && (spec.len() != 4 || spec[0] != "s" || spec[1].is_empty()
+        || (spec[3] != "g" && spec[3] != "") || spec[2].contains("&")) { return .None }
+    if name == "awk" && (!opt.starts_with("{print \u{24}") || !opt.ends_with("}")) { return .None }
+    if (name == "cut" || name == "fold") && size == 0 { return .None }
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if name == "uniq" && i > 0 && line == lines[i-1] { continue }
+        if name == "nl" {
+            if !line.is_empty() {
+                number += 1
+                std.text.push_u64_pad_start(mut out, number, 6, std.text.Char(32))
+                out.push("\t")
+            }
+        }
+        if name == "outline" {
+            let t = line.trim()
+            if !(t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("struct ")
+                || t.starts_with("pub struct ") || t.starts_with("enum ") || t.starts_with("impl ")) { continue }
+            let cut = if t.ends_with("{") { t.len()-1 } else { t.len() }
+            out.push("$opt:${i+1}: ${t[0..cut].trim()}")
+        } else if name == "cut" {
+            if size <= line.len() {
+                if !line.is_char_boundary(size-1) || !line.is_char_boundary(size) { return .None }
+                out.push(line[size-1..size])
+            }
+        } else if name == "fold" {
+            let start: u64 = 0
+            while line.len() - start > size {
+                if !line.is_char_boundary(start+size) { return .None }
+                out.push(line[start..start+size])
+                out.push("\n")
+                start += size
+            }
+            out.push(line[start..line.len()])
+        } else if name == "awk" {
+            let field = std.num.parse_u64(opt[8..opt.len()-1]) ?? std.u64.MAX
+            if field == std.u64.MAX { return .None }
+            if field == 0 { out.push(line) }
+            else { out.push(arg_at(std.text.split_whitespace(line), field-1)) }
+        } else if name == "sed" {
+            if spec[3] == "g" { out.push(line.replace(spec[1], spec[2])) }
+            else {
+                let at = line.find(spec[1]) ?? line.len()
+                out.push(line[0..at])
+                if at < line.len() { out.push(spec[2]); out.push(line[at+spec[1].len()..line.len()]) }
+            }
+        } else { out.push(line) }
+        out.push("\n")
+    }
+    .Some(ok_text(move out))
+}

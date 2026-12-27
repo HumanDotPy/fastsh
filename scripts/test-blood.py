@@ -1,0 +1,137 @@
+"""Black-box tests for the Blood executable. All writes use a disposable home."""
+import json
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import runpy
+import socket
+import subprocess
+import sys
+import tempfile
+
+exe = Path(sys.argv[1]).resolve(strict=True)
+
+
+def check(home: Path) -> None:
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "COMSPEC", "PROGRAMFILES"}}
+    env.update({k: str(home) for k in
+                ("USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP")})
+
+    def cli(*args: str, data: str = "") -> str:
+        return subprocess.run([exe, *args], cwd=home, env=env, input=data,
+                              encoding="utf-8", stdout=subprocess.PIPE,
+                              timeout=15, check=True).stdout
+
+    profiles = """.cursor .codex .omp/agent .gemini/config Claude devin
+        .codeium/windsurf .zcode/cli .dsh/profiles/web .grok hermes .config/opencode
+        .config/muse .pi/agent .openclaw .minimax .kimi-code .copilot .codebuddy
+        .qoder .strata/data/agent/home/profiles/web .atomcode .config/crush"""
+    for directory in profiles.split():
+        (home / directory).mkdir(parents=True)
+    config = home / ".claude.json"
+    original = {"mcpServers": {"other": {"command": "existing"}}, "foo": 4}
+    config.write_text(json.dumps(original))
+    assert len(cli("install", "--dry-run", "--no-copy").splitlines()) == 24
+    assert not (home / ".codex/config.toml").exists()
+    assert len(cli("install", "--no-copy").splitlines()) == 24
+    assert "fastsh" in json.loads(config.read_bytes())["mcpServers"]
+    assert not cli("install", "--no-copy")
+    assert len(cli("uninstall").splitlines()) == 24
+    assert json.loads(config.read_bytes()) == original
+    custom = home / ".cursor/mcp.json"
+    contents = b'/* , } */ {"mcpServers":{"other":{"args":["//",]}, // comment\r\n},}'
+    custom.write_bytes(contents)
+    cli("install", "--no-copy", "--only", "cursor")
+    assert b'"fastsh"' in custom.read_bytes()
+    cli("uninstall", "--only", "cursor")
+    assert custom.read_bytes() == contents
+    cli("install", "--no-mcp")
+    assert (home / "fastsh/fastsh.exe").read_bytes() == exe.read_bytes()
+
+    def rpc(*args: str, calls: list[tuple[str, dict]]) -> list[dict]:
+        data = "".join(json.dumps(dict(jsonrpc="2.0", id=i, method="tools/call",
+                        params=dict(name=name, arguments=opts))) + "\n"
+                       for i, (name, opts) in enumerate(calls))
+        replies = [json.loads(line) for line in cli("mcp", *args, data=data).splitlines()]
+        assert [r["id"] for r in replies] == list(range(len(calls)))
+        return [r["result"] for r in replies]
+
+    def output(r: dict) -> str:
+        return r["content"][0]["text"]
+
+    assert cli("run", "--stdin", "cat", data="hello\n") == "hello\n"
+    env["FASTSH_NATIVE_ONLY"] = "1"
+    assert cli("run", "echo K >b; cp -n /dev/null b; cat b; cp -u /dev/null b; cat b; "
+               "mkdir d; echo K >d/null; cp -T /dev/null d 2>/dev/null; echo $?; "
+               "cat d/null; cp /dev/null b d; echo $?; wc -c <d/null") == "K\nK\n1\nK\n0\n0\n"
+    del env["FASTSH_NATIVE_ONLY"]
+    jobs = [dict(id="a", cmd="echo hi"),
+            dict(id="b", cmd='echo "$OUT_a"; cat "$FILE_a"', after=["a"])]
+    assert "\nhi\nhi\n" in cli("batch", "--stdin", data=json.dumps(jobs))
+    batch, cycle, start, write, end, listing = rpc(calls=[
+        ("run_batch", dict(jobs=jobs + [dict(id="c", cmd="false"),
+            dict(id="d", cmd="touch skipped", after=["c"]),
+            dict(id="e", cmd="echo done", after_any=["c"])])),
+        ("run_batch", dict(jobs=[dict(id="a", cmd="touch cycle", after=["b"]),
+                                 dict(id="b", cmd="true", after=["a"])])),
+        ("session", dict(action="start", cmd='read name; echo "greet $name"; sleep 1')),
+        ("session", dict(action="write", id="s1", input="Blood\n", wait_for=r"greet [A-Z]\w+")),
+        ("session", dict(action="read", id="s1", wait_for="@exit")),
+        ("session", dict(action="list"))])
+    assert "\nhi\nhi\n" in output(batch) and "\ndone\n" in output(batch)
+    assert cycle["isError"] and not any((home / f).exists() for f in ["cycle", "skipped"])
+    assert "started" in output(start) and "greet Blood" in output(write)
+    assert "exited 0" in output(end) and "no active" in output(listing)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        bad, ready, killed = rpc(calls=[
+            ("session", dict(action="start", cmd="true", wait_for="port:0")),
+            ("session", dict(action="start", cmd="sleep 5", wait_for=f"port:{port}")),
+            ("session", dict(action="kill", id="s1"))])
+        assert bad["isError"] and "running" in output(ready) and "killed" in output(killed)
+    payload = "abcdefghijklmnopqrstuvwxyz" * 32
+    first, rest = rpc(calls=[
+        ("session", dict(action="start", cmd=f"echo {payload}", wait_for="@exit",
+                         max_output_bytes=128)),
+        ("session", dict(action="read", id="s1", wait_for="@exit"))])
+    assert payload in output(first) + output(rest)
+    assert cli("run", "--stdin", "rg -in -m 1 '^ab[0-9]+'", data="zz\nAB123\nab4\n") == "2:AB123\n"
+
+    root, other = home / "work", home / "work2"
+    root.mkdir()
+    other.mkdir()
+    (root / "ok").write_text("allowed")
+    (other / "secret").write_text("outside")
+    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "work\\link", str(other)],
+                   cwd=home, check=True, stdout=subprocess.PIPE)
+    commands = ["cat ok", "cat ../work2/secret", "cat link/secret", "touch link/new",
+                "echo x; cat ../work2/secret", "rg outside ."]
+    replies = rpc("--root", str(root), calls=[("run", dict(cmd=c)) for c in commands])
+    assert output(replies[0]).startswith("allowed"), replies
+    assert all(r["isError"] for r in replies[1:]), replies
+    assert not (other / "new").exists()
+
+    session = runpy.run_path(str(Path(__file__).with_name("bench-windows.py")))["Session"]
+    with ExitStack() as stack:
+        server = session(stack, str(exe))
+        def search() -> str:
+            opts = dict(cmd="rg -l needle work2", cwd=str(home))
+            return output(server.rpc("tools/call", dict(name="run", arguments=opts)))
+
+        source = other / "secret"
+        source.write_text("needle")
+        assert "secret" in search() and "secret" in search()
+        source.write_text("absent")
+        assert "secret" not in search()
+        source.write_text("needle")
+        assert "secret" in search()
+        source.rename(other / "renamed")
+        assert "renamed" in search() and "secret" not in search()
+
+
+with tempfile.TemporaryDirectory() as temp:
+    check(Path(temp))
+print("Blood CLI, installer, DAG, sessions and root checks passed")

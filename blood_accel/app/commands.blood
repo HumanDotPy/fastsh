@@ -1,0 +1,205 @@
+namespace fastsh_blood
+
+priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = a[0]
+    let opt = arg_at(a, 1)
+    let file = full_path(cwd, opt)
+    let out: str = ""
+    if name == "test" || name == "[" {
+        if name == "[" && (a.len() != 4 || a[3] != "]") { return .None }
+        if name == "test" && a.len() != 3 { return .None }
+        let p = full_path(cwd, a[2])
+        let yes = match opt {
+            "-z" => a[2].is_empty(), "-n" => !a[2].is_empty(),
+            "-e" => std.sys.Fs.exists(p) ?? false,
+            "-d" | "-f" | "-s" => {
+                let info: Option<std.sys.Stat> = try std.sys.Fs.stat(p)
+                if info is .Some(st) {
+                    if opt == "-s" { st.len > 0 }
+                    else if opt == "-d" { st.kind == .Dir } else { st.kind == .File }
+                } else { false }
+            },
+            _ => { return .None },
+        }
+        return .Some(JobResult { exit_code: if yes { 0 } else { 1 } })
+    }
+    if name == "stat" && a.len() == 4 && opt == "-c" && a[2] == "%s" {
+        let st = std.sys.Fs.stat(full_path(cwd, a[3]))?
+        return .Some(ok_text("${st.len}\n"))
+    }
+    if name == "find" && a.len() == 4 && a[2] == "-name" {
+        let paths: Vec<str> = []
+        collect_files(file, "", 0, mut paths)?
+        for p in paths {
+            let leaf = std.path.file_name(p) ?? ""
+            if leaf == a[3] || (a[3].starts_with("*") && leaf.ends_with(a[3][1..a[3].len()])) {
+                out.push("$opt/$p\n")
+            }
+        }
+        return .Some(ok_text(move out))
+    }
+    if opt.starts_with("-") { return .None }
+    if name == "ls" && a.len() <= 2 {
+        let dir = if opt == "" { cwd.clone() } else { file.clone() }
+        if std.sys.Fs.stat(dir)?.kind == .Dir {
+            let entries: Vec<str> = []
+            for e in std.sys.Fs.list(dir)? {
+                if !e.hidden && !e.name.starts_with(".") { entries.push(e.name.clone()) }
+            }
+            entries.sort()
+            for entry in entries { out.push("$entry\n") }
+        } else { out.push("$opt\n") }
+        return .Some(ok_text(move out))
+    }
+    if opt == "" { return .None }
+    if a.len() == 3 {
+        let dst = full_path(cwd, a[2])
+        match name {
+            "mv" => std.sys.Fs.rename(file, dst)?,
+            "diff" => {
+                if std.sys.Fs.read(file)? != std.sys.Fs.read(dst)? { return .None }
+            },
+            _ => { return .None },
+        }
+        return .Some(JobResult {})
+    }
+    if a.len() != 2 { return .None }
+    match name {
+        "basename" => { out.push(std.path.file_name(opt) ?? opt.clone()); out.push("\n") },
+        "dirname" => { out.push(std.path.parent(opt) ?? "."); out.push("\n") },
+        "realpath" => { out.push(std.sys.Fs.resolve(file)?.replace("\\", "/")); out.push("\n") },
+        "du" => {
+            let st = std.sys.Fs.stat(file)?
+            if st.kind != .File { return .None }
+            out.push("${(st.len + 1023) / 1024}\t$opt\n")
+        },
+        "mkdir" => std.sys.Fs.create_dir(file)?,
+        "rm" => std.sys.Fs.remove(file)?,
+        "touch" => {
+            if std.sys.Fs.exists(file)? { return .None }
+            let fd = std.sys.Fs.open(file, .CreateNew)?
+            std.sys.Fs.close(move fd)?
+        },
+        "tee" => { std.sys.write_text(file, stdin)?; out.push(stdin) },
+        "cd" => { if std.sys.Fs.stat(file)?.kind != .Dir { return .None } },
+        _ => { return .None },
+    }
+    .Some(ok_text(move out))
+}
+
+priv fn local_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms: u64) -> Option<JobResult>
+    needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let name = a[0]
+    let opt = arg_at(a, 1)
+    let out: str = ""
+    match name {
+        "true" | ":" => {},
+        "false" => { return .Some(JobResult { exit_code: 1 }) },
+        "exit" => {
+            let code = if a.len() == 1 { 0u64 } else { std.num.parse_u64(opt) ?? 256 }
+            if code > 255 || a.len() > 2 { return .None }
+            return .Some(JobResult { exit_code: code.to_u8() })
+        },
+        "echo" => {
+            if opt == "-e" || opt == "-E" { return .None }
+            out.push(tail_args(a, if opt == "-n" { 2 } else { 1 }))
+            if opt != "-n" { out.push("\n") }
+        },
+        "printf" => {
+            if opt == "%d" && a.len() == 3 { out.push(std.text.show(std.num.parse_i64(a[2]) ?? 0)) }
+            else if opt == "%s" || opt == "%s\\n" {
+                for i in 2..a.len() { out.push(a[i]); if opt != "%s" { out.push("\n") } }
+            } else if !opt.contains("%") && !opt.starts_with("-") {
+                out.push(opt.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r"))
+            } else { return .None }
+        },
+        "pwd" => out.push("$cwd\n"),
+        "date" if opt.starts_with("+") => {
+            let dt = std.time.local(std.sys.Clock.wall())?
+            out.push(std.time.format_civil(dt, opt[1..opt.len()]))
+            out.push("\n")
+        },
+        "hostname" => { out.push(env.get("HOSTNAME") ?? "unknown"); out.push("\n") },
+        "whoami" => {
+            let domain = env.get("USERDOMAIN") ?? ""
+            let user = env.get("USERNAME") ?? ""
+            if domain != "" { out.push("$domain\\") }
+            out.push("$user\n")
+        },
+        "printenv" if a.len() == 2 => {
+            let .Some(value) = env.get(opt) else { return .Some(JobResult { exit_code: 1 }) }
+            out.push("$value\n")
+        },
+        "env" if a.len() == 4 && a[2] == "printenv" => {
+            if !opt.starts_with("${a[3]}=") { return .None }
+            out.push(opt[a[3].len()+1..opt.len()])
+            out.push("\n")
+        },
+        "unset" if a.len() == 2 => {},
+        "time" if opt == "echo" => { out.push(tail_args(a, 2)); out.push("\n") },
+        "which" if a.len() == 2 && builtin_name(opt) => out.push("$opt: fastsh built-in\n"),
+        "seq" => {
+            if a.len() < 2 || a.len() > 3 { return .None }
+            let lo = if a.len() == 2 { 1u64 } else { std.num.parse_u64(a[1]) ?? std.u64.MAX }
+            let hi = std.num.parse_u64(a[a.len()-1]) ?? std.u64.MAX
+            if hi > 1000000 || lo == std.u64.MAX { return .None }
+            if lo <= hi { for i in lo..=hi { out.push("$i\n") } }
+        },
+        "sleep" if a.len() == 2 => {
+            let seconds = std.num.parse_u64(opt) ?? std.u64.MAX
+            if seconds > 86400 { return .None }
+            if seconds * 1000 >= ms {
+                std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+                return .Some(JobResult { timed_out: true, exit_code: 124 })
+            }
+            std.sys.Clock.sleep(std.time.seconds(seconds.to_i64()))
+        },
+        "xargs" if a.len() == 2 && opt == "echo" => {
+            if stdin.contains("'") || stdin.contains("\"") || stdin.contains("\\") { return .None }
+            out.push(std.text.join(std.text.split_whitespace(stdin), " "))
+            out.push("\n")
+        },
+        "mktemp" if a.len() <= 2 && !opt.starts_with("-") => { return .Some(make_temp(cwd, opt)) },
+        "cp" => { return copy_files(a, cwd)? },
+        "wc" => { return wc_command(a, cwd, stdin) },
+        "fd" | "rg" | "grep" => { return search_command(a, cwd, stdin)? },
+        "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => { return hash_command(a, cwd, stdin)? },
+        "cat" | "compact" | "head" | "tail" | "sort" | "uniq" | "slice" | "nl" | "cut" | "tr"
+        | "sed" | "awk" | "fold" | "outline" | "iconv" | "jq" => { return line_tools(a, cwd, stdin) },
+        "fetch" if opt == "--help" || opt == "-h" => out.push(FETCH_USAGE),
+        "websearch" if opt == "--help" || opt == "-h" => out.push(WEBSEARCH_USAGE),
+        "git" => {
+            let cmd = std.sys.argv_command(a)
+            cmd.stdout = .Capture
+            std.sys.in_dir(mut cmd, cwd)
+            std.sys.timeout(mut cmd, std.num.min(ms, 86400000) * 1000000)
+            return .Some(child(cmd))
+        },
+        _ => { return simple_file(a, cwd, stdin)? },
+    }
+    .Some(ok_text(move out))
+}
+
+priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str) -> Option<JobResult>
+    needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let root = Workspace.root()
+    let .Some(stages) = parse_stages(script) else {
+        if root != "" || input != "" { return .None }
+        return eval_list(env, script, cwd, ms)?
+    }
+    let result = JobResult { stdout: input.clone() }
+    for i in 0..stages.len() {
+        let stage = stages[i]
+        if root != "" && !stage_allowed(stage, cwd, root) { return .Some(error_text(1, "fastsh: denied by root fence")) }
+        let name = stage.argv[0]
+        // No fallback after a stage with side effects.
+        if stages.len() > 1 && (name == "git" || name == "mktemp" || name == "tee" || name == "mkdir" || name == "touch"
+            || name == "cp" || name == "mv" || name == "rm" || name == "sleep") { return .None }
+        if stage.input != "" { let .Some(data) = Workspace.read(full_path(cwd, stage.input)) else { return .None }; result.stdout = move data }
+        let .Some(next) = local_command(env, stage.argv, cwd, result.stdout, ms)? else { return .None }
+        if name == "mv" || name == "rm" || name == "tee" || name == "cp" || name == "mkdir" || name == "touch" || name == "mktemp" { Workspace.reset() }
+        result = move next
+        if stage.discard_errors { result.stderr = "" }
+    }
+    .Some(move result)
+}

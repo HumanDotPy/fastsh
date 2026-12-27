@@ -250,11 +250,10 @@ priv fn dir_has_unignored_fast(
     rel_dir: str,
     mut ig: walk.Ignore,
     depth: u64,
-    mut raw_buf: Vec<u8>,
 ) -> i32 needs { std.sys.Fs, WinDirScan } {
     if depth > MAX_WALK_DEPTH { return 0i32 }
     let dents: Vec<DirStatEntry> = []
-    let rc: i32 = scan_dir_entries(abs_dir, mut raw_buf, mut dents)
+    let rc: i32 = scan_dir_entries(abs_dir, mut dents)
     if rc == -3i32 || rc == -4i32 || rc == -5i32 { return 0i32 }
     if rc != 0i32 { return -1i32 }
 
@@ -273,7 +272,7 @@ priv fn dir_has_unignored_fast(
         let child_rel: str = "${rel_dir}/${de.name}"
         if de.kind == 1u8 {
             if ig.ignored_bytes(child_rel, walk.EntryKind.Dir) { continue }
-            let sub_rc: i32 = dir_has_unignored_fast(join_win(abs_dir, de.name), child_rel, mut ig, depth + 1u64, mut raw_buf)
+            let sub_rc: i32 = dir_has_unignored_fast(join_win(abs_dir, de.name), child_rel, mut ig, depth + 1u64)
             if sub_rc != 0i32 { return sub_rc }
         } else {
             if !ig.ignored_bytes(child_rel, walk.EntryKind.File) { return 1i32 }
@@ -299,7 +298,6 @@ priv fn scan_dir_fast(
     depth: u64,
     has_conflicts: bool,
     conflict_masks: std.Map<str, u8>,
-    mut raw_buf: Vec<u8>,
     mut rel_buf: std.bytes.Bytes,
     mut abs_scratch: str,
     mut entries: std.Map<str, git.status.Entry>,
@@ -307,7 +305,7 @@ priv fn scan_dir_fast(
 ) -> bool needs { std.sys.Fs, WinDirScan } {
     if depth > MAX_WALK_DEPTH { return true }
     let dents: Vec<DirStatEntry> = []
-    let rc: i32 = scan_dir_entries(abs_dir, mut raw_buf, mut dents)
+    let rc: i32 = scan_dir_entries(abs_dir, mut dents)
     if rc == -3i32 || rc == -5i32 {
         emit_missing_range(ix, lo, hi, has_conflicts, conflict_masks, mut entries)
         return true
@@ -391,7 +389,7 @@ priv fn scan_dir_fast(
                             join_win(abs_dir, leaf), child_rel, ix, seg_lo, seg_hi, wenv,
                             mut ig, dir_ignored, include_untracked, include_ignored, recurse_untracked,
                             depth + 1u64, has_conflicts, conflict_masks,
-                            mut raw_buf, mut rel_buf, mut abs_scratch, mut entries, mut extra,
+                            mut rel_buf, mut abs_scratch, mut entries, mut extra,
                         ) {
                             return false
                         }
@@ -418,7 +416,7 @@ priv fn scan_dir_fast(
                         if !handle_untracked_fast(
                             abs_dir, rel_dir, dents[di], ix, wenv, mut ig, parent_ignored,
                             include_untracked, include_ignored, recurse_untracked, depth,
-                            has_conflicts, conflict_masks, mut raw_buf, mut rel_buf, mut abs_scratch,
+                            has_conflicts, conflict_masks, mut rel_buf, mut abs_scratch,
                             mut entries, mut extra,
                         ) {
                             return false
@@ -436,7 +434,7 @@ priv fn scan_dir_fast(
                 if !handle_untracked_fast(
                     abs_dir, rel_dir, dents[di], ix, wenv, mut ig, parent_ignored,
                     include_untracked, include_ignored, recurse_untracked, depth,
-                    has_conflicts, conflict_masks, mut raw_buf, mut rel_buf, mut abs_scratch,
+                    has_conflicts, conflict_masks, mut rel_buf, mut abs_scratch,
                     mut entries, mut extra,
                 ) {
                     return false
@@ -466,7 +464,6 @@ priv fn handle_untracked_fast(
     depth: u64,
     has_conflicts: bool,
     conflict_masks: std.Map<str, u8>,
-    mut raw_buf: Vec<u8>,
     mut rel_buf: std.bytes.Bytes,
     mut abs_scratch: str,
     mut entries: std.Map<str, git.status.Entry>,
@@ -490,7 +487,7 @@ priv fn handle_untracked_fast(
         let child_abs: str = join_win(abs_dir, de.name)
         if !recurse_untracked && !include_ignored {
             if ix.find(rel_buf.view_of()) is .Some(_) { return true }
-            let has_any: i32 = dir_has_unignored_fast(child_abs, child_rel, mut ig, depth + 1u64, mut raw_buf)
+            let has_any: i32 = dir_has_unignored_fast(child_abs, child_rel, mut ig, depth + 1u64)
             if has_any < 0i32 { return false }
             if has_any > 0i32 {
                 extra.push(git.status.Entry {
@@ -506,7 +503,7 @@ priv fn handle_untracked_fast(
             child_abs, child_rel, ix, 0u64, 0u64, wenv,
             mut ig, dir_ignored, include_untracked, include_ignored, recurse_untracked,
             depth + 1u64, has_conflicts, conflict_masks,
-            mut raw_buf, mut rel_buf, mut abs_scratch, mut entries, mut extra,
+            mut rel_buf, mut abs_scratch, mut entries, mut extra,
         )
     }
     let ignored: bool = parent_ignored || ig.ignored_bytes(rel_buf.view_of(), walk.EntryKind.File)
@@ -737,7 +734,7 @@ pub fn run_status(
     let idx_sz: u64 = 0u64
     let idx_ms: i64 = 0i64
     let idx_mns: u32 = 0u32
-    let idx_rc: i32 = WinDirScan.stat_one(repo.index_path(), mut idx_kind, mut idx_sz, mut idx_ms, mut idx_mns)
+    let idx_rc: i32 = scan_stat(repo.index_path(), mut idx_kind, mut idx_sz, mut idx_ms, mut idx_mns)
     let index_mtime_s: i64 = if idx_rc == 0i32 { idx_ms } else { 0i64 }
     let (attr_filter, attr_text): (bool, bool) = inspect_root_gitattributes(repo.root)
     let wenv: WtCheckEnv = WtCheckEnv {
@@ -751,14 +748,13 @@ pub fn run_status(
     if include_untracked || include_ignored {
         load_exclude(repo.common_dir, mut ig)
     }
-    let raw_buf: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
     let rel_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
     let abs_scratch: str = std.text.with_capacity(repo.root.len() + 256u64)
     if !scan_dir_fast(
         repo.root, "", ix, 0u64, ix.len(), wenv,
         mut ig, false, include_untracked, include_ignored, recurse_untracked,
         0u64, has_conflicts, conflict_masks,
-        mut raw_buf, mut rel_buf, mut abs_scratch, mut entries, mut extra,
+        mut rel_buf, mut abs_scratch, mut entries, mut extra,
     ) {
         return false
     }

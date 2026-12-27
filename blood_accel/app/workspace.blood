@@ -1,0 +1,119 @@
+namespace fastsh_blood
+
+// Only immutable file snapshots cross the cache lock. File I/O and
+// metadata validation run on the caller, never under the mutex.
+priv struct Snapshot {
+    path: str
+    stat: std.sys.Stat
+    text: str
+    used: u64
+}
+priv struct FileStore {
+    trees: Vec<TreeResult> = []
+    slots: Vec<Snapshot> = []
+    index: Map<str, u64> = Map.new()
+    bytes: u64 = 0
+    tick: u64 = 0
+    hits: u64 = 0
+    misses: u64 = 0
+}
+
+priv fn evict(mut store: FileStore, at: u64) {
+    let victim = store.slots.swap_remove(at) catch { std.NotFound => { return } }
+    store.index.remove(victim.path)
+    store.bytes -= victim.text.len()
+    if at < store.slots.len() { store.index.insert(store.slots[at].path.clone(), at) }
+}
+
+priv fn lookup_file(mut store: FileStore, path: str, stat: std.sys.Stat) -> Option<str> {
+    if store.index.lookup(path) is .Some(id) {
+        if store.slots[id].stat == stat {
+            store.tick += 1
+            store.slots[id].used = store.tick
+            store.hits += 1
+            return .Some(store.slots[id].text.clone())
+        }
+        evict(mut store, id)
+    }
+    store.misses += 1
+    .None
+}
+
+priv fn save_file(mut store: FileStore, path: str, stat: std.sys.Stat, text: str) {
+    if text.len() > 524288 || text.len() != stat.len { return }
+    if store.index.lookup(path) is .Some(at) { evict(mut store, at) }
+    while store.bytes + text.len() > 67108864 || store.slots.len() >= 4096 {
+        let oldest: u64 = 0
+        for i in 1..store.slots.len() {
+            if store.slots[i].used < store.slots[oldest].used { oldest = i }
+        }
+        evict(mut store, oldest)
+    }
+    store.tick += 1
+    store.bytes += text.len()
+    store.index.insert(path.clone(), store.slots.len())
+    store.slots.push(Snapshot { path: path.clone(), stat: stat, text: text.clone(), used: store.tick })
+}
+
+priv shareable service Workspace {
+    fn watch(dir: str) -> u64
+    fn release(handle: u64)
+    fn tree(key: str, stamp: std.sys.Stat) -> Option<JobResult>
+    fn save_tree(key: str, stamp: std.sys.Stat, handle: u64, result: JobResult) -> bool
+    fn root() -> str
+    fn read(path: str) -> Option<str>
+    fn reset()
+    fn stats() -> str
+}
+
+priv fn drop_store(move files: std.sync.Mutex<FileStore>) needs { Change } {
+    let store = std.sync.Mutex.into_inner(move files)
+    while !store.trees.is_empty() { discard_tree(mut store.trees, 0) }
+}
+
+priv layer CachedFiles(move enabled: bool, move fence: str): Workspace needs { std.sys.Fs, Change } {
+    let files: std.sync.Mutex<FileStore> = std.sync.Mutex.new(FileStore {})
+    defer drop_store(move files)
+
+    fn root() -> str { fence.clone() }
+    fn release(handle: u64) { let _ = Change.close(handle) }
+    fn watch(dir: str) -> u64 {
+        if enabled && fence == "" { arm_watch(dir) } else { 0 }
+    }
+    fn tree(key: str, stamp: std.sys.Stat) -> Option<JobResult> {
+        files.with { mut store => cached_tree(mut store.trees, key, stamp) }
+    }
+    fn save_tree(key: str, stamp: std.sys.Stat, handle: u64, result: JobResult) -> bool {
+        if result.stdout.len() > 131072 || key.len() > 8192 || !quiet(handle) { return false }
+        files.with { mut store =>
+            if store.trees.len() >= 8 { discard_tree(mut store.trees, 0) }
+            store.trees.push(TreeResult { key: key.clone(), stamp: stamp, handle: handle, value: result.clone() })
+        }
+        true
+    }
+    fn read(path: str) -> Option<str> {
+        if !enabled { return read_string(path) }
+        let before: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        let .Some(st) = before else { return .None }
+        if st.kind != .File || st.len > 524288 { return read_string(path) }
+        let found = files.with { mut store => lookup_file(mut store, path, st) }
+        if found.is_some() { return found }
+        let .Some(text) = read_string(path) else { return .None }
+        let after: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if after is .Some(now) && now == st {
+            files.with { mut store => save_file(mut store, path, st, text) }
+        }
+        .Some(move text)
+    }
+    fn reset() {
+        files.with { mut store =>
+            while !store.trees.is_empty() { discard_tree(mut store.trees, 0) }
+            store = FileStore {}
+        }
+    }
+    fn stats() -> str {
+        files.with { mut store =>
+            "{\"enabled\":$enabled,\"entries\":${store.slots.len()},\"lru_kb\":${store.bytes / 1024},\"hits\":${store.hits},\"misses\":${store.misses}}"
+        }
+    }
+}

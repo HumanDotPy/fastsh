@@ -64,7 +64,7 @@ jobs:
             blood pkg fetch; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            blood lint lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood wc.blood wc_tests.blood
+            blood lint app lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood wc.blood wc_tests.blood
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood build fastsh_blood --release --emit cdylib -o fastsh_blood.dll
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -111,6 +111,24 @@ jobs:
       - name: Compare live MCP responses with Git across configuration changes
         shell: pwsh
         run: ./scripts/test-git-profile.ps1 -ExePath ./target/release/fastsh.exe
+
+      - name: Build and exercise the standalone Blood executable
+        if: matrix.arch == 'amd64'
+        shell: pwsh
+        run: |
+          ./scripts/build-blood.ps1
+          $exe = (Resolve-Path target/blood/fastsh.exe).Path
+          pwsh -NoProfile -File scripts/verify-release.ps1 -ExePath $exe -ExpectedArch amd64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/test-git-profile.ps1 -ExePath $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-blood.py $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:FASTSH_PARITY_EXE = $exe
+          cargo test --locked shell::parity_tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:FASTSH_NATIVE_ONLY = '1'
+          python scripts/compare-builtins.py --baseline target/release/fastsh.exe --exe $exe
 
       - name: Exercise stable fork update and rollback offline
         if: matrix.arch == 'amd64'

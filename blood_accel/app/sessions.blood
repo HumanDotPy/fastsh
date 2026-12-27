@@ -1,0 +1,129 @@
+namespace fastsh_blood
+
+priv fn listening(addr: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let timeout = std.os.Timespec { sec: 0, nsec: 10000000 }
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => { return false } }
+    true
+}
+
+priv struct Session {
+    pending: str = ""
+    id: str
+    command: str
+    process: std.sys.IoChild
+}
+
+priv fn stop_session(move session: Session) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move session.process)
+}
+
+priv struct SessionRequest {
+    action: str
+    id: str
+    cmd: str
+    cwd: str
+    input: str
+    wait: str
+}
+
+priv fn session_call(mut sessions: Vec<Session>, mut serial: u64, req: SessionRequest, timeout: u64, limit: u64) -> (str, bool)
+    needs { std.sys.Net, std.sys.Process, Workspace, std.sys.Env, std.sys.Clock } {
+    if req.action == "list" {
+        let out: str = ""
+        for s in sessions.view_linear() { out.push("${s.id} ${s.command}\n") }
+        if out == "" { out = "no active sessions\n" }
+        out.push("[0ms · ${sessions.len_linear()} sessions]")
+        return (move out, false)
+    }
+    let matcher: Option<regex.Matcher> = .None
+    let port: u16 = 0
+    if req.wait.starts_with("port:") {
+        let value = std.num.parse_u64(req.wait[5..req.wait.len()]) ?? 0
+        if value == 0 || value > 65535 { return ("invalid port", true) }
+        port = value.to_u16()
+    } else if req.wait != "" && req.wait != "@exit" {
+        matcher = try regex.Matcher.compile(req.wait, regex.CompileOptions { budget: .Runtime })
+        if matcher.is_none() { return ("invalid wait_for pattern", true) }
+    }
+    let active = req.id.clone()
+    let prefix: str = ""
+    if req.action == "start" {
+        if req.cmd.is_empty() || sessions.len_linear() >= 64 { return ("invalid command or session limit reached", true) }
+        if Workspace.root() != "" || std.sys.Env.var("FASTSH_NATIVE_ONLY").is_some() {
+            return ("external shell disabled", true)
+        }
+        let launch = bash_command(std.sys.Env.snapshot(), req.cmd, req.cwd, 0)
+        let io = std.sys.spawn_io(launch, std.sys.SpawnOptions.piped()) catch {
+            std.sys.IoError { .. } => { return ("session launch failed", true) }
+        }
+        serial += 1
+        active = "s$serial"
+        prefix = "session $active started (pid ${io.pid()})\n"
+        sessions.push_linear(Session { id: active.clone(), command: req.cmd.clone(), process: move io })
+    } else if req.action != "read" && req.action != "write" && req.action != "kill" {
+        return ("invalid session action", true)
+    }
+    let index = sessions.len_linear()
+    for i in 0..sessions.len_linear() {
+        if sessions.view_linear()[i].id == active { index = i; break }
+    }
+    if index == sessions.len_linear() { return ("unknown session $active", true) }
+    let session = sessions.swap_remove(index) catch { std.NotFound => { return ("unknown session", true) } }
+    if req.action == "kill" {
+        stop_session(move session)
+        return ("session $active killed", false)
+    }
+    if req.action == "write" {
+        session.process.write_all(req.input) catch { std.sys.IoError { .. } => {
+            stop_session(move session)
+            return ("session write failed", true)
+        } }
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(session.pending)
+    session.pending = ""
+    let start = std.sys.Clock.now()
+    let probe = start
+    let budget = std.num.min(timeout, 170000) * 1000000
+    let exited = false
+    loop {
+        if bytes.len() >= limit { break }
+        if port != 0 && std.sys.Clock.now() >= probe {
+            if listening(std.sys.SocketAddr.localhost(port)) || listening(std.sys.SocketAddr.localhost_v6(port)) { break }
+            probe = std.sys.Clock.now() + 30000000
+        }
+        let elapsed = std.sys.Clock.now() - start
+        let remaining = budget - std.num.min(budget, elapsed)
+        let got: u64 = session.process.read_stdout_within(mut bytes, std.num.min(remaining, 10000000)) ?? 0
+        let err: u64 = session.process.read_stderr_within(mut bytes, 0) ?? 0
+        if got == 0 && err == 0 {
+            let status = session.process.try_wait() ?? .None
+            if status.is_some() { exited = true; break }
+        }
+        if matcher is .Some(re) && (got > 0 || err > 0) {
+            let offset = bytes.len() - std.num.min(bytes.len(), 16384 + got + err)
+            if re.find_bytes_at(bytes.view_of(), offset).is_some() { break }
+        }
+        if bytes.len() >= limit || elapsed >= budget || (req.wait == "" && bytes.len() > 0) { break }
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let room = limit - std.num.min(limit, prefix.len())
+    if text.len() > room {
+        let end = text.floor_char_boundary(room)
+        prefix.push(text[0..end])
+        session.pending = text[end..text.len()].clone()
+        exited = false
+    } else { prefix.push(text) }
+    if exited {
+        let code = std.sys.IoChild.wait(move session.process) ?? .Unknown
+        let status: u8 = if code is .Code(c) { c } else { 1 }
+        prefix.push("\n[session $active · exited $status]")
+    } else {
+        sessions.push_linear(move session)
+        prefix.push("\n[session $active · running]")
+    }
+    (move prefix, false)
+}

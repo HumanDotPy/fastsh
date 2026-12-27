@@ -1,6 +1,36 @@
-# `fastsh_blood` — Native Blood `v0.0.22` Accelerator for `fastsh`
+# Fastsh in Blood 0.0.22
 
-`fastsh_blood.dll` is an optional, zero-Rust-dependency native `cdylib` written in [Blood](https://github.com/anomalyco/blood) (`v0.0.22`) plus a minimal Win32 C shim (`c/win_dirscan.c`). When placed next to `fastsh.exe` (or discovered during local development), `fastsh` loads it dynamically via `LoadLibraryW`/`GetProcAddress` (`src/blood_accel.rs`) and routes eligible Git queries, JSON summaries and streaming word counts in-process — eliminating Windows `git.exe` spawns and per-file `lstat` overhead while keeping authoritative `git.exe` and Rust built-ins as automatic fail-closed fallbacks.
+## Standalone executable
+
+From a Windows x64 developer shell with Blood 0.0.22, LLVM, the Windows SDK, MSVC build tools and PowerShell 7.2 or later, run
+
+```powershell
+Push-Location blood_accel
+blood pkg fetch
+blood check
+blood test
+Pop-Location
+./scripts/build-blood.ps1
+$exe = (Resolve-Path target/blood/fastsh.exe).Path
+& $exe doctor
+& $exe run 'rg -l "pub fn " src | wc -l'
+./scripts/verify-release.ps1 -ExePath $exe -ExpectedArch amd64
+python scripts/test-blood.py $exe
+```
+
+The build links the Blood compiler's LLVM output with the static CRT, icon and manifest. The executable runs without Cargo, a Rust host or an accelerator DLL. Git for Windows supplies Git and Bash for external commands, interactive sessions and scripts outside the native grammar. Set `FASTSH_NATIVE_ONLY=1` to disable Bash fallback. Set `FASTSH_NO_CACHE=1` to bypass the file and search caches.
+
+The [application](app/) implements CLI dispatch, stdio MCP, job dependencies, session I/O, agent configuration and a bounded workspace cache. The file cache validates metadata and the recursive search cache watches up to eight directory trees. Each watch closes on invalidation, eviction or shutdown. The [integration test](../scripts/test-blood.py) runs in a disposable profile.
+
+### Compatibility limits
+
+Use a separate executable path while evaluating this branch. The Rust source remains the reference implementation and test harness. The command comparison covers representative invocations, including help for the two web commands. It does not establish flag coverage. Complex shell scripts can pass the CLI parity suite via Git Bash. The native parser, text tools, encoding handling, root restrictions, session concurrency, long-call handover, output spills, installer hooks and rules, web commands, dashboard, metrics and updater still need work. Avoid replacing an existing installation with this build.
+
+To compare two executables, pass the reference path as `--baseline` and the Blood path as `--exe` to `scripts/compare-builtins.py` and `scripts/bench-windows.py`. Add `--wc` to the benchmark for the streaming count workload. The shell parity harness reads `FASTSH_PARITY_EXE` when running `cargo test --locked shell::parity_tests`.
+
+## Optional DLL for the Rust host
+
+`fastsh_blood.dll` is an optional, zero-Rust-dependency native `cdylib` written in [Blood](https://github.com/anomalyco/blood) (`v0.0.22`). When placed next to `fastsh.exe` (or discovered during local development), `fastsh` loads it dynamically via `LoadLibraryW`/`GetProcAddress` (`src/blood_accel.rs`) and routes eligible Git queries, JSON summaries and streaming word counts in-process — eliminating Windows `git.exe` spawns and per-file `lstat` overhead while keeping authoritative `git.exe` and Rust built-ins as automatic fail-closed fallbacks.
 
 If `fastsh_blood.dll` is absent (e.g., on CI runners or ARM64 builds without Blood), `fastsh.exe` falls back cleanly with zero errors.
 
@@ -9,7 +39,7 @@ If `fastsh_blood.dll` is absent (e.g., on CI runners or ARM64 builds without Blo
 | File | Responsibility |
 | --- | --- |
 | `wc.blood` & `wc_tests.blood` | Streaming SIMD word starts, newline counts, UTF-8 character counts and tab-expanded line widths. |
-| `c/win_dirscan.c` & `win_dirscan.blood` | Bulk Win32 `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` directory statting — 1 kernel call per directory instead of `N` `lstat` calls. |
+| `win_dirscan.blood` | Bulk Win32 `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` directory statting — 1 kernel call per directory instead of `N` `lstat` calls. |
 | `index_util.blood` | Git index reader with `index.skipHash = true` (`feature.manyFiles = true`) support, `.gitconfig` / `.gitattributes` parity guards, and `git ls-files` (including subdir prefix stripping). |
 | `status_fast.blood` | Fused sorted index + bulk-dirscan worktree walk, Blood `walk.Ignore` `.gitignore` matching, `O(1)` `TREE` cache-tree diff, and branch upstream ahead/behind header. |
 | `diff_fast.blood` | Tree-to-tree, `--cached`/`--staged`, and tracked-directory worktree diffs (`--name-only`, `--name-status`, exact 80-column Git `diff.c::show_stats` `--stat`, and clean `git diff`). |

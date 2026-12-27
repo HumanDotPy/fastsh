@@ -1,0 +1,40 @@
+namespace fastsh_blood
+
+priv fn git_head(env: std.sys.EnvMap, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    // Only full, unqualified HEAD. Leave alternate repos, injected settings,
+    // abbreviated hashes, revision expressions and options to Git.
+    for entry in env.entries_bytes() {
+        let key = entry.key.to_str() ?? ""
+        if std.text.ascii_upper_str(key).starts_with("GIT_") { return .None }
+    }
+    let candidate: Option<git.Repo> = try git.open(cwd)
+    let .Some(repo) = candidate else { return .None }
+    let head: Option<Option<git.Oid>> = try git.refs.resolve_head(repo)
+    let .Some(.Some(oid)) = head else { return .None }
+    .Some("${oid.to_hex()}\n")
+}
+
+priv fn doctor(json: bool) -> u8 needs { Workspace, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let cwd = std.sys.Fs.resolve(".")?
+    let env = std.sys.Env.snapshot()
+    let job = Request { cmd: "echo ready", cwd: cwd.clone(), timeout: 5000 }
+    let echo = run_one(env, job)
+    let echo_ok = !echo.external && echo.result.stdout == "ready\n" && echo.result.exit_code == 0
+    let pipe = run_one(env, Request { cmd: "echo ready | rg ready", cwd: cwd.clone(), timeout: 5000 })
+    let pipe_ok = !pipe.external && pipe.result.exit_code == 0 && pipe.result.stdout == "1:ready\n"
+    let batch = run_many([job.clone(), job.clone(), job.clone(), job.clone()], 4)
+    let batch_ok = batch.len() == 4
+    for r in batch { if r.result.stdout != "ready\n" || r.result.exit_code != 0 || r.external { batch_ok = false } }
+    let git_ok = git_head(env, cwd).is_some()
+    let elapsed = (std.sys.Clock.now()-started)/1000000
+    if json {
+        let report = "{\"version\":\"3.2.0\",\"os\":\"windows\",\"implementation\":\"blood\",\"checks\":{\"builtin_echo\":{\"ok\":$echo_ok},\"piped_rg\":{\"ok\":$pipe_ok},\"builtin_parallel_burst\":{\"ok\":$batch_ok}},\"git_acceleration\":{\"blood_git_active\":$git_ok},\"workspace_cache\":${Workspace.stats()},\"total_ms\":$elapsed}"
+        std.sys.Stdio.write_out("$report\n")?
+    } else {
+        let status = if pipe_ok { "PASS" } else { "FAIL" }
+        std.sys.Stdio.write_out("fastsh doctor (Blood)\npiped `| rg` self-test: $status\nnative echo: $echo_ok\nparallel batch: $batch_ok\nelapsed: ${elapsed}ms\n")?
+    }
+    if pipe_ok && batch_ok && echo_ok { 0 } else { 1 }
+}

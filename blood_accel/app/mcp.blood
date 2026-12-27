@@ -1,0 +1,102 @@
+namespace fastsh_blood
+
+priv fn rpc(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn rpc_error(id: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(msg)}}}"
+}
+
+priv fn rpc_text(id: str, msg: str, error: bool, cap: u64) -> str {
+    let end = if cap == 0 || msg.len() <= cap { msg.len() } else { msg.floor_char_boundary(cap) }
+    let text = std.json.encode(msg[0..end].clone())
+    rpc(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":$error}")
+}
+
+priv fn call_tool(id: str, params: std.json.Cursor, mut sessions: Vec<Session>, mut serial: u64)
+    -> str needs { std.sys.Net, Workspace, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad } {
+    let name = params.field("name")?.as_str()?
+    let args = params.field("arguments")?
+    let cap = args.u64_or("max_output_bytes", if name == "run_batch" { 8800 } else { 16384 })?
+    let root = Workspace.root()
+    let cwd = args.str_or("cwd", if root == "" { "." } else { "$root/" })?
+    let dir = std.sys.Fs.resolve(cwd) catch { std.sys.IoError { .. } => { return rpc_text(id, "invalid cwd", true, cap) } }
+    let timeout = args.u64_or("timeout_ms", 30000)?
+    if name == "run" {
+        let req = Request { cmd: args.field("cmd")?.as_str()?, cwd: dir, timeout: timeout }
+        let row = run_one(std.sys.Env.snapshot(), req)
+        return rpc_text(id, render_job(row), row.result.exit_code != 0, cap)
+    }
+    if name == "run_batch" {
+        let start = std.sys.Clock.now()
+        let jobs = args.opt_field("jobs")?
+        let cmds = args.opt_field("cmds")?
+        if jobs.is_some() == cmds.is_some() { return rpc_error(id, -32602, "supply either jobs or cmds") }
+        let list = if jobs is .Some(j) { j } else { args.field("cmds")? }
+        let plan = parse_jobs(mut list, dir, timeout)?
+        if plan.error != "" { return rpc_text(id, plan.error, true, cap) }
+        let rows = run_graph(plan, args.u64_or("max_concurrency", 32)?, args.bool_or("fail_fast", false)?)
+        let elapsed = (std.sys.Clock.now()-start) / 1000000
+        return rpc_text(id, render_batch(plan.items, rows, elapsed, false), false, cap)
+    }
+    if name == "session" {
+        let wait = args.str_or("wait_for", "")?
+        let budget = if wait == "" { args.u64_or("wait_ms", 0)? } else { args.u64_or("timeout_ms", 10000)? }
+        let (text, failed) = session_call(mut sessions, mut serial, SessionRequest {
+            action: args.field("action")?.as_str()?, id: args.str_or("id", "")?,
+            cmd: args.str_or("cmd", "")?, cwd: dir, input: args.str_or("input", "")?, wait: wait
+        }, budget, if cap == 0 { std.u64.MAX } else { cap })
+        return rpc_text(id, text, failed, cap)
+    }
+    rpc_error(id, -32602, "unknown tool")
+}
+
+priv fn handle_rpc(data: [u8], mut sessions: Vec<Session>, mut serial: u64) -> str
+    needs { std.sys.Net, Workspace, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad } {
+    let stream = std.json.Cursor.new(data)
+    stream.skip_value()?
+    let doc = std.json.Cursor.new(data)
+    if !stream.at_end() { return rpc_error("null", -32600, "one request per line required") }
+    let .Some(key) = doc.opt_field("id")? else { return "" }
+    let kind = key.kind()?
+    if kind != .Number && kind != .Str { return rpc_error("null", -32600, "invalid id") }
+    let id = std.text.from_utf8_lossy(key.raw()?)
+    let method = doc.field("method")?.as_str()?
+    match method {
+        "initialize" => {
+            let version = doc.field("params")?.str_or("protocolVersion", "2025-06-18")?
+            rpc(id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fastsh\",\"version\":\"3.2.0\"}}")
+        },
+        "tools/list" => rpc(id, TOOL_LIST),
+        "tools/call" => { call_tool(id, doc.field("params")?, mut sessions, mut serial) catch { std.json.Bad { .. } => rpc_error(id, -32602, "invalid tool arguments") } },
+        "ping" => rpc(id, "{}"),
+        _ => rpc_error(id, -32601, "method not found"),
+    }
+}
+
+priv fn serve() -> u8 needs { std.sys.Net, Workspace, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let sessions = Vec.new_linear<Session>()
+    defer { Vec.drain_with(move sessions) { move s => stop_session(move s) } }
+    let serial: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let line = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 { break }
+        let start: u64 = 0
+        for i in 0..n {
+            if buf.view_of()[i] != 10 { continue }
+            line.push_bytes(buf.view_of()[start..i])
+            let reply = handle_rpc(line.view_of(), mut sessions, mut serial) catch { std.json.Bad { .. } => rpc_error("null", -32700, "parse error") }
+            if reply != "" { std.sys.Stdio.write_out("$reply\n")? }
+            line.clear()
+            start = i + 1
+        }
+        line.push_bytes(buf.view_of()[start..n])
+        if line.len() > 16777216 { return 2 }
+    }
+    0
+}

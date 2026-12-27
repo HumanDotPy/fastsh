@@ -1,69 +1,83 @@
 namespace fastsh_blood
 
-/// Native Win32 bulk directory-stat FFI (`FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH`).
+// The standard library supplies the exact Win32 structures. No intermediate
+// packed records, per-entry stat calls or C marshalling buffer are required.
 pub extern service WinDirScan {
-    fn list(dir: [u8], mut out: [u8], mut written: u64) -> i32 = "win_dirscan_list"
-    fn stat_one(path: [u8], mut kind: u8, mut size: u64, mut mtime_s: i64, mut mtime_ns: u32) -> i32 = "win_dirscan_stat_one"
+    fn first(@ptr path: [u16], level: u32, mut data: std.sys.WinFindDataW, mode: u32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn next(handle: u64, mut data: std.sys.WinFindDataW) -> i32 = "FindNextFileW"
+    fn close(handle: u64) -> i32 = "FindClose"
+    fn attributes(@ptr path: [u16], level: u32, mut data: std.sys.WinFileAttrData) -> i32 = "GetFileAttributesExW"
+    fn last_error() -> u32 = "GetLastError"
 }
 
-/// One unpacked directory entry from [[WinDirScan.list]], carrying full NTFS/ReFS stat metadata
-/// without any per-file `lstat` syscall.
 pub struct DirStatEntry {
     pub name: str
-    /// `0` = regular file, `1` = directory, `2` = symlink/reparse point.
     pub kind: u8
     pub size: u64
     pub mtime_s: i64
     pub mtime_ns: u32
 }
 
-/// Scans one directory using `FindFirstFileExW` into a reusable byte buffer, growing automatically
-/// if the directory exceeds the current buffer capacity.
-/// Returns `0` on success, `-3` if missing, `-4` if access denied, `-5` if not a dir, `-1` on error.
-pub fn scan_dir_entries(
-    abs_dir: str,
-    mut raw_buf: Vec<u8>,
-    mut out: Vec<DirStatEntry>,
-) -> i32 needs { WinDirScan } {
-    out.clear()
-    if raw_buf.len() < 16_384u64 {
-        raw_buf = Vec.filled<u8>(16_384u64, 0u8)
-    }
-    let written: u64 = 0u64
-    let rc: i32 = WinDirScan.list(abs_dir, mut raw_buf.items.slice_mut(0u64, raw_buf.len()), mut written)
-    if rc == -2i32 {
-        if written == 0u64 || written > 67_108_864u64 { return -1i32 }
-        let grow: u64 = if written + 4096u64 > raw_buf.len() * 2u64 { written + 4096u64 } else { raw_buf.len() * 2u64 }
-        raw_buf = Vec.filled<u8>(grow, 0u8)
-        written = 0u64
-        rc = WinDirScan.list(abs_dir, mut raw_buf.items.slice_mut(0u64, raw_buf.len()), mut written)
-    }
-    if rc != 0i32 { return rc }
+priv fn scan_kind(attrs: u32) -> u8 {
+    if (attrs & 1024) != 0 { 2 } else if (attrs & 16) != 0 { 1 } else { 0 }
+}
 
-    let slice: [u8] = raw_buf.view_of()
-    let pos: u64 = 0u64
-    while pos + 24u64 <= written {
-        let kind: u8 = slice[pos]
-        let name_len: u64 = std.bytes.load_u16_le(slice, pos + 2u64).to_u64()
-        let size: u64 = std.bytes.load_u64_le(slice, pos + 4u64)
-        let mtime_s: i64 = std.bytes.load_u64_le(slice, pos + 12u64).to_i64()
-        let mtime_ns: u32 = std.bytes.load_u32_le(slice, pos + 20u64)
-        let name_start: u64 = pos + 24u64
-        let name_end: u64 = name_start + name_len
-        if name_end > written { return -1i32 }
-        let name: str = try {
-            std.text.from_utf8_slice(slice[name_start..name_end])?
-        } catch {
-            std.Malformed { .. } => return -1i32,
-        }
-        out.push(DirStatEntry {
-            name: name,
-            kind: kind,
-            size: size,
-            mtime_s: mtime_s,
-            mtime_ns: mtime_ns,
-        })
-        pos = name_end
+priv fn scan_error(error: u32) -> i32 {
+    match error { 2 | 3 => -3, 5 => -4, 267 => -5, _ => -1 }
+}
+
+priv fn scan_path(path: str, wildcard: bool) -> Vec<u16> {
+    if path.is_empty() || path.len() > 32000 || path.contains("\u{0}") { return [] }
+    let p = path.replace("/", "\\")
+    if p.len() >= 240 && p.byte(1) == ':' && p.byte(2) == 92 { p = "\\\\?\\$p" }
+    if wildcard {
+        if !p.ends_with("\\") { p.push("\\") }
+        p.push("*")
     }
-    0i32
+    std.sys.utf8_to_utf16_nul(p)
+}
+
+priv fn scan_stat(path: str, mut kind: u8, mut size: u64, mut seconds: i64, mut nanos: u32) -> i32 needs { WinDirScan } {
+    let wide = scan_path(path, false)
+    if wide.is_empty() { return -1 }
+    let data = std.sys.WinFileAttrData { attrs: 0, creation_lo: 0, creation_hi: 0, access_lo: 0,
+        access_hi: 0, write_lo: 0, write_hi: 0, size_hi: 0, size_lo: 0 }
+    if WinDirScan.attributes(wide.view_of(), 0, mut data) == 0 { return scan_error(WinDirScan.last_error()) }
+    let (sec, ns) = std.sys.win_filetime_to_timespec(data.write_lo, data.write_hi)
+    seconds = sec
+    nanos = ns.to_u32()
+    kind = scan_kind(data.attrs)
+    size = (data.size_hi.to_u64() << 32) | data.size_lo.to_u64()
+    0
+}
+
+pub fn scan_dir_entries(abs_dir: str, mut out: Vec<DirStatEntry>) -> i32 needs { WinDirScan } {
+    out.clear()
+    let wide = scan_path(abs_dir, true)
+    if wide.is_empty() { return -1 }
+    let data = std.sys.WinFindDataW { attrs: 0, creation_lo: 0, creation_hi: 0, access_lo: 0,
+        access_hi: 0, write_lo: 0, write_hi: 0, size_hi: 0, size_lo: 0, reserved0: 0, reserved1: 0,
+        file_name: [0u16; 260], alt_file_name: [0u16; 14] }
+    // FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH
+    let handle = WinDirScan.first(wide.view_of(), 1, mut data, 0, 0, 2)
+    if handle == std.u64.MAX { return scan_error(WinDirScan.last_error()) }
+    defer { WinDirScan.close(handle) }
+    loop {
+        let n: u64 = 0
+        while n < 260 && data.file_name[n] != 0 { n += 1 }
+        if n == 0 || n == 260 { return -1 }
+        let name = std.sys.utf16_slice_to_utf8(data.file_name[0..n]) catch {
+            std.sys.Utf16Invalid { .. } => { return -1 }
+        }
+        if name != "." && name != ".." {
+            let (sec, ns) = std.sys.win_filetime_to_timespec(data.write_lo, data.write_hi)
+            out.push(DirStatEntry { name: move name, kind: scan_kind(data.attrs),
+                size: (data.size_hi.to_u64() << 32) | data.size_lo.to_u64(),
+                mtime_s: sec, mtime_ns: ns.to_u32() })
+        }
+        if WinDirScan.next(handle, mut data) == 0 {
+            let error = WinDirScan.last_error()
+            return if error == 18 { 0 } else { scan_error(error) }
+        }
+    }
 }

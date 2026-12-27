@@ -140,13 +140,12 @@ priv fn scan_worktree_diff_fast(
     hi: u64,
     wenv: DiffWtEnv,
     depth: u64,
-    mut raw_buf: Vec<u8>,
     mut abs_scratch: str,
     mut out: Vec<git.diff.FileDiff>,
 ) -> bool needs { std.sys.Fs, WinDirScan } {
     if lo >= hi || depth > MAX_DIFF_WALK_DEPTH { return true }
     let dents: Vec<DirStatEntry> = []
-    let rc: i32 = scan_dir_entries(abs_dir, mut raw_buf, mut dents)
+    let rc: i32 = scan_dir_entries(abs_dir, mut dents)
     if rc == -3i32 || rc == -5i32 {
         diff_emit_deleted_range(ix, lo, hi, mut out)
         return true
@@ -193,7 +192,7 @@ priv fn scan_worktree_diff_fast(
                     let child_rel: str = if rel_dir.len() == 0u64 { leaf.clone() } else { "${rel_dir}/${leaf}" }
                     if !scan_worktree_diff_fast(
                         diff_join_win(abs_dir, leaf), child_rel, ix, seg_lo, seg_hi,
-                        wenv, depth + 1u64, mut raw_buf, mut abs_scratch, mut out,
+                        wenv, depth + 1u64, mut abs_scratch, mut out,
                     ) {
                         return false
                     }
@@ -482,7 +481,7 @@ pub fn run_diff(
         let idx_sz: u64 = 0u64
         let idx_ms: i64 = 0i64
         let idx_mns: u32 = 0u32
-        let idx_rc: i32 = WinDirScan.stat_one(repo.index_path(), mut idx_kind, mut idx_sz, mut idx_ms, mut idx_mns)
+        let idx_rc: i32 = scan_stat(repo.index_path(), mut idx_kind, mut idx_sz, mut idx_ms, mut idx_mns)
         let index_mtime_s: i64 = if idx_rc == 0i32 { idx_ms } else { 0i64 }
         let (attr_filter, attr_text): (bool, bool) = inspect_root_gitattributes(repo.root)
         let wenv: DiffWtEnv = DiffWtEnv {
@@ -491,11 +490,10 @@ pub fn run_diff(
             attr_has_filter: attr_filter,
             attr_has_text: attr_text,
         }
-        let raw_buf: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
         let abs_scratch: str = std.text.with_capacity(repo.root.len() + 256u64)
         if !scan_worktree_diff_fast(
             repo.root, "", ix, 0u64, ix.len(), wenv, 0u64,
-            mut raw_buf, mut abs_scratch, mut diffs,
+            mut abs_scratch, mut diffs,
         ) {
             return false
         }

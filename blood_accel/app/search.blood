@@ -1,0 +1,170 @@
+namespace fastsh_blood
+
+priv fn simple_pattern(p: str) -> bool {
+    if p.is_empty() { return false }
+    for ch in ["\\", "(", ")", "*", "+", "[", "]", "^", "$", "|", ".", "?", "{"] {
+        if p.contains(ch) { return false }
+    }
+    true
+}
+
+priv fn collect_files(base: str, rel: str, depth: u64, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth >= 128 { return }
+    let entries = std.sys.Fs.list(full_path(base, rel))?
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") || e.name == "target" || e.name == "node_modules" { continue }
+        let path = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind == .Dir { collect_files(base, path, depth+1, mut files)? }
+        else if e.kind == .File { files.push(move path) }
+    }
+}
+
+priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
+    let name = a[0]
+    let count = false
+    let list = false
+    let fixed = false
+    let invert = false
+    let number = name == "rg"
+    let ignore_case = false
+    let whole = false
+    let word = false
+    let quiet_mode = false
+    let no_file = false
+    let limit = std.u64.MAX
+    let at: u64 = 1
+    while at < a.len() && a[at].starts_with("-") {
+        let flag = a[at]
+        at += 1
+        if flag == "--" { break }
+        if flag == "-m" || flag == "--max-count" {
+            let parsed: Option<u64> = try std.num.parse_u64(arg_at(a, at))
+            let .Some(max) = parsed else { return .None }
+            at += 1
+            limit = max
+            continue
+        }
+        let opts = match flag {
+            "--count" => "c", "--files-with-matches" => "l", "--fixed-strings" => "F",
+            "--ignore-case" => "i", "--line-number" => "n", "--no-line-number" => "N",
+            "--no-filename" => "I", "--invert-match" => "v", "--line-regexp" => "x",
+            "--word-regexp" => "w", "--quiet" => "q",
+            _ => flag[1..flag.len()].clone(),
+        }
+        for i in 0..opts.len() {
+            match opts.byte(i) {
+                'c' => count = true, 'l' => list = true, 'F' => fixed = true,
+                'i' => ignore_case = true, 'n' => number = true, 'N' => number = false,
+                'v' => invert = true, 'x' => whole = true, 'w' => word = true,
+                'q' => quiet_mode = true, 'I' => no_file = true,
+                'E' | 'r' | 'R' if name == "grep" => {},
+                _ => { return .None },
+            }
+        }
+    }
+    let pattern = arg_at(a, at)
+    if at >= a.len() || a.len() > at + 2 { return .None }
+    let matcher: Option<regex.Matcher> = .None
+    if !fixed && !simple_pattern(pattern) || ignore_case || word {
+        if fixed && !simple_pattern(pattern) { return .None }
+        let expr = if ignore_case { "(?i)$pattern" } else { pattern.clone() }
+        matcher = try regex.Matcher.compile(expr, regex.CompileOptions { budget: .Runtime, word: word })
+        if matcher.is_none() { return .Some(error_text(2, "invalid search pattern")) }
+    }
+    let path = arg_at(a, at+1)
+    let files: Vec<str> = []
+    let dir = if path == "" { cwd.clone() } else { full_path(cwd, path) }
+    let stamp: Option<std.sys.Stat> = if name == "fd" || path != "" { .Some(std.sys.Fs.stat(dir)?) } else { .None }
+    let recursive = name == "fd" || (stamp is .Some(meta) && meta.kind == .Dir)
+    let key: str = ""
+    let watch: u64 = 0
+    defer { if watch != 0 { Workspace.release(watch) } }
+    if recursive && stamp is .Some(info) && info.kind == .Dir {
+        key = "$cwd\u{0}${std.json.encode(a)}"
+        if Workspace.tree(key, info) is .Some(hit) { return .Some(move hit) }
+        watch = Workspace.watch(dir)
+    }
+    if recursive {
+        collect_files(cwd, if path == "." { "" } else { path.clone() }, 0, mut files)?
+        files.sort()
+    } else { files.push(path.clone()) }
+    let out: str = ""
+    let found = false
+    let complete = true
+    let pipe = stdin.clone()
+    for file in files {
+        if name == "fd" {
+            let leaf = std.path.file_name(file) ?? ""
+            let yes = if matcher is .Some(re) { re.find_bytes_at(leaf, 0).is_some() } else { leaf.contains(pattern) }
+            if yes { out.push("$file\n") }
+            continue
+        }
+        let text: str = if file == "" { std.mem.take(mut pipe) } else {
+            let .Some(contents) = Workspace.read(full_path(cwd, file)) else { complete = false; continue }
+            move contents
+        }
+        let i: u64 = 0
+        let n: u64 = 0
+        let row: u64 = 1
+        while i < text.len() && n < limit {
+            let start = i
+            let end: u64 = 0
+            if matcher.is_none() && !invert && !whole && pattern != "" {
+                let pos = text.find_from(pattern, i) ?? text.len()
+                if pos == text.len() { break }
+                end = text.find_from("\n", pos) ?? text.len()
+                if !count && !list && !quiet_mode {
+                    start = pos
+                    while start > i && text.byte(start-1) != 10 { start -= 1 }
+                    if number { for k in i..start { if text.byte(k) == 10 { row += 1 } } }
+                }
+            } else {
+                end = text.find_from("\n", i) ?? text.len()
+                let stop = if end > i && text.byte(end-1) == 13 { end-1 } else { end }
+                let line = text[i..stop]
+                let yes = if matcher is .Some(re) {
+                    if whole { re.matches(line) } else { re.find_bytes_at(line, 0).is_some() }
+                } else if whole { line == pattern } else { line.contains(pattern) }
+                if yes == invert { i = end + 1; row += 1; continue }
+            }
+            n += 1
+            found = true
+            if quiet_mode { return .Some(JobResult {}) }
+            if list { out.push("$file\n"); break }
+            if !count {
+                if recursive && !no_file { out.push("$file:") }
+                if number { out.push("$row:") }
+                out.push(text[start..end])
+                out.push("\n")
+            }
+            row += 1
+            i = end + 1
+        }
+        if count && !list && !quiet_mode && (n != 0 || name == "grep") {
+            if recursive && !no_file { out.push("$file:") }
+            out.push("$n\n")
+        }
+    }
+    let result = JobResult { stdout: move out, exit_code: if found || name == "fd" { 0 } else { 1 } }
+    if watch != 0 && complete && stamp is .Some(info) && Workspace.save_tree(key, info, watch, result) { watch = 0 }
+    .Some(move result)
+}
+
+priv fn hash_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: str = ""
+    for i in 1..std.num.max(a.len(), 2) {
+        let name = if a.len() == 1 { "-" } else { a[i].clone() }
+        if name.starts_with("-") && name != "-" { return .None }
+        let data = if name == "-" { std.bytes.of_str(stdin) } else { std.sys.Fs.read(full_path(cwd, name))? }
+        match a[0] {
+            "md5sum" => std.enc.push_hex(mut out, std.crypto.md5(data.view_of()), 16),
+            "sha1sum" => std.enc.push_hex(mut out, std.crypto.sha1(data.view_of()), 20),
+            "sha256sum" => std.enc.push_hex(mut out, std.crypto.sha256(data.view_of()), 32),
+            "sha384sum" => std.enc.push_hex(mut out, std.crypto.sha384(data.view_of()), 48),
+            "sha512sum" => std.enc.push_hex(mut out, std.crypto.sha512(data.view_of()), 64),
+            _ => { return .None },
+        }
+        out.push("  $name\n")
+    }
+    .Some(ok_text(move out))
+}

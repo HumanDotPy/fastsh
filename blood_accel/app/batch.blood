@@ -1,0 +1,146 @@
+namespace fastsh_blood
+
+priv struct Request {
+    cmd: str
+    cwd: str
+    timeout: u64
+    id: str = ""
+    after: Vec<str> = []
+    after_any: Vec<str> = []
+    bindings: Vec<str> = []
+    reserve: u64 = 0
+}
+
+priv struct Finished {
+    result: JobResult
+    external: bool
+    skipped: bool = false
+}
+
+priv fn run_one(env: std.sys.EnvMap, req: Request) -> Finished needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !req.bindings.is_empty() {
+        if Workspace.root() != "" || env.get("FASTSH_NATIVE_ONLY").is_some() {
+            return skipped("shell disabled")
+        }
+        let launch = bash_command(env, req.cmd, req.cwd, req.timeout)
+        let vars: Vec<str> = []
+        for entry in env.entries_bytes() {
+            let name = entry.key.to_str() ?? ""
+            let upper = std.text.ascii_upper_str(name)
+            if name.is_empty() || upper.starts_with("OUT_") || upper.starts_with("FILE_") { continue }
+            let value = entry.value.to_str() ?? ""
+            vars.push("$name=$value")
+        }
+        for binding in req.bindings { vars.push(binding.clone()) }
+        launch.env = .Some(move vars)
+        return Finished { result: child(launch), external: true }
+    }
+    let external = false
+    let r = execute(env, req.cmd, req.cwd, req.timeout, "", mut external)
+    Finished { result: move r, external: external }
+}
+
+priv fn run_many(items: Vec<Request>, width: u64) -> Vec<Finished>
+    needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let env = std.sys.Env.snapshot()
+    let results: Vec<Finished> = []
+    let pos: u64 = 0
+    let chunk = std.num.clamp(width, 1, 32)
+    while pos < items.len() {
+        let end = std.num.min(items.len(), pos + chunk)
+        let jobs = items.view_of()
+        let group = std.tasks.par_map(jobs[pos..end]) { req => run_one(env, req) }
+        for row in group { results.push(row.clone()) }
+        pos = end
+    }
+    results
+}
+
+priv fn render_job(item: Finished) -> str {
+    if item.skipped { return "${item.result.stdout}[0ms · error]" }
+    let r = item.result
+    let out = r.stdout.clone()
+    if out != "" && !out.ends_with("\n") { out.push("\n") }
+    if r.stderr != "" {
+        out.push("[stderr]\n")
+        out.push(r.stderr)
+        if !out.ends_with("\n") { out.push("\n") }
+    }
+    let kind = if item.external { "external" } else { "built-in" }
+    out.push("[${r.elapsed_ms}ms · $kind")
+    if r.timed_out { out.push(" · timed out") }
+    if r.exit_code != 0 { out.push(" · exit ${r.exit_code}") }
+    out.push("]")
+    out
+}
+
+priv fn render_batch(items: Vec<Request>, results: Vec<Finished>, elapsed: u64, json: bool) -> str {
+    let out: str = ""
+    let failures: u64 = 0
+    let external: u64 = 0
+    if json { out.push("{\"elapsed_ms\":$elapsed,\"jobs\":[") }
+    for i in 0..results.len() {
+        let r = results[i].result
+        if r.exit_code != 0 { failures += 1 }
+        if results[i].external { external += 1 }
+        if json {
+            if i != 0 { out.push(",") }
+            let obj = std.json.encode(r)
+            out.push("{\"cmd\":${std.json.encode(items[i].cmd)},")
+            out.push(obj[1..obj.len()])
+        } else {
+            let label = if items[i].id == "" { "" } else { " · ${items[i].id}" }
+            out.push("=== [${i+1}$label] ${items[i].cmd} ===\n")
+            out.push(render_job(results[i]))
+            out.push("\n\n")
+        }
+    }
+    if json { out.push("]}"); return out }
+    out.push("[${elapsed}ms · ${items.len()} jobs")
+    if external < items.len() { out.push(" · ${items.len()-external} built-in") }
+    if external != 0 { out.push(" · $external external") }
+    if failures != 0 { out.push(" · $failures failed") }
+    out.push("]")
+    out
+}
+
+priv fn cli_batch(args: Vec<str>) -> u8 needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let ms: u64 = 30000
+    let width: u64 = 32
+    let json = false
+    let stdin = false
+    let fail_fast = false
+    let items: Vec<Request> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" { json = true }
+        else if arg == "--fail-fast" { fail_fast = true }
+        else if arg == "--stdin" { stdin = true }
+        else if arg == "--cwd" && i+1 < args.len() { i += 1; cwd = std.sys.Fs.resolve(args[i])? }
+        else if arg == "--timeout-ms" && i+1 < args.len() { i += 1; ms = std.num.parse_u64(args[i]) ?? 0 }
+        else if arg == "--max-concurrency" && i+1 < args.len() { i += 1; width = std.num.parse_u64(args[i]) ?? 1 }
+        else if arg.starts_with("--") { return 2 }
+        else { items.push(Request { cmd: arg.clone(), cwd: cwd.clone(), timeout: ms }) }
+        i += 1
+    }
+    let start = std.sys.Clock.now()
+    let results: Vec<Finished> = []
+    if stdin {
+        if !items.is_empty() { return 2 }
+        let data = std.sys.Stdio.read_all_bytes(16777216)?
+        let list = std.json.Cursor.new(data.view_of())
+        let plan = parse_jobs(mut list, cwd, ms) catch { std.json.Bad { .. } => { return 2 } }
+        if plan.error != "" || !list.at_end() { return 2 }
+        results = run_graph(plan, width, fail_fast)
+        items = plan.items
+    } else {
+        if items.is_empty() { return 2 }
+        results = run_graph(JobPlan { items: items.clone() }, width, fail_fast)
+    }
+    let text = render_batch(items, results, (std.sys.Clock.now()-start)/1000000, json)
+    std.sys.Stdio.write_out("$text\n")?
+    for r in results { if r.result.exit_code != 0 { return 1 } }
+    0
+}

@@ -1,0 +1,47 @@
+namespace fastsh_blood
+
+// One-shot recursive notifications. Arm before enumeration and publish only
+// if the watch has remained quiet. No worker thread or idle polling.
+priv shareable extern service Change {
+    fn arm(@ptr dir: [u16], subtree: i32, mask: u32) -> u64 = "FindFirstChangeNotificationW"
+    fn poll(handle: u64, timeout: u32) -> u32 = "WaitForSingleObject"
+    fn close(handle: u64) -> i32 = "FindCloseChangeNotification"
+}
+
+priv struct TreeResult {
+    key: str
+    stamp: std.sys.Stat
+    handle: u64
+    value: JobResult
+}
+
+priv fn discard_tree(mut trees: Vec<TreeResult>, i: u64) needs { Change } {
+    let old = trees.swap_remove(i) catch { std.NotFound => { return } }
+    let _ = Change.close(old.handle);
+}
+
+priv fn quiet(handle: u64) -> bool needs { Change } {
+    Change.poll(handle, 0) == 258
+}
+
+priv fn arm_watch(dir: str) -> u64 needs { Change } {
+    if dir.len() < 3 || dir.byte(1) != 58 || dir.contains("\u{0}") { return 0 }
+    let path = scan_path(dir, false)
+    if path.is_empty() { return 0 }
+    // Names, subdirectories, attributes, size, writes, creation and ACLs.
+    let h = Change.arm(path.view_of(), 1, 351)
+    if h == std.u64.MAX { 0 } else { h }
+}
+
+priv fn cached_tree(mut trees: Vec<TreeResult>, key: str, stamp: std.sys.Stat) -> Option<JobResult> needs { Change } {
+    let i = trees.len()
+    while i > 0 {
+        i -= 1
+        if trees[i].key != key { continue }
+        if trees[i].stamp == stamp && quiet(trees[i].handle) {
+            return .Some(trees[i].value.clone())
+        }
+        discard_tree(mut trees, i)
+    }
+    .None
+}

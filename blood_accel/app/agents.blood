@@ -1,0 +1,43 @@
+namespace fastsh_blood
+
+priv struct Agent {
+    id: str
+    dir: str
+    file: str
+    shape: str
+    nested: bool = false
+    file_only: bool = false
+    preferred: str = ""
+    legacy: str = ""
+}
+
+priv fn targets(env: std.sys.EnvMap, home: str, local: str, profile: str) -> Vec<Agent> {
+    let roaming = env.get("APPDATA") ?? std.path.join(home, "AppData/Roaming")
+    let xdg = env.get("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    [
+        Agent { id: "antigravity", dir: std.path.join(home, ".gemini/config"), file: "mcp_config.json", shape: "Antigravity" },
+        Agent { id: "claude-code", dir: env.get("CLAUDE_CONFIG_DIR") ?? home.clone(), file: ".claude.json", shape: "Standard", file_only: true },
+        Agent { id: "claude-desktop", dir: std.path.join(roaming, "Claude"), file: "claude_desktop_config.json", shape: "Standard" },
+        Agent { id: "cursor", dir: std.path.join(home, ".cursor"), file: "mcp.json", shape: "Standard" },
+        Agent { id: "devin", dir: std.path.join(roaming, "devin"), file: "mcp_config.json", shape: "Standard" },
+        Agent { id: "windsurf", dir: std.path.join(home, ".codeium/windsurf"), file: "mcp_config.json", shape: "Standard" },
+        Agent { id: "codex", dir: env.get("CODEX_HOME") ?? std.path.join(home, ".codex"), file: "config.toml", shape: "TomlServers" },
+        Agent { id: "zcode", dir: std.path.join(home, ".zcode/cli"), file: "config.json", shape: "TypedStdio", nested: true },
+        Agent { id: "dsh", dir: std.path.join(std.path.join(home, ".dsh/profiles"), profile), file: "cordis.patch.yml", shape: "DshCordisYaml" },
+        Agent { id: "grok", dir: std.path.join(home, ".grok"), file: "config.toml", shape: "TomlServers" },
+        Agent { id: "hermes", dir: env.get("HERMES_HOME") ?? std.path.join(local, "hermes"), file: "config.yaml", shape: "Yaml" },
+        Agent { id: "opencode", dir: std.path.join(xdg, "opencode"), file: "opencode.json", shape: "LocalArgv", nested: true, preferred: "opencode.jsonc" },
+        Agent { id: "muse", dir: std.path.join(xdg, "muse"), file: "settings.json", shape: "TypedStdio" },
+        Agent { id: "oh-my-pi", dir: std.path.join(home, ".omp/agent"), file: "mcp.json", shape: "TypedStdio" },
+        Agent { id: "pi", dir: env.get("PI_CODING_AGENT_DIR") ?? std.path.join(home, ".pi/agent"), file: "mcp.json", shape: "Standard" },
+        Agent { id: "openclaw", dir: env.get("OPENCLAW_STATE_DIR") ?? std.path.join(home, ".openclaw"), file: "openclaw.json", shape: "StandardEnabled", nested: true },
+        Agent { id: "minimax-code", dir: env.get("MINIMAX_DATA_DIR") ?? std.path.join(home, ".minimax"), file: "mcp.json", shape: "Standard" },
+        Agent { id: "kimi-code", dir: env.get("KIMI_CODE_HOME") ?? std.path.join(home, ".kimi-code"), file: "mcp.json", shape: "Standard" },
+        Agent { id: "copilot-cli", dir: env.get("COPILOT_HOME") ?? std.path.join(home, ".copilot"), file: "mcp-config.json", shape: "CopilotLocal" },
+        Agent { id: "codebuddy", dir: env.get("CODEBUDDY_CONFIG_DIR") ?? std.path.join(home, ".codebuddy"), file: ".mcp.json", shape: "Standard", legacy: "mcp.json" },
+        Agent { id: "qoder-cli", dir: env.get("QODER_CONFIG_DIR") ?? std.path.join(home, ".qoder"), file: "settings.json", shape: "Standard" },
+        Agent { id: "strata", dir: std.path.join(env.get("STRATA_HOME") ?? std.path.join(home, ".strata"), "data/agent/home/profiles/web"), file: "cordis.patch.yml", shape: "DshCordisYaml" },
+        Agent { id: "atomcode", dir: env.get("ATOMCODE_HOME") ?? std.path.join(home, ".atomcode"), file: "mcp.json", shape: "AtomCode" },
+        Agent { id: "crush", dir: env.get("CRUSH_GLOBAL_CONFIG") ?? std.path.join(xdg, "crush"), file: "crushrc", shape: "CrushRc" },
+    ]
+}

@@ -6,7 +6,7 @@ What happens when a coding agent asks for the same Git information twice? On Spa
 
 A status query needs directory metadata, the Git index and a comparison of the two. Starting a separate Git process for each request adds overhead before that work begins. [Blood](https://github.com/anomalyco/blood) gave us Git, directory traversal and diff libraries that compile into a native DLL with a C interface. We could keep the Rust MCP server running and pass it the answer directly.
 
-- [Status](../blood_accel/status_fast.blood) merges sorted index entries with a worktree walk. A [small C helper](../blood_accel/c/win_dirscan.c) gets file metadata in batches from Windows directory listings, saving a separate lookup for each file.
+- [Status](../blood_accel/status_fast.blood) merges sorted index entries with a worktree walk. The [Blood scanner](../blood_accel/win_dirscan.blood) gets file metadata in batches from Windows directory listings, saving a separate lookup for each file.
 - [JSON summaries](../blood_accel/json_fast.blood) use AVX2 to scan input in 32-byte chunks. Counting top-level keys skips building a full object tree. This query went from 10.99 to 1.83 ms with the Git cache off.
 - The [Rust host](../src/blood_accel.rs) checks the DLL interface and falls back to existing Git or Rust paths for unsupported cases. It checks filesystem watcher events and Git metadata before reusing results. Rust also handles search and dispatch. The large `find` gain was already present with Blood disabled.
 

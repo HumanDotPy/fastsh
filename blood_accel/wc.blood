@@ -83,6 +83,11 @@ priv fn wc_lossy_count(data: [u8]) -> u64 {
 @export("fastsh_blood_wc")
 pub fn fastsh_blood_wc(data: [u8], flags: u32, mut prev: u32, mut column: u64,
     mut lines: u64, mut words: u64, mut chars: u64, mut longest: u64) -> u64 {
+    count_chunk(data, flags, mut prev, mut column, mut lines, mut words, mut chars, mut longest)
+}
+
+priv fn count_chunk(data: [u8], flags: u32, mut prev: u32, mut column: u64,
+    mut lines: u64, mut words: u64, mut chars: u64, mut longest: u64) -> u64 {
     let want_words = (flags & 1) != 0
     let want_chars = (flags & 2) != 0
     let want_width = (flags & 4) != 0

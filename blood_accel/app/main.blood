@@ -1,0 +1,133 @@
+namespace fastsh_blood
+
+@derive(std.Json)
+priv struct JobResult {
+    stdout: str = ""
+    stderr: str = ""
+    exit_code: u8 = 0
+    timed_out: bool = false
+    elapsed_ms: u64 = 0
+    closed_helpers: u64 = 0
+    hint: Option<str> = .None
+}
+
+priv fn ok_text(move text: str) -> JobResult { JobResult { stdout: move text } }
+priv fn error_text(code: u8, msg: str) -> JobResult {
+    JobResult { stderr: "$msg\n", exit_code: code }
+}
+
+priv fn child(cmd: std.sys.Command) -> JobResult needs { std.sys.Process } {
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => { return error_text(127, "unable to launch ${cmd.program}") }
+    }
+    let code: u8 = match result.status {
+        .Code(c) => c,
+        .Signal(s) => 128 + s,
+        .Unknown => 1,
+    }
+    JobResult { stdout: result.stdout, stderr: result.stderr,
+        exit_code: if result.timed_out { 124 } else { code }, timed_out: result.timed_out }
+}
+
+priv fn bash_command(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> std.sys.Command {
+    let root = env.get("ProgramFiles") ?? "C:/Program Files"
+    let path = std.path.join(root, "Git/bin/bash.exe")
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "--noprofile")
+    std.sys.arg(mut cmd, "--norc")
+    std.sys.arg(mut cmd, "-c")
+    if env.get("LC_ALL").is_none() && env.get("LANG").is_none() {
+        std.sys.arg(mut cmd, "export LC_CTYPE=C.UTF-8\n$script")
+    } else { std.sys.arg(mut cmd, script) }
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, std.num.min(ms, 86400000) * 1000000)
+    cmd
+}
+
+priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str, mut external: bool) -> JobResult needs { Workspace, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    if ms == 0 { return JobResult { exit_code: 124, timed_out: true } }
+    let root = Workspace.root()
+    if root != "" && !file_allowed(root, cwd, ".") { return error_text(1, "fastsh: cwd outside root") }
+    if root == "" && script.trim() == "git rev-parse HEAD" {
+        if git_head(env, cwd) is .Some(text) {
+            return JobResult { stdout: move text, elapsed_ms: (std.sys.Clock.now()-start)/1000000 }
+        }
+    }
+    let local = native_run(env, script, cwd, ms, input) catch {
+        std.sys.IoError { .. } => .Some(error_text(1, "fastsh: file operation failed"))
+    }
+    external = local.is_none() || script.starts_with("git ")
+    let result = if local is .Some(r) { r } else if root != "" || input != "" || env.get("FASTSH_NATIVE_ONLY").is_some() {
+        error_text(126, "fastsh: script requires an external shell")
+    } else { child(bash_command(env, script, cwd, ms)) }
+    result.elapsed_ms = (std.sys.Clock.now() - start) / 1000000
+    result
+}
+
+priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if args.is_empty() { return 2 }
+    if args[0] == "--version" || args[0] == "-V" {
+        std.sys.Stdio.write_out("fastsh 3.2.0\n")?
+        return 0
+    }
+    if args[0] == "install" || args[0] == "uninstall" { return install(args)? }
+    if args[0] == "doctor" { return doctor(arg_at(args, 1) == "--json")? }
+    if args[0] == "batch" { return cli_batch(args)? }
+    if args[0] == "mcp" { return serve()? }
+    if args[0] != "run" { std.sys.Stdio.eprintln("usage: fastsh run [options] <cmd>"); return 2 }
+    let json = false
+    let use_input = !std.sys.Stdio.is_tty(0)
+    let cwd = std.sys.Fs.resolve(".")?
+    let ms: u64 = 30000
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" { i += 1; break }
+        if a == "--json" { json = true }
+        else if a == "--no-stdin" { use_input = false }
+        else if a == "--stdin" { use_input = true }
+        else if a == "-q" || a == "--quiet" {}
+        else if a == "--cwd" && i + 1 < args.len() { i += 1; cwd = std.sys.Fs.resolve(args[i])? }
+        else if a == "--timeout-ms" && i + 1 < args.len() { i += 1; ms = std.num.parse_u64(args[i]) ?? 0 }
+        else { break }
+        i += 1
+    }
+    if i + 1 != args.len() { return 2 }
+    let external = false
+    let input: str = ""
+    if use_input {
+        let data = std.sys.Stdio.read_all_bytes(67108864)?
+        input = std.text.from_utf8_lossy(data.view_of())
+    }
+    let r = execute(std.sys.Env.snapshot(), args[i], cwd, ms, input, mut external)
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(r))?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        std.sys.Stdio.write_out(r.stdout)?
+        std.sys.Stdio.write_err_bytes(r.stderr)?
+    }
+    r.exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Change } {
+        let args = std.os.args()
+        let fence = std.sys.Env.var("FASTSH_ROOT") ?? ""
+        if arg_at(args, 0) == "mcp" && args.len() > 1 {
+            if args.len() != 3 || args[1] != "--root" || args[2].is_empty() { return 2 }
+            fence = args[2].clone()
+        }
+        if fence != "" {
+            let resolved = std.sys.Fs.resolve(fence) ?? ""
+            let info: Option<std.sys.Stat> = try std.sys.Fs.stat(resolved)
+            let .Some(st) = info else { return 2 }
+            if resolved.is_empty() || st.kind != .Dir { return 2 }
+            fence = canonical_path(resolved)
+        }
+        provide { CachedFiles(std.sys.Env.var("FASTSH_NO_CACHE").is_none(), move fence) } {
+            cli(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("fastsh: I/O error"); 1 } }
+        }
+    }
+}
