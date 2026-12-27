@@ -73,7 +73,7 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> n
     }
     let path = arg_at(a, at+1)
     let files: Vec<str> = []
-    let dir = if path == "" { cwd.clone() } else { full_path(cwd, path) }
+    let dir = if path == "" { cwd.clone() } else { read_path(cwd, path) }
     let stamp: Option<std.sys.Stat> = if name == "fd" || path != "" { .Some(std.sys.Fs.stat(dir)?) } else { .None }
     let recursive = name == "fd" || (stamp is .Some(meta) && meta.kind == .Dir)
     let key: str = ""
@@ -100,7 +100,7 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> n
             continue
         }
         let text: str = if file == "" { std.mem.take(mut pipe) } else {
-            let .Some(contents) = Workspace.read(full_path(cwd, file)) else { complete = false; continue }
+            let .Some(contents) = Workspace.read(read_path(cwd, file)) else { complete = false; continue }
             move contents
         }
         let i: u64 = 0

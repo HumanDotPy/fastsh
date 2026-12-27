@@ -56,9 +56,6 @@ priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
         let dst = full_path(cwd, a[2])
         match name {
             "mv" => std.sys.Fs.rename(file, dst)?,
-            "diff" => {
-                if std.sys.Fs.read(file)? != std.sys.Fs.read(dst)? { return .None }
-            },
             _ => { return .None },
         }
         return .Some(JobResult {})
@@ -105,14 +102,8 @@ priv fn local_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms
             out.push(tail_args(a, if opt == "-n" { 2 } else { 1 }))
             if opt != "-n" { out.push("\n") }
         },
-        "printf" => {
-            if opt == "%d" && a.len() == 3 { out.push(std.text.show(std.num.parse_i64(a[2]) ?? 0)) }
-            else if opt == "%s" || opt == "%s\\n" {
-                for i in 2..a.len() { out.push(a[i]); if opt != "%s" { out.push("\n") } }
-            } else if !opt.contains("%") && !opt.starts_with("-") {
-                out.push(opt.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r"))
-            } else { return .None }
-        },
+        "printf" => { return printf_command(a) },
+        "diff" => { return compare_files(a, cwd, stdin) },
         "pwd" => out.push("$cwd\n"),
         "date" if opt.starts_with("+") => {
             let dt = std.time.local(std.sys.Clock.wall())?
@@ -185,6 +176,10 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
     let root = Workspace.root()
     let .Some(stages) = parse_stages(script) else {
         if root != "" || input != "" { return .None }
+        if script.contains("\u{24}") || script.contains("=") || script.contains("for ") || script.contains("while ") || script.contains("until ") || script.contains("if ") || script.contains("()") || script.contains("set -e") {
+            let pure: Option<JobResult> = try pure_script(env, script)
+            if pure.is_some() { return pure }
+        }
         return eval_list(env, script, cwd, ms)?
     }
     let result = JobResult { stdout: input.clone() }

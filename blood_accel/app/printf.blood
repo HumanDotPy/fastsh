@@ -1,0 +1,79 @@
+namespace fastsh_blood
+
+priv fn unescape(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    while start < s.len() {
+        let i = s.find_from("\\", start) ?? s.len()
+        out.push(s[start..i])
+        if i == s.len() { break }
+        if i+1 == s.len() { out.push("\\"); break }
+        let c = s.byte(i+1)
+        start = i+2
+        match c {
+            'n' => out.push("\n"), 't' => out.push("\t"), 'r' => out.push("\r"),
+            'a' => out.push("\u{7}"), 'b' => out.push("\u{8}"), 'v' => out.push("\u{b}"),
+            'f' => out.push("\u{c}"), '0' => out.push("\u{0}"), 92 => out.push("\\"),
+            39 => out.push("'"), 34 => out.push("\""),
+            _ => { out.push("\\"); start -= 1 },
+        }
+    }
+    out
+}
+
+priv fn printf_command(a: Vec<str>) -> Option<JobResult> {
+    let offset: u64 = if arg_at(a, 1) == "--" { 2 } else { 1 }
+    if a.len() <= offset { return .None }
+    let fmt = a[offset]
+    if offset == 1 && fmt.starts_with("-") { return .None }
+    let out: str = ""
+    let index = offset+1
+    loop {
+        let previous = index
+        let i: u64 = 0
+        while i < fmt.len() {
+            if out.len() > 16777216 { return .Some(error_text(1, "printf: result too large")) }
+            let pos = fmt.find_from("%", i) ?? fmt.len()
+            out.push(unescape(fmt[i..pos].clone()))
+            if pos == fmt.len() { break }
+            i = pos+1
+            if i >= fmt.len() { return .None }
+            if fmt.byte(i) == 37 { out.push("%"); i += 1; continue }
+            let left = fmt.byte(i) == 45
+            if left { i += 1 }
+            let zero = !left && i < fmt.len() && fmt.byte(i) == 48
+            let start = i
+            while i < fmt.len() && decimal(fmt.byte(i)) { i += 1 }
+            let width = if start == i { 0u64 } else { std.num.parse_u64(fmt[start..i]) ?? std.u64.MAX }
+            if width > 1048576 || i >= fmt.len() { return .None }
+            let arg = arg_at(a, index)
+            index += 1
+            let kind = fmt.byte(i)
+            i += 1
+            let val = match kind {
+                's' => arg.clone(), 'b' => unescape(arg),
+                'd' | 'i' => {
+                    let raw = if arg == "" { "0" } else { arg.clone() }
+                    let n: Option<i64> = try std.num.parse_i64(raw)
+                    let .Some(value) = n else { return .None }
+                    "$value"
+                },
+                _ => { return .None },
+            }
+            let pad = width-std.num.min(width, val.len())
+            if left { out.push(val) }
+            let sign = !left && zero && val.starts_with("-") && (kind == 100 || kind == 105)
+            if sign { out.push("-") }
+            let fill = if zero && kind != 115 && kind != 98 { "0" } else { " " }
+            if pad > 0 { out.push(fill.repeat(pad)) }
+            if !left { out.push(val[if sign { 1u64 } else { 0u64 }..val.len()]) }
+        }
+        if previous == index || index >= a.len() { break }
+    }
+    .Some(ok_text(move out))
+}
+
+test "printf repeats formats and pads after signs" {
+    let .Some(r) = printf_command(["printf", "%04d:%-3s\\n", "-4", "x", "25", "ok"]) else { assert false; return }
+    assert r.stdout == "-004:x  \n0025:ok \n"
+}

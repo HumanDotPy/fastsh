@@ -60,6 +60,8 @@ priv shareable service Workspace {
     fn release(handle: u64)
     fn tree(key: str, stamp: std.sys.Stat) -> Option<JobResult>
     fn save_tree(key: str, stamp: std.sys.Stat, handle: u64, result: JobResult) -> bool
+    fn register(path: str) -> u64
+    fn spill_path(id: u64) -> str
     fn root() -> str
     fn read(path: str) -> Option<str>
     fn reset()
@@ -71,9 +73,31 @@ priv fn drop_store(move files: std.sync.Mutex<FileStore>) needs { Change } {
     while !store.trees.is_empty() { discard_tree(mut store.trees, 0) }
 }
 
+priv fn drop_ledger(move ledger: std.sync.Mutex<Ledger>) {
+    let _ = std.sync.Mutex.into_inner(move ledger)
+}
+
 priv layer CachedFiles(move enabled: bool, move fence: str): Workspace needs { std.sys.Fs, Change } {
     let files: std.sync.Mutex<FileStore> = std.sync.Mutex.new(FileStore {})
+    let ledger: std.sync.Mutex<Ledger> = std.sync.Mutex.new(Ledger {})
     defer drop_store(move files)
+    defer drop_ledger(move ledger)
+
+    fn register(path: str) -> u64 {
+        ledger.with { mut ring =>
+            let idx = ring.serial % 64
+            if idx == ring.paths.len() { ring.paths.push(path.clone()) }
+            else { ring.paths[idx] = path.clone() }
+            ring.serial += 1
+            ring.serial
+        }
+    }
+    fn spill_path(id: u64) -> str {
+        ledger.with { mut ring =>
+            if id == 0 || id > ring.serial || ring.serial-id >= 64 { "" }
+            else { ring.paths[(id-1)%64].clone() }
+        }
+    }
 
     fn root() -> str { fence.clone() }
     fn release(handle: u64) { let _ = Change.close(handle) }

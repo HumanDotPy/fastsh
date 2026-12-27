@@ -5,7 +5,7 @@ priv fn read_string(path: str) -> Option<str> needs { std.sys.Fs } { try std.sys
 priv fn text_input(a: Vec<str>, pos: u64, cwd: str, stdin: str) -> Option<str> needs { Workspace } {
     if pos == a.len() { return .Some(stdin.clone()) }
     if pos + 1 != a.len() || a[pos].starts_with("-") { return .None }
-    Workspace.read(full_path(cwd, a[pos]))
+    Workspace.read(read_path(cwd, a[pos]))
 }
 
 priv fn extract_lines(s: str, n: u64, tail: bool) -> str {
@@ -40,20 +40,26 @@ priv fn line_tools(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs
     if name == "head" || name == "tail" {
         let pos: u64 = 1
         let n: u64 = 10
+        let from = false
         if opt == "-n" || opt.starts_with("-") {
             let value = if opt == "-n" { arg_at(a, 2) } else { opt[1..opt.len()].clone() }
-            n = std.num.parse_u64(value) ?? std.u64.MAX
+            from = name == "tail" && value.starts_with("+")
+            n = if from { std.num.parse_u64(value[1..value.len()]) ?? std.u64.MAX } else { std.num.parse_u64(value) ?? std.u64.MAX }
             if n == std.u64.MAX { return .None }
             pos = if opt == "-n" { 3 } else { 2 }
         }
         let .Some(s) = text_input(a, pos, cwd, stdin) else { return .None }
+        if from {
+            let skip = extract_lines(s, n-std.num.min(n, 1), false).len()
+            return .Some(ok_text(s[skip..s.len()].clone()))
+        }
         return .Some(ok_text(extract_lines(s, n, name == "tail")))
     }
     if name == "cat" || name == "compact" {
         if a.len() == 1 { return .Some(ok_text(stdin.clone())) }
         for i in 1..a.len() {
             if a[i].starts_with("-") { return .None }
-            let .Some(s) = Workspace.read(full_path(cwd, a[i])) else { return .None }
+            let .Some(s) = Workspace.read(read_path(cwd, a[i])) else { return .None }
             out.push(s)
         }
         return .Some(ok_text(move out))
@@ -66,7 +72,7 @@ priv fn line_tools(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs
         let lo = std.num.parse_u64(span[0]) ?? 0
         let hi = std.num.parse_u64(span[1]) ?? 0
         if lo == 0 || hi < lo { return .None }
-        let .Some(s) = Workspace.read(full_path(cwd, pair[0])) else { return .None }
+        let .Some(s) = Workspace.read(read_path(cwd, pair[0])) else { return .None }
         let lines = s.lines()
         let end = std.num.min(hi, lines.len())
         out.push("==> ${pair[0]}:$lo-$end (of ${lines.len()}) <==\n")

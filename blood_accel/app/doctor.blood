@@ -1,17 +1,37 @@
 namespace fastsh_blood
 
-priv fn git_head(env: std.sys.EnvMap, cwd: str) -> Option<str> needs { std.sys.Fs } {
+priv fn git_head(env: std.sys.EnvMap, cwd: str) -> Option<str> needs { std.sys.Fs, Workspace } {
     // Only full, unqualified HEAD. Leave alternate repos, injected settings,
     // abbreviated hashes, revision expressions and options to Git.
     for entry in env.entries_bytes() {
         let key = entry.key.to_str() ?? ""
         if std.text.ascii_upper_str(key).starts_with("GIT_") { return .None }
     }
+    // At a worktree root the .git directory (or linked worktree pointer)
+    // identifies the repository. Recheck that identity even on a hot hit.
+    let marker = full_path(cwd, ".git")
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(marker)
+    let key = "HEAD\u{0}$cwd"
+    if meta is .Some(st) && st.kind != .Symlink {
+        if Workspace.tree(key, st) is .Some(hit) { return .Some(hit.stdout) }
+    }
     let candidate: Option<git.Repo> = try git.open(cwd)
     let .Some(repo) = candidate else { return .None }
+    let watch: u64 = 0
+    defer { if watch != 0 { Workspace.release(watch) } }
+    if meta is .Some(st) && st.kind != .Symlink && inside(canonical_path(repo.common_dir), repo.git_dir) {
+        watch = Workspace.watch(repo.common_dir)
+    }
     let head: Option<Option<git.Oid>> = try git.refs.resolve_head(repo)
     let .Some(.Some(oid)) = head else { return .None }
-    .Some("${oid.to_hex()}\n")
+    let result = "${oid.to_hex()}\n"
+    if watch != 0 && meta is .Some(st) {
+        let current: Option<std.sys.Stat> = try std.sys.Fs.lstat(marker)
+        if current is .Some(now) && now == st && Workspace.save_tree(key, st, watch, ok_text(result.clone())) {
+            watch = 0
+        }
+    }
+    .Some(move result)
 }
 
 priv fn doctor(json: bool) -> u8 needs { Workspace, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }

@@ -1,0 +1,66 @@
+namespace fastsh_blood
+
+priv fn line_range(start: u64, count: u64) -> str {
+    if count == 0 { "$start" } else if count == 1 { "${start+1}" } else { "${start+1},${start+count}" }
+}
+
+priv fn diff_side(mut out: str, text: str, lines: Vec<str>, start: u64, n: u64, marker: str) {
+    for i in start..start+n {
+        out.push("$marker ${lines[i]}\n")
+        if i+1 == lines.len() && !text.ends_with("\n") { out.push("\\ No newline at end of file\n") }
+    }
+}
+
+priv fn plain_diff(a: str, b: str) -> str {
+    let left = a.lines()
+    let right = b.lines()
+    let edits = diff.diff_lines(a, b)
+    let out: str = ""
+    let i: u64 = 0
+    while i < edits.len() {
+        let edit = edits[i]
+        if edit.op == .Equal { i += 1; continue }
+        let deleted: u64 = 0
+        let inserted: u64 = 0
+        while i < edits.len() && edits[i].op != .Equal {
+            deleted += edits[i].a_len
+            inserted += edits[i].b_len
+            i += 1
+        }
+        let action = if deleted == 0 { "a" } else if inserted == 0 { "d" } else { "c" }
+        out.push("${line_range(edit.a_start, deleted)}$action${line_range(edit.b_start, inserted)}\n")
+        diff_side(mut out, a, left, edit.a_start, deleted, "<")
+        if inserted > 0 && deleted > 0 { out.push("---\n") }
+        diff_side(mut out, b, right, edit.b_start, inserted, ">")
+    }
+    out
+}
+
+priv fn compare_files(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace } {
+    let mode = if a.len() == 4 { a[1].clone() } else { "" }
+    if a.len() != 3 && a.len() != 4 { return .None }
+    if mode != "" && mode != "-u" && mode != "-q" && mode != "--brief" && mode != "--unified" { return .None }
+    let old = a[a.len()-2]
+    let new = a[a.len()-1]
+    if old.starts_with("-") && old != "-" { return .None }
+    let left = if old == "-" { stdin.clone() } else {
+        let .Some(x) = Workspace.read(read_path(cwd, old)) else { return .None }
+        move x
+    }
+    let right = if new == "-" { stdin.clone() } else {
+        let .Some(x) = Workspace.read(read_path(cwd, new)) else { return .None }
+        move x
+    }
+    if left == right { return .Some(JobResult {}) }
+    let text = if mode == "-u" || mode == "--unified" {
+        let patch = diff.format_unified(left, right, old, new, 3)
+        std.text.from_utf8_lossy(patch.view_of())
+    } else if mode != "" { "Files $old and $new differ\n" }
+    else { plain_diff(left, right) }
+    .Some(JobResult { stdout: move text, exit_code: 1 })
+}
+
+test "normal diff merges replacement edits and preserves missing LF" {
+    let out = plain_diff("1\n2\n3\n", "1\nx\n3\n4")
+    assert out == "2c2\n< 2\n---\n> x\n3a4\n> 4\n\\ No newline at end of file\n"
+}

@@ -1,0 +1,350 @@
+namespace fastsh_blood
+
+// Isolated shell evaluation for expressions and loops. This interpreter
+// has no file or process capabilities. Unsupported syntax can safely fall
+// back as a unit, including when it occurs inside a loop.
+priv struct Statement {
+    words: Vec<str> = []
+    gate: u8 = 0
+    alternative: u64 = 0
+    body: u64 = 0
+    end: u64 = 0
+}
+
+priv fn statements(src: str) -> Vec<Statement> fails { Unsupported } {
+    let code: Vec<Statement> = []
+    let stack: Vec<u64> = []
+    let line = Statement {}
+    let i: u64 = 0
+    while i <= src.len() {
+        let c = if i == src.len() { 59u8 } else { src.byte(i) }
+        if c == 32 || c == 9 || c == 13 { i += 1; continue }
+        if c == 59 || c == 10 || c == 38 || c == 124 {
+            let gate: u8 = 0
+            if c == 124 && (i+1 == src.len() || src.byte(i+1) != 124) {
+                if line.words.is_empty() { fail Unsupported {} }
+                line.words.push("|")
+                i += 1
+                continue
+            }
+            if c == 38 || c == 124 {
+                if line.words.is_empty() || i+1 >= src.len() || src.byte(i+1) != c { fail Unsupported {} }
+                gate = c
+                i += 1
+            }
+            if !line.words.is_empty() {
+                let command = line.words[0]
+                if command == "{" || command == "for" || command == "while" || command == "until" || command == "if" {
+                    if stack.len() >= 32 { fail Unsupported {} }
+                    if command == "{" { line.body = code.len()+1 }
+                    stack.push(code.len())
+                } else if command == "done" || command == "fi" || command == "}" {
+                    if stack.is_empty() || line.words.len() != 1 { fail Unsupported {} }
+                    let j = stack[stack.len()-1]
+                    stack.truncate(stack.len()-1)
+                    let first = code[j].words[0]
+                    if code[j].body == 0 || (command == "fi") != (first == "if") || (command == "}") != (first == "{" || first.ends_with("()")) { fail Unsupported {} }
+                    code[j].end = code.len()
+                }
+                code.push(move line)
+                line = Statement { gate: gate }
+            } else if line.gate != 0 { fail Unsupported {} }
+            i += 1
+            continue
+        }
+        let start = i
+        let nesting: u64 = 0
+        let quote: u8 = 0
+        while i < src.len() {
+            let b = src.byte(i)
+            if quote != 0 {
+                if b == quote { quote = 0 }
+            } else if b == 34 || b == 39 { quote = b }
+            else if b == 40 || (b == 91 && i > start && nesting == 0 && identifier(src.byte(start))) { nesting += 1 }
+            else if b == 41 || (b == 93 && nesting != 0 && src.byte(start) != 40 && src.byte(start) != 36 && !src[start..i].contains("(")) {
+                if nesting == 0 { fail Unsupported {} }
+                nesting -= 1
+            } else if nesting == 0 {
+                if b <= 32 || b == 59 || b == 38 || b == 124 { break }
+                if b == 60 || b == 62 || b == 96 || b == 92 { fail Unsupported {} }
+            }
+            i += 1
+        }
+        if i == start || nesting != 0 || quote != 0 { fail Unsupported {} }
+        let word = src[start..i].clone()
+        if word == "{" && line.words.is_empty() {
+            line.words.push("{")
+            line.body = code.len()+1
+            if stack.len() >= 32 { fail Unsupported {} }
+            stack.push(code.len())
+            code.push(move line)
+            line = Statement {}
+        } else if word == "{" && line.words.len() == 1 && line.words[0].ends_with("()") {
+            if stack.len() >= 32 { fail Unsupported {} }
+            stack.push(code.len())
+            line.body = code.len()+1
+            code.push(move line)
+            line = Statement {}
+        } else if line.words.is_empty() && word == "else" {
+            if stack.is_empty() { fail Unsupported {} }
+            let j = stack[stack.len()-1]
+            if code[j].words[0] != "if" || code[j].body == 0 { fail Unsupported {} }
+            code[j].alternative = code.len()
+        } else if line.words.is_empty() && (word == "do" || word == "then") {
+            if stack.is_empty() { fail Unsupported {} }
+            let j = stack[stack.len()-1]
+            if code[j].body != 0 { fail Unsupported {} }
+            code[j].body = code.len()
+        } else { line.words.push(move word) }
+    }
+    if !stack.is_empty() || code.is_empty() { fail Unsupported {} }
+    code
+}
+
+priv struct Shell {
+    vars: Variables = Variables {}
+    functions: Map<str, u64> = Map.new()
+    calls: u64 = 0
+    suppress: u64 = 0
+    returning: bool = false
+    errtrace: bool = false
+    err_handler: str = ""
+    exit_handler: str = ""
+    out: str = ""
+    depth: u64 = 0
+    jump: u64 = 0
+    again: bool = false
+    exit: bool = false
+    errexit: bool = false
+}
+
+priv fn shell_test(words: Vec<str>, mut vars: Variables) -> bool fails { Unsupported } {
+    let last = words.len()-1
+    if words[last] != "]" && words[last] != "]]" { fail Unsupported {} }
+    if last == 3 {
+        let s = expand_word(words[2], mut vars, false)?
+        match words[1] {
+            "-v" => {
+                let key = variable_key(s, mut vars)?
+                return vars.values.contains(key)
+            },
+            "-z" => { return s.is_empty() },
+            "-n" => { return !s.is_empty() },
+            _ => { fail Unsupported {} },
+        }
+    }
+    if last != 4 { fail Unsupported {} }
+    let a = expand_word(words[1], mut vars, false)?
+    let b = expand_word(words[3], mut vars, false)?
+    let x = std.num.parse_i64(a) ?? 0
+    let y = std.num.parse_i64(b) ?? 0
+    match words[2] {
+        "=" | "==" => a == b, "!=" => a != b, "-eq" => x == y, "-ne" => x != y,
+        "-gt" => x > y, "-lt" => x < y, "-le" => x <= y, "-ge" => x >= y,
+        _ => { fail Unsupported {} },
+    }
+}
+
+priv fn simple_statement(a: Vec<str>, mut sh: Shell) fails { Unsupported } {
+    if a.is_empty() { fail Unsupported {} }
+    let name = a[0]
+    let status: u8 = 0
+    if name == "echo" {
+        let newline = arg_at(a, 1) != "-n"
+        let first: u64 = if newline { 1 } else { 2 }
+        if arg_at(a, 1) == "-e" || arg_at(a, 1) == "-E" { fail Unsupported {} }
+        for j in first..a.len() {
+            let value = expand_word(a[j], mut sh.vars, false)?
+            if j > first { sh.out.push(" ") }
+            sh.out.push(value)
+            if sh.out.len() > 8388608 { fail Unsupported {} }
+        }
+        if newline { sh.out.push("\n") }
+    } else if name == "[" || name == "[[" {
+        if !shell_test(a, mut sh.vars)? { status = 1 }
+    } else if name == "false" { status = 1 }
+    else if name == "true" || name == ":" {}
+    else if name == "set" && a.len() == 2 && (a[1] == "-e" || a[1] == "+e") { sh.errexit = a[1] == "-e" }
+    else if name == "set" && a.len() == 2 && (a[1] == "-E" || a[1] == "+E") { sh.errtrace = a[1] == "-E" }
+    else if name == "trap" && a.len() == 3 {
+        let handler = expand_word(a[1], mut sh.vars, false)?
+        if a[2] == "ERR" { sh.err_handler = move handler }
+        else if a[2] == "EXIT" { sh.exit_handler = move handler }
+        else { fail Unsupported {} }
+    } else if name == "exit" || name == "return" {
+        let code = if a.len() == 1 { sh.vars.status.to_u64() } else { std.num.parse_u64(a[1]) ?? 256 }
+        if a.len() > 2 || (name == "return" && sh.calls == 0) { fail Unsupported {} }
+        status = (code%256).to_u8()
+        if name == "exit" { sh.exit = true } else { sh.returning = true }
+    } else if name == "break" || name == "continue" {
+        sh.jump = if a.len() == 1 { 1 } else { std.num.parse_u64(a[1]) ?? 0 }
+        if sh.jump == 0 { fail Unsupported {} }
+        sh.jump = std.num.min(sh.depth, sh.jump)
+        sh.again = name == "continue"
+    } else if name == "unset" && a.len() == 2 {
+        sh.vars.values.remove(a[1])
+    } else if name == "declare" && a.len() == 3 && (a[1] == "-A" || a[1] == "-a") {
+        let end = a[2].find("=") ?? a[2].len()
+        if !var_name(a[2][0..end]) { fail Unsupported {} }
+        if a[1] == "-A" { sh.vars.assoc.insert(a[2][0..end].clone(), true) }
+        if end < a[2].len() { assign_word(a[2], mut sh.vars)? }
+    } else if name.starts_with("((") && name.ends_with("))") && a.len() == 1 {
+        if arithmetic(name[2..name.len()-2], mut sh.vars, 0)? == 0 { status = 1 }
+    } else if name.contains("=") {
+        sh.vars.substitution_status = 0
+        for arg in a { assign_word(arg, mut sh.vars)? }
+        status = sh.vars.substitution_status
+    } else { fail Unsupported {} }
+    sh.vars.status = status
+}
+
+priv fn loop_statement(code: Vec<Statement>, pos: u64, mut sh: Shell) fails { Unsupported } {
+    let line = code[pos]
+    let a = line.words
+    let counting = a[0] == "for"
+    let arithmetic_for = counting && a.len() == 2 && a[1].starts_with("((") && a[1].ends_with("))")
+    let parts: Vec<str> = []
+    if arithmetic_for {
+        parts = a[1][2..a[1].len()-2].clone().split(";")
+        if parts.len() != 3 { fail Unsupported {} }
+        if parts[0] != "" { let _ = arithmetic(parts[0], mut sh.vars, 0)? }
+    } else if counting && (a.len() < 3 || a[2] != "in" || !var_name(a[1])) { fail Unsupported {} }
+    sh.depth += 1
+    let values: Vec<str> = []
+    if counting && !arithmetic_for {
+        for j in 3..a.len() {
+            let val = expand_word(a[j], mut sh.vars, false)?
+            if a[j].starts_with("\u{24}(") {
+                for part in std.text.split_whitespace(val) { values.push(part.clone()) }
+            } else { values.push(move val) }
+        }
+    }
+    let k: u64 = 0
+    let result: u8 = 0
+    loop {
+        if sh.vars.fuel == 0 { fail Unsupported {} }
+        sh.vars.fuel -= 1
+        if arithmetic_for {
+            if parts[1] != "" && arithmetic(parts[1], mut sh.vars, 0)? == 0 { break }
+        } else if counting {
+            if k >= values.len() { break }
+            sh.vars.values.insert(a[1].clone(), values[k].clone())
+            k += 1
+        } else {
+            simple_statement(a.slice(1, a.len()), mut sh)?
+            if sh.jump == 0 { run_block(code, pos+1, line.body, mut sh)? }
+            if sh.jump == 0 && (sh.vars.status == 0) == (a[0] == "until") { break }
+        }
+        if sh.jump == 0 { run_block(code, line.body, line.end, mut sh)? }
+        result = sh.vars.status
+        if sh.exit || sh.returning { sh.depth -= 1; return }
+        if sh.jump > 0 {
+            sh.jump -= 1
+            if sh.jump != 0 || !sh.again { break }
+        }
+        if arithmetic_for && parts[2] != "" { let _ = arithmetic(parts[2], mut sh.vars, 0)? }
+    }
+    sh.depth -= 1
+    sh.vars.status = result
+}
+
+priv fn run_handler(handler: str, mut sh: Shell) fails { Unsupported } {
+    let code = statements(handler)?
+    let status = sh.vars.status
+    let functions = std.mem.take(mut sh.functions)
+    sh.suppress += 1
+    sh.exit = false
+    run_block(code, 0, code.len(), mut sh)?
+    sh.functions = move functions
+    sh.vars.status = status
+    sh.suppress -= 1
+}
+
+priv fn run_statement(code: Vec<Statement>, a: Vec<str>, mut sh: Shell) fails { Unsupported } {
+    if a.is_empty() || sh.calls >= 32 { fail Unsupported {} }
+    let name = a[0]
+    if name == "!" {
+        simple_statement(a.slice(1, a.len()), mut sh)?
+        sh.vars.status = if sh.vars.status == 0 { 1 } else { 0 }
+    } else if a.contains("|") {
+        for i in 0..a.len() {
+            if i%2 == 1 {
+                if a[i] != "|" { fail Unsupported {} }
+            } else if a[i] != "true" && a[i] != "false" && a[i] != ":" { fail Unsupported {} }
+        }
+        sh.vars.status = if a[a.len()-1] == "false" { 1 } else { 0 }
+    } else if name.starts_with("(") && !name.starts_with("((") && name.ends_with(")") && a.len() == 1 {
+        let nested = statements(name[1..name.len()-1].clone())?
+        let sub = Shell { vars: sh.vars.clone(), errexit: sh.errexit, suppress: sh.suppress, calls: sh.calls+1 }
+        run_block(nested, 0, nested.len(), mut sub)?
+        sh.out.push(sub.out)
+        sh.vars.fuel = sub.vars.fuel
+        sh.vars.status = sub.vars.status
+    } else if sh.functions.lookup(name) is .Some(index) {
+        if a.len() != 1 { fail Unsupported {} }
+        sh.calls += 1
+        run_block(code, code[index].body, code[index].end, mut sh)?
+        sh.calls -= 1
+        sh.returning = false
+    } else { simple_statement(a, mut sh)? }
+}
+
+priv fn run_block(code: Vec<Statement>, start: u64, end: u64, mut sh: Shell) fails { Unsupported } {
+    let i = start
+    while i < end && sh.jump == 0 && !sh.exit && !sh.returning {
+        if sh.vars.fuel == 0 { fail Unsupported {} }
+        sh.vars.fuel -= 1
+        let line = code[i]
+        let next = if line.body == 0 { i+1 } else { line.end+1 }
+        if next <= i || next > end { fail Unsupported {} }
+        if line.gate == 0 || (line.gate == 38) == (sh.vars.status == 0) {
+            let name = line.words[0]
+            let conditional = (next < end && code[next].gate != 0) || name == "!"
+            if conditional { sh.suppress += 1 }
+            if name.ends_with("()") && line.body != 0 {
+                let key = name[0..name.len()-2].clone()
+                if !var_name(key) { fail Unsupported {} }
+                sh.functions.insert(move key, i)
+                sh.vars.status = 0
+            } else if name == "{" {
+                run_block(code, line.body, line.end, mut sh)?
+            } else if name == "if" {
+                sh.suppress += 1
+                run_statement(code, line.words.slice(1, line.words.len()), mut sh)?
+                run_block(code, i+1, line.body, mut sh)?
+                sh.suppress -= 1
+                if sh.vars.status == 0 {
+                    let stop = if line.alternative == 0 { line.end } else { line.alternative }
+                    run_block(code, line.body, stop, mut sh)?
+                } else if line.alternative != 0 { run_block(code, line.alternative, line.end, mut sh)? }
+                else { sh.vars.status = 0 }
+            } else if line.body != 0 { loop_statement(code, i, mut sh)? }
+            else { run_statement(code, line.words, mut sh)? }
+            if sh.suppress == 0 && sh.vars.status != 0 && !sh.exit && !sh.returning {
+                if sh.err_handler != "" && (sh.calls == 0 || sh.errtrace) {
+                    let handler = sh.err_handler.clone()
+                    run_handler(handler, mut sh)?
+                }
+                if sh.errexit { sh.exit = true }
+            }
+            if conditional { sh.suppress -= 1 }
+        }
+        i = next
+    }
+}
+
+priv fn pure_script(env: std.sys.EnvMap, script: str) -> JobResult fails { Unsupported } {
+    if script.len() > 262144 { fail Unsupported {} }
+    let code = statements(script)?
+    let sh = Shell {}
+    for entry in env.entries_bytes() {
+        let name = entry.key.to_str() ?? ""
+        if name != "" && script.contains(name) { sh.vars.values.insert(move name, entry.value.to_str() ?? "") }
+    }
+    run_block(code, 0, code.len(), mut sh)?
+    if sh.exit_handler != "" {
+        let handler = sh.exit_handler.clone()
+        run_handler(handler, mut sh)?
+    }
+    JobResult { stdout: move sh.out, exit_code: sh.vars.status }
+}

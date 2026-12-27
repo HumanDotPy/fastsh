@@ -4,6 +4,7 @@ namespace fastsh_blood
 // outside this grammar return control to the script-level dispatcher.
 priv struct Instruction {
     args: Vec<str>
+    filters: Vec<Vec<str>> = []
     input: str
     silent: bool
     redirect: str
@@ -17,6 +18,7 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
     let conditional = false
     while i < script.len() {
         let words: Vec<str> = []
+        let chain: Vec<Vec<str>> = []
         let dest: str = ""
         let append = false
         let redirect = false
@@ -35,6 +37,13 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
             if script[i..script.len()].starts_with("\u{24}?") && (i+2 == script.len() || script.byte(i+2) == ';' || script.byte(i+2) == 32) {
                 words.push("\u{24}?")
                 i += 2
+                continue
+            }
+            if c == '|' {
+                if words.is_empty() || redirect || dest != "" { return .None }
+                chain.push(move words)
+                words = []
+                i += 1
                 continue
             }
             if c == '<' {
@@ -64,7 +73,7 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
             } else {
                 while i < script.len() {
                     let b = script.byte(i)
-                    if b == 32 || b == 9 || b == '&' || b == ';' || b == '>' { break }
+                    if b == 32 || b == 9 || b == '&' || b == ';' || b == '>' || b == '|' { break }
                     if b < 32 || b == 34 || b == 39 || b == 36 || b == 92 || b == 96 || b == '|'
                         || b == '<' || b == '(' || b == ')' || b == '{' || b == '}' || b == '#' || b == '~' { return .None }
                     i += 1
@@ -78,11 +87,23 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
             } else { words.push(move token) }
         }
         if words.is_empty() || redirect || !builtin_name(words[0]) { return .None }
+        let filters: Vec<Vec<str>> = []
+        if !chain.is_empty() {
+            chain.push(move words)
+            words = chain[0].clone()
+            for k in 1..chain.len() {
+                match chain[k][0] {
+                    "cat" | "wc" | "grep" | "rg" | "head" | "tail" | "tr" | "sort" | "uniq" => {},
+                    _ => { return .None },
+                }
+                filters.push(chain[k].clone())
+            }
+        }
         // Statements which may require Bash must be rejected before running
         // an earlier command that mutates the directory.
         match words[0] {
             "echo" | "pwd" | "true" | "false" | ":" | "cd" | "mkdir" | "rm" | "cp" | "mv"
-            | "wc" | "mktemp" | "touch" | "test" | "[" | "cat" | "export" | "unset" | "set" | "shopt" | "exit" => {},
+            | "printf" | "seq" | "diff" | "wc" | "mktemp" | "touch" | "test" | "[" | "cat" | "export" | "unset" | "set" | "shopt" | "exit" => {},
             _ => { return .None },
         }
         let opt = arg_at(words, 1)
@@ -109,7 +130,7 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
             if word == "\u{24}?" { continue }
             if word.contains("?") || (word.contains("*") && !word.starts_with("*.")) { return .None }
         }
-        plan.push(Instruction { input: move input, silent: silent, args: move words, redirect: move dest, append: append, conditional: conditional })
+        plan.push(Instruction { filters: move filters, input: move input, silent: silent, args: move words, redirect: move dest, append: append, conditional: conditional })
         if i == script.len() { break }
         conditional = script.byte(i) == '&'
         if conditional {
@@ -189,6 +210,14 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             let input = if line.input == "" || line.input == "/dev/null" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(full_path(directory, line.input))?.view_of()) }
             let .Some(part) = local_command(vars, args, directory, input, ms)? else {
                 return .Some(error_text(2, "unsupported arguments for $name"))
+            }
+            for filter in line.filters {
+                let stage = expanded_args(filter, vars, directory, nullglob, result.exit_code)?
+                let .Some(next) = local_command(vars, stage, directory, part.stdout, ms)? else {
+                    return .Some(error_text(2, "unsupported arguments for ${stage[0]}"))
+                }
+                if !line.silent { result.stderr.push(part.stderr) }
+                part = move next
             }
             if line.redirect == "" { result.stdout.push(part.stdout) }
             else {

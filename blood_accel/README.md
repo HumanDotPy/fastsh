@@ -16,17 +16,20 @@ $exe = (Resolve-Path target/blood/fastsh.exe).Path
 & $exe run 'rg -l "pub fn " src | wc -l'
 ./scripts/verify-release.ps1 -ExePath $exe -ExpectedArch amd64
 python scripts/test-blood.py $exe
+python scripts/parity-blood.py $exe --allow-bash
 ```
 
 The build links the Blood compiler's LLVM output with the static CRT, icon and manifest. The executable runs without Cargo, a Rust host or an accelerator DLL. Git for Windows supplies Git and Bash for external commands, interactive sessions and scripts outside the native grammar. Set `FASTSH_NATIVE_ONLY=1` to disable Bash fallback. Set `FASTSH_NO_CACHE=1` to bypass the file and search caches.
 
-The [application](app/) implements CLI dispatch, stdio MCP, job dependencies, session I/O, agent configuration and a bounded workspace cache. The file cache validates metadata and the recursive search cache watches up to eight directory trees. Each watch closes on invalidation, eviction or shutdown. The [integration test](../scripts/test-blood.py) runs in a disposable profile.
+The [application](app/) implements CLI dispatch, stdio MCP, job dependencies, session I/O, agent configuration and a bounded workspace cache. The file cache validates metadata. Recursive searches and Git HEAD lookups share up to eight directory watches. Each watch closes on invalidation, eviction or shutdown. The [integration test](../scripts/test-blood.py) runs in a disposable profile.
+
+The interpreter for arithmetic, variables, functions and loops has no file or process capabilities. Unsupported scripts can fall back without having applied external side effects. File operations and command pipelines use a separate command planner. Capped MCP output includes a preview and, when space permits outside fenced mode, a temporary file with a read handle. The last 64 handles are available to `cat`, `slice` and search in the same process.
 
 ### Compatibility limits
 
 Use a separate executable path while evaluating this branch. The Rust source remains the reference implementation and test harness. The command comparison covers representative invocations, including help for the two web commands. It does not establish flag coverage. Complex shell scripts can pass the CLI parity suite via Git Bash. The native parser, text tools, encoding handling, root restrictions, session concurrency, long-call handover, output spills, installer hooks and rules, web commands, dashboard, metrics and updater still need work. Avoid replacing an existing installation with this build.
 
-To compare two executables, pass the reference path as `--baseline` and the Blood path as `--exe` to `scripts/compare-builtins.py` and `scripts/bench-windows.py`. Add `--wc` to the benchmark for the streaming count workload. The shell parity harness reads `FASTSH_PARITY_EXE` when running `cargo test --locked shell::parity_tests`.
+To compare two executables, pass the reference path as `--baseline` and the Blood path as `--exe` to `scripts/compare-builtins.py` and `scripts/bench-windows.py`. Add `--wc` to the benchmark for the streaming count workload. The shell parity harness reads `FASTSH_PARITY_EXE` when running `cargo test --locked shell::parity_tests`. To run those fixtures without Cargo, use `python scripts/parity-blood.py $exe`. It fails for every case requiring Bash unless you explicitly pass `--allow-bash`.
 
 ## Optional DLL for the Rust host
 

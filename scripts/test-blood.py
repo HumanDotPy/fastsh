@@ -62,6 +62,9 @@ def check(home: Path) -> None:
 
     assert cli("run", "--stdin", "cat", data="hello\n") == "hello\n"
     env["FASTSH_NATIVE_ONLY"] = "1"
+    assert cli("run", "x=(3 7); ((x[1]+=2)); echo $((x[1]**2))") == "81\n"
+    assert cli("run", "for ((i=0;i<3;i++)); do [ $i = 1 ] && continue; echo $i; done") == "0\n2\n"
+    assert cli("run", "set -e; f() { false; echo yes; }; if f; then echo ok; fi") == "yes\nok\n"
     assert cli("run", "echo K >b; cp -n /dev/null b; cat b; cp -u /dev/null b; cat b; "
                "mkdir d; echo K >d/null; cp -T /dev/null d 2>/dev/null; echo $?; "
                "cat d/null; cp /dev/null b d; echo $?; wc -c <d/null") == "K\nK\n1\nK\n0\n0\n"
@@ -98,6 +101,24 @@ def check(home: Path) -> None:
                          max_output_bytes=128)),
         ("session", dict(action="read", id="s1", wait_for="@exit"))])
     assert payload in output(first) + output(rest)
+    lines = [f"line{i:03} example data 012345678901234567890123456789\n" for i in range(1000)]
+    (home / "sample").write_bytes("".join(lines).encode())
+    (home / "quoted").write_bytes(b'"\\' * 4100)
+    large, page, batch, quoted = rpc(calls=[
+        ("run", dict(cmd="cat sample", max_output_bytes=32768)),
+        ("run", dict(cmd="slice @1:10-11")),
+        ("run_batch", dict(jobs=[dict(cmd="slice sample:1-12", reserve_output_bytes=900),
+                                 dict(cmd="slice sample:13-75")], max_output_bytes=1500)),
+        ("run", dict(cmd="cat quoted"))])
+    text = output(large)
+    assert len(text.encode()) <= 32768 and "line000" in text and "line999" in text
+    assert "output capped:" in text and "@1" in text
+    saved = Path(text.rsplit("file: ", 1)[1].split("]")[0])
+    assert saved.parent.samefile(home) and saved.read_bytes().startswith((home / "sample").read_bytes())
+    assert "10: line009" in output(page) and "11: line010" in output(page)
+    assert len(output(batch).encode()) <= 1500
+    assert "12: line011" in output(batch) and "13: line012" in output(batch)
+    assert len(json.dumps(output(quoted), ensure_ascii=False).encode()) - 2 <= 9200
     assert cli("run", "--stdin", "rg -in -m 1 '^ab[0-9]+'", data="zz\nAB123\nab4\n") == "2:AB123\n"
 
     root, other = home / "work", home / "work2"
@@ -130,6 +151,28 @@ def check(home: Path) -> None:
         assert "secret" in search()
         source.rename(other / "renamed")
         assert "renamed" in search() and "secret" not in search()
+
+        repo = home / "repo"
+        repo.mkdir()
+
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=NUL", *args],
+                cwd=repo, env=env, encoding="utf8", timeout=10).strip()
+
+        def head() -> str:
+            args = dict(cmd="git rev-parse HEAD", cwd=str(repo))
+            return output(server.rpc("tools/call", dict(name="run", arguments=args))).splitlines()[0]
+
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "initial")
+        first_head = git("rev-parse", "HEAD")
+        assert head() == head() == first_head
+        git("commit", "-q", "--allow-empty", "-m", "second")
+        assert head() == git("rev-parse", "HEAD") != first_head
+        git("update-ref", "HEAD", first_head)
+        assert head() == head() == first_head
 
 
 with tempfile.TemporaryDirectory() as temp:

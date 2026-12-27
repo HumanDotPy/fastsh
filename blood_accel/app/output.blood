@@ -1,0 +1,110 @@
+namespace fastsh_blood
+
+priv struct Ledger {
+    paths: Vec<str> = []
+    serial: u64 = 0
+}
+
+priv fn read_path(cwd: str, name: str) -> str needs { Workspace } {
+    if name.starts_with("@") && name.len() > 1 && name.byte(1) != 48 {
+        let id = std.num.parse_u64(name[1..name.len()]) ?? 0
+        if id != 0 { return Workspace.spill_path(id) }
+    }
+    full_path(cwd, name)
+}
+
+priv fn save_output(data: str) -> str needs { Workspace, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.sys.temp_dir()
+    for i in 0..16 {
+        let (_, seed) = std.sys.Fs.temp_seed(dir)
+        let file = full_path(dir, "fastsh-out-$seed-$i.txt")
+        let fd = std.sys.Fs.open(file, .CreateNew) catch { std.sys.IoError { .. } => { continue } }
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, data)?
+        let id = Workspace.register(file)
+        return " → @$id · file: $file"
+    }
+    ""
+}
+
+priv fn wire_size(text: str) -> u64 {
+    let size = text.len()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 34 || c == 92 || c == 10 || c == 13 || c == 9 || c == 8 || c == 12 { size += 1 }
+        else if c < 32 { size += 5 }
+    }
+    size
+}
+
+priv fn preview(text: str, budget: u64) -> str {
+    if text.len() <= budget { return text.clone() }
+    if budget < 24 { return text[0..text.floor_char_boundary(budget)].clone() }
+    let gap = "\n[truncated]\n"
+    let room = budget-gap.len()
+    let left = text.floor_char_boundary(room*2/3)
+    let right = text.len()-room/3
+    while right < text.len() && (text.byte(right) & 192) == 128 { right += 1 }
+    "${text[0..left]}$gap${text[right..text.len()]}"
+}
+
+priv fn batch_preview(items: Vec<Request>, rows: Vec<Finished>, budget: u64) -> str {
+    let parts: Vec<str> = []
+    let sizes: Vec<u64> = []
+    let free = budget
+    for i in 0..items.len() {
+        let label = if items[i].id == "" { "" } else { " · ${items[i].id}" }
+        let part = "=== [${i+1}$label] ${items[i].cmd} ===\n${render_job(rows[i])}\n\n"
+        let quota = std.num.min(free, std.num.min(items[i].reserve, part.len()))
+        sizes.push(quota)
+        free -= quota
+        parts.push(move part)
+    }
+    let out: str = ""
+    for i in 0..items.len() {
+        let extra = std.num.min(parts[i].len()-sizes[i], free/(items.len()-i))
+        out.push(preview(parts[i], sizes[i]+extra))
+        free -= extra
+    }
+    out
+}
+
+priv fn bounded_output(full: str, cap: u64, items: Vec<Request>, rows: Vec<Finished>) -> str
+    needs { Workspace, std.sys.Fs, std.sys.Env } {
+    let wire = cap != 0 && cap <= 8800
+    if cap == 0 || (full.len() <= cap && (!wire || full.len() < 1534 || wire_size(full) <= 9200)) {
+        return full.clone()
+    }
+    let kind = if items.is_empty() { "output capped:" } else { "batch output capped at ${cap}B from" }
+    let note = "\n[$kind ${full.len()}B]"
+    if cap >= 128 && Workspace.root() == "" {
+        let saved = save_output(full) ?? ""
+        if saved != "" {
+            note = "\n[$kind ${full.len()}B$saved]"
+            if note.len() > cap { note = "\n[spilled ${full.len()}B${saved.split(" · ")[0]}]" }
+        }
+    }
+    if note.len() > cap { return preview(full, cap) }
+    let room = cap-note.len()
+    loop {
+        let body = if items.is_empty() { preview(full, room) } else { batch_preview(items, rows, room) }
+        if body.contains("```") {
+            let fences: u64 = 0
+            for line in body.lines() { if line.trim().starts_with("```") { fences += 1 } }
+            if fences % 2 != 0 {
+                if body.len()+4+note.len() > cap { room -= std.num.min(room, 4); continue }
+                body.push("\n```")
+            }
+        }
+        body.push(note)
+        if !wire || wire_size(body) <= 9200 { return move body }
+        if room == 0 { return "" }
+        room = room*3/4
+    }
+}
+
+test "previews respect byte budgets at both UTF-8 boundaries" {
+    let data = "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+    for i in 0..data.len() { assert preview(data, i).len() <= i }
+    assert wire_size("é\n\"\\") == 8
+}
