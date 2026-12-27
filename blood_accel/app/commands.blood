@@ -180,6 +180,7 @@ priv fn local_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms
             let argv = a.slice(1, a.len())
             for word in std.text.split_whitespace(stdin) { argv.push(word.clone()) }
             let cmd = std.sys.argv_command(argv)
+            cmd.env = .Some(command_env(env))
             cmd.stdout = .Capture
             std.sys.in_dir(mut cmd, cwd)
             std.sys.timeout(mut cmd, std.num.min(ms, 86400000)*1000000)

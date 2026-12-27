@@ -1,0 +1,79 @@
+namespace fastsh_blood
+
+// An interactive worker owns the pipes. Emit each command's result before
+// waiting for the next read so a client can match a prompt and then reply.
+priv fn stream_plan(script: str) -> Option<Vec<Instruction>> {
+    let .Some(lines) = plan_list(script, true) else { return .None }
+    if lines.is_empty() { return .None }
+    for line in lines {
+        if line.input != "" || line.redirect != "" || !line.filters.is_empty() { return .None }
+        match line.args[0] {
+            "read" if line.args.len() == 2 && var_name(line.args[1]) => {},
+            "read" if line.args.len() == 3 && line.args[1] == "-r" && var_name(line.args[2]) => {},
+            "true" | "false" | ":" | "exit" | "echo" | "printf" | "pwd" | "sleep" | "seq" => {},
+            _ => { return .None },
+        }
+    }
+    .Some(move lines)
+}
+
+priv fn session_command(env: std.sys.EnvMap, script: str, cwd: str) -> Option<std.sys.Command> needs { std.sys.Process } {
+    if stream_plan(script).is_some() {
+        let path: Option<str> = try std.sys.Process.self_path()
+        let .Some(exe) = path else { return .None }
+        let cmd = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--session-worker")
+        std.sys.arg(mut cmd, script)
+        std.sys.in_dir(mut cmd, cwd)
+        return .Some(move cmd)
+    }
+    if parse_stages(script) is .Some(stages) && stages.len() == 1 && stages[0].input == "" && !stages[0].discard_errors {
+        let a = stages[0].argv
+        if !builtin_name(a[0]) && !a[0].contains("=") && a[0] != "read" {
+            let cmd = std.sys.argv_command(a)
+            std.sys.in_dir(mut cmd, cwd)
+            return .Some(move cmd)
+        }
+    }
+    if enabled_flag(env.get("FASTSH_NATIVE_ONLY")) { return .None }
+    .Some(bash_command(env, script, cwd, 0))
+}
+
+priv fn stream_commands(script: str) -> u8
+    needs { Workspace, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(lines) = stream_plan(script) else { return 2 }
+    let cwd = std.sys.Fs.resolve(".")?
+    let env = std.sys.Env.snapshot()
+    let status: u8 = 0
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let eof = false
+    for line in lines {
+        if (line.conditional && status != 0) || (line.on_error && status == 0) { continue }
+        let a = expanded_args(line.args, env, cwd, false, status)?
+        if a[0] == "read" {
+            let end: u64 = 0
+            loop {
+                while end < pending.len() && pending.view_of()[end] != 10 { end += 1 }
+                if end < pending.len() || eof { break }
+                if pending.len() >= 16777216 { return 2 }
+                chunk.clear()
+                if std.sys.Stdio.read_in(mut chunk)? == 0 { eof = true }
+                pending.push_bytes(chunk.view_of())
+            }
+            let value = std.text.from_utf8_lossy(pending.view_of()[0..end])
+            status = if end == pending.len() { 1 } else { 0 }
+            let rest = std.bytes.Bytes.new()
+            if end < pending.len() { rest.push_bytes(pending.view_of()[end+1..pending.len()]) }
+            pending = move rest
+            env = std.sys.EnvMap.set(move env, a[a.len()-1], value.trim()) catch { std.Malformed { .. } => { return 2 } }
+            continue
+        }
+        let .Some(row) = local_command(env, a, cwd, "", 86400000)? else { return 2 }
+        if !row.stdout.is_empty() { std.sys.Stdio.write_out(row.stdout)? }
+        if !line.silent && !row.stderr.is_empty() { std.sys.Stdio.write_err_bytes(row.stderr)? }
+        status = row.exit_code
+        if a[0] == "exit" { break }
+    }
+    status
+}

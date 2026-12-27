@@ -19,7 +19,13 @@ python scripts/test-blood.py $exe
 python scripts/parity-blood.py $exe
 ```
 
-The build links the Blood compiler's LLVM output with the static CRT, icon and manifest. The executable runs without Cargo, a Rust host or an accelerator DLL. Git for Windows supplies Git and Bash for external commands, interactive sessions and scripts outside the native grammar. Set `FASTSH_NATIVE_ONLY=1` to disable Bash fallback. Set `FASTSH_NO_CACHE=1` to bypass the file and search caches.
+The build links the Blood compiler's LLVM output with the static CRT, icon and manifest. The executable runs without Cargo, a Rust host or an accelerator DLL. Git for Windows supplies Git and Bash for commands outside the native grammar. Set `FASTSH_NATIVE_ONLY=1` to disable Bash fallback. Set `FASTSH_NO_CACHE=1` to bypass the file and search caches.
+
+Dependent jobs receive their output and file variables through a per-job environment. Sessions can launch a program directly or run a Blood worker for simple interactive command lists. The worker writes each response before the next read. More complex interactive scripts still need Bash.
+
+### Local statistics
+
+Use `fastsh stats --json --window all` to read measured totals from the v1 ledger. Windows local dates are accepted with `--from` and `--to`. The default location is `%LOCALAPPDATA%\fastsh\metrics.jsonl`. Override it with `FASTSH_METRICS_PATH` or disable recording with `FASTSH_NO_METRICS=1`. Fenced execution skips recording. Blood uses opaque project identifiers and writes only allowlisted operation names. The reader currently provides measured totals and window metadata. Dashboard breakdowns and cost estimates remain outstanding.
 
 The [application](app/) implements CLI dispatch, stdio MCP, job dependencies, session I/O, agent configuration and a bounded workspace cache. The file cache validates metadata. Recursive searches and Git HEAD lookups share up to eight directory watches. Each watch closes on invalidation, eviction or shutdown. The [integration test](../scripts/test-blood.py) runs in a disposable profile.
 

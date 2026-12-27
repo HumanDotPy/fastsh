@@ -1,0 +1,179 @@
+namespace fastsh_blood
+
+// Ledger v1. Only allowlisted command names, numeric measurements and
+// opaque identifiers cross the serialization boundary.
+@derive(std.Json)
+priv struct MetricEvent {
+    v: u64 = 1
+    ts: u64 = 0
+    client: str = "unknown"
+    project: str = "unknown"
+    tool: str = "run"
+    ops: Vec<str> = []
+    op_sig: str = ""
+    jobs: u64 = 0
+    builtin: u64 = 0
+    external: u64 = 0
+    failed: u64 = 0
+    timed_out: u64 = 0
+    cancelled: bool = false
+    reaped: u64 = 0
+    dag: bool = false
+    web_hits: u64 = 0
+    web_cached: u64 = 0
+    effective_raw_b: u64 = 0
+    web_raw_b: u64 = 0
+    sent_b: u64 = 0
+    spilled: bool = false
+    host_spill_risk: bool = false
+    ms: u64 = 0
+    slowest_ms: u64 = 0
+    slowest_op: Option<str> = .None
+}
+
+priv fn ledger_path() -> str needs { std.sys.Env } {
+    let path = std.sys.Env.var("FASTSH_METRICS_PATH") ?? ""
+    if !path.trim().is_empty() { return path.trim().clone() }
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    full_path(if local.trim().is_empty() { std.sys.temp_dir() } else { local.clone() }, "fastsh/metrics.jsonl")
+}
+
+priv fn metric_id(project: str, command: str) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..project.len() { h = (h ^ project.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    h = h.wrapping_mul(1099511628211)
+    let body = command.trim()
+    for i in 0..body.len() { h = (h ^ body.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for j in 0..16 {
+        let digit = (h >> ((15-j)*4)) & 15
+        out.push(digits[digit..digit+1])
+    }
+    out
+}
+
+priv fn metric_op(cmd: str) -> str {
+    let s = cmd.trim()
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) > 32 && n < 32 { n += 1 }
+    if n == 32 { return "other" }
+    let op = s[0..n].clone()
+    if builtin_name(op) { return op }
+    match op {
+        "git" | "cargo" | "blood" | "python" | "node" | "npm" | "pwsh" | "cmd" | "bash" | "curl" => op,
+        _ => "other",
+    }
+}
+
+priv fn measure_job(mut event: MetricEvent, cmd: str, r: JobResult, external: bool) {
+    let op = metric_op(cmd)
+    if event.ops.len() < 32 && !event.ops.contains(op) { event.ops.push(op.clone()) }
+    if event.jobs == 0 || r.elapsed_ms > event.slowest_ms {
+        event.slowest_op = .Some(op.clone())
+        event.slowest_ms = r.elapsed_ms
+    }
+    event.jobs += 1
+    if external { event.external += 1 } else { event.builtin += 1 }
+    let no_match = r.exit_code == 1 && r.stderr == "" && (op == "rg" || op == "grep" || op == "diff")
+        && !cmd.contains(";") && !cmd.contains("&&") && !cmd.contains("||")
+    if r.exit_code != 0 && !no_match { event.failed += 1 }
+    if r.timed_out { event.timed_out += 1 }
+    event.reaped += r.closed_helpers
+    event.effective_raw_b += r.stdout.len()+r.stderr.len()
+}
+
+// Scan backwards so rotation decodes at most 2,000 valid lines. Keep
+// the original encoded records, including fields added by other writers.
+priv fn rotate_metrics(path: str, last: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let data = raw.view_of()
+    let end = data.len
+    let records: Vec<str> = []
+    let bytes = last.len()
+    while end > 0 && records.len() < 1999 {
+        while end > 0 && (data[end-1] == 10 || data[end-1] == 13) { end -= 1 }
+        let start = end
+        while start > 0 && data[start-1] != 10 { start -= 1 }
+        let line = data[start..end]
+        end = start
+        if line.len > 1048576 { continue }
+        let record = std.json.decode_bytes<MetricEvent>(line) catch { std.json.Bad { .. } => { continue } }
+        if record.v != 1 || record.ts == 0 { continue }
+        if bytes + line.len + 1 > 8388608 { break }
+        records.push(std.text.from_utf8_lossy(line))
+        bytes += line.len+1
+    }
+    if records.is_empty() { return }
+    let output: str = ""
+    let k = records.len()
+    while k > 0 {
+        k -= 1
+        output.push(records[k])
+        output.push("\n")
+    }
+    output.push(last)
+    std.sys.Fs.write_atomic(path, output)?
+}
+
+priv fn append_metric(path: str, event: MetricEvent) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    defer { std.sys.Fs.close_quiet(move lock) }
+    let started = std.sys.Clock.now()
+    loop {
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { .. } => {
+                if std.sys.Clock.now()-started >= 200000000 { return }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        break
+    }
+    let data = std.json.encode(event)
+    data.push("\n")
+    let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if info is .Some(st) {
+        if st.kind != .File || st.nlink > 1 { return }
+        if st.len+data.len() > 8388608 { rotate_metrics(path, data)?; return }
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, data)?
+}
+
+priv fn metrics_on() -> bool needs { std.sys.Env, Workspace } {
+    Workspace.root() == "" && !enabled_flag(std.sys.Env.var("FASTSH_NO_METRICS"))
+}
+
+priv fn record_metric(move event: MetricEvent, cwd: str, cmd: str, sent: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    event.ts = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    event.sent_b = sent
+    event.effective_raw_b = std.num.max(event.effective_raw_b, sent)
+    event.project = metric_id("", cwd)
+    event.op_sig = metric_id(event.project, cmd)
+    append_metric(ledger_path(), event) catch { std.sys.IoError { .. } => { return } }
+}
+
+priv fn record_job(client: str, cmd: str, cwd: str, r: JobResult, external: bool, sent: u64, spill: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace } {
+    if !metrics_on() { return }
+    let event = MetricEvent { client: client.clone(), tool: if client == "cli" { "cli" } else { "run" }, ms: r.elapsed_ms, spilled: spill }
+    measure_job(mut event, cmd, r, external)
+    record_metric(move event, cwd, cmd, sent)
+}
+
+priv fn record_batch(client: str, items: Vec<Request>, rows: Vec<Finished>, elapsed: u64, sent: u64, spill: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace } {
+    if !metrics_on() || items.is_empty() { return }
+    let event = MetricEvent { client: client.clone(), tool: "batch", ms: elapsed, spilled: spill }
+    for i in 0..items.len() {
+        if !items[i].after.is_empty() || !items[i].after_any.is_empty() { event.dag = true }
+        if !rows[i].skipped { measure_job(mut event, items[i].cmd, rows[i].result, rows[i].external) }
+    }
+    let signature = std.text.join(event.ops, " ")
+    record_metric(move event, items[0].cwd, signature, sent)
+}

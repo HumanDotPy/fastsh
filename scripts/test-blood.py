@@ -111,7 +111,6 @@ def check(home: Path) -> None:
     assert cli("run", "echo K >b; cp -n /dev/null b; cat b; cp -u /dev/null b; cat b; "
                "mkdir d; echo K >d/null; cp -T /dev/null d 2>/dev/null; echo $?; "
                "cat d/null; cp /dev/null b d; echo $?; wc -c <d/null") == "K\nK\n1\nK\n0\n0\n"
-    del env["FASTSH_NATIVE_ONLY"]
     jobs = [dict(id="a", cmd="echo hi"),
             dict(id="b", cmd='echo "$OUT_a"; cat "$FILE_a"', after=["a"])]
     assert "\nhi\nhi\n" in cli("batch", "--stdin", data=json.dumps(jobs))
@@ -144,6 +143,7 @@ def check(home: Path) -> None:
                          max_output_bytes=128)),
         ("session", dict(action="read", id="s1", wait_for="@exit"))])
     assert payload in output(first) + output(rest)
+    del env["FASTSH_NATIVE_ONLY"]
     lines = [f"line{i:03} example data 012345678901234567890123456789\n" for i in range(1000)]
     (home / "sample").write_bytes("".join(lines).encode())
     (home / "quoted").write_bytes(b'"\\' * 4100)

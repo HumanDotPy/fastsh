@@ -74,6 +74,7 @@ priv fn list_command(env: std.sys.EnvMap, args: Vec<str>, cwd: str, input: str, 
             if args[k].starts_with("//") { argv[k] = args[k][1..args[k].len()].clone() }
         }
         let cmd = std.sys.argv_command(argv)
+        cmd.env = .Some(command_env(env))
         cmd.stdout = .Capture
         std.sys.in_dir(mut cmd, cwd)
         std.sys.timeout(mut cmd, std.num.min(ms, 86400000)*1000000)

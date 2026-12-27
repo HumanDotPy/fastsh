@@ -52,10 +52,9 @@ priv fn session_call(mut sessions: Vec<Session>, mut serial: u64, req: SessionRe
     let prefix: str = ""
     if req.action == "start" {
         if req.cmd.is_empty() || sessions.len_linear() >= 64 { return ("invalid command or session limit reached", true) }
-        if Workspace.root() != "" || std.sys.Env.var("FASTSH_NATIVE_ONLY").is_some() {
-            return ("external shell disabled", true)
-        }
-        let launch = bash_command(std.sys.Env.snapshot(), req.cmd, req.cwd, 0)
+        if Workspace.root() != "" { return ("sessions disabled in fenced mode", true) }
+        let env = std.sys.Env.snapshot()
+        let .Some(launch) = session_command(env, req.cmd, req.cwd) else { return ("external shell disabled", true) }
         let io = std.sys.spawn_io(launch, std.sys.SpawnOptions.piped()) catch {
             std.sys.IoError { .. } => { return ("session launch failed", true) }
         }

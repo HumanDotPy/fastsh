@@ -1,0 +1,158 @@
+namespace fastsh_blood
+
+@derive(std.Json)
+priv struct MeasuredTotals {
+    events: u64 = 0
+    commands: u64 = 0
+    batches: u64 = 0
+    dag_batches: u64 = 0
+    turns_avoided: u64 = 0
+    avg_batch_size: f64 = 0.0
+    builtin_jobs: u64 = 0
+    external_jobs: u64 = 0
+    builtin_pct: f64 = 0.0
+    failed_jobs: u64 = 0
+    timed_out_jobs: u64 = 0
+    cancelled: u64 = 0
+    reaped_helpers: u64 = 0
+    web_hits: u64 = 0
+    web_cached: u64 = 0
+    effective_raw_b: u64 = 0
+    web_raw_b: u64 = 0
+    sent_b: u64 = 0
+    bytes_saved: u64 = 0
+    web_trimmed_b: u64 = 0
+    shell_trimmed_b: u64 = 0
+    compression_ratio: f64 = 1.0
+    est_tokens_saved: u64 = 0
+    median_ms: u64 = 0
+    p95_ms: u64 = 0
+    total_exec_ms: u64 = 0
+    spills: u64 = 0
+    host_spill_risks: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Summary {
+    window: str
+    now_ms: u64
+    total_ledger_events: u64 = 0
+    filtered_events: u64 = 0
+    latest_ts: u64 = 0
+    oldest_ts: u64 = 0
+    totals: MeasuredTotals = MeasuredTotals {}
+}
+
+priv fn add_sample(mut t: MeasuredTotals, e: MetricEvent) {
+    t.events += 1
+    t.commands += e.jobs
+    if e.tool == "batch" {
+        t.batches += 1
+        if e.dag { t.dag_batches += 1 }
+    }
+    if e.jobs > 1 { t.turns_avoided += e.jobs-1 }
+    t.builtin_jobs += e.builtin
+    t.external_jobs += e.external
+    t.failed_jobs += e.failed
+    t.timed_out_jobs += e.timed_out
+    if e.cancelled { t.cancelled += 1 }
+    t.reaped_helpers += e.reaped
+    t.web_hits += e.web_hits
+    t.web_cached += e.web_cached
+    t.effective_raw_b += e.effective_raw_b
+    t.web_raw_b += e.web_raw_b
+    t.sent_b += e.sent_b
+    let saved = e.effective_raw_b - std.num.min(e.sent_b, e.effective_raw_b)
+    let web = if e.web_raw_b >= e.effective_raw_b { saved }
+        else { if saved == 0 || e.web_raw_b == 0 { 0 }
+            else if saved <= std.u64.MAX/e.web_raw_b { saved*e.web_raw_b/e.effective_raw_b }
+            else { (saved.to_f64()*e.web_raw_b.to_f64()/e.effective_raw_b.to_f64()).to_u64() } }
+    t.bytes_saved += saved
+    t.web_trimmed_b += web
+    t.shell_trimmed_b += saved-web
+    t.total_exec_ms += e.ms
+    if e.spilled { t.spills += 1 }
+    if e.host_spill_risk { t.host_spill_risks += 1 }
+}
+
+priv fn ledger_summary(data: str, window: str, now: u64, start: u64, stop: u64) -> Summary {
+    let snap = Summary { window: window.clone(), now_ms: now }
+    let latencies: Vec<u64> = []
+    let batch_jobs: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        let end = data.find_from("\n", i) ?? data.len()
+        let line = data[i..end]
+        i = end+1
+        if line.len > 1048576 { continue }
+        let e = std.json.decode_bytes<MetricEvent>(line) catch { std.json.Bad { .. } => { continue } }
+        if e.v != 1 || e.ts == 0 { continue }
+        snap.total_ledger_events += 1
+        if e.ts < start || e.ts >= stop { continue }
+        snap.filtered_events += 1
+        if snap.oldest_ts == 0 || e.ts < snap.oldest_ts { snap.oldest_ts = e.ts }
+        snap.latest_ts = std.num.max(snap.latest_ts, e.ts)
+        if e.tool == "batch" { batch_jobs += e.jobs }
+        add_sample(mut snap.totals, e)
+        latencies.push(e.ms)
+    }
+    let n = latencies.len()
+    if n != 0 {
+        latencies.sort()
+        snap.totals.median_ms = latencies[n/2]
+        snap.totals.p95_ms = latencies[(n*95+99)/100-1]
+    }
+    let jobs = snap.totals.builtin_jobs+snap.totals.external_jobs
+    if jobs > 0 { snap.totals.builtin_pct = 100.0*snap.totals.builtin_jobs.to_f64()/jobs.to_f64() }
+    if snap.totals.batches > 0 { snap.totals.avg_batch_size = batch_jobs.to_f64()/snap.totals.batches.to_f64() }
+    if snap.totals.sent_b > 0 && snap.totals.effective_raw_b > snap.totals.sent_b {
+        snap.totals.compression_ratio = snap.totals.effective_raw_b.to_f64()/snap.totals.sent_b.to_f64()
+    }
+    snap.totals.est_tokens_saved = snap.totals.bytes_saved/4
+    snap
+}
+
+priv fn stats_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace } fails { std.sys.IoError } {
+    let now = (std.sys.Clock.wall().ns/1000000).to_u64()
+    let window: str = "24h"
+    let json = false
+    let i: u64 = 1
+    let start: u64 = 0
+    let stop = std.u64.MAX
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--json" { json = true; continue }
+        if i == args.len() { return 2 }
+        let value = args[i]
+        i += 1
+        if flag == "--window" {
+            window = match value { "week" | "7d" => "7d", "24h" => "24h", "all" => "all", _ => { return 2 } }
+        } else if flag == "--from" || flag == "--to" {
+            if value.len() != 10 || value.byte(4) != 45 || value.byte(7) != 45 { return 2 }
+            let stamp = Workspace.date_ticks(if flag == "--from" { "$value 00:00:00" } else { "$value 23:59:59" })
+            if stamp < 116444736000000000 { return 2 }
+            let ms = (stamp-116444736000000000)/10000
+            if flag == "--from" { start = ms } else { stop = ms+1000 }
+        } else { return 2 }
+    }
+    if start >= stop { return 2 }
+    if start == 0 && stop == std.u64.MAX && window != "all" {
+        start = now-std.num.min(now, if window == "24h" { 86400000 } else { 604800000 })
+    }
+    let path = ledger_path()
+    let data = if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()) } else { "" }
+    let snap = ledger_summary(data, window, now, start, stop)
+    if json { std.sys.Stdio.write_out("${std.json.encode(snap)}\n")? }
+    else {
+        let t = snap.totals
+        std.sys.Stdio.write_out("fastsh stats ($window)\n")?
+        if t.events == 0 { std.sys.Stdio.write_out("No recorded fastsh events yet in this window.\n")? }
+        else {
+            std.sys.Stdio.write_out("${t.commands} commands, ${t.batches} batches, ${t.turns_avoided} turns avoided\n")?
+            std.sys.Stdio.write_out("${t.builtin_jobs} built-in, ${t.external_jobs} external, ${t.failed_jobs} failed, ${t.timed_out_jobs} timed out\n")?
+            std.sys.Stdio.write_out("Median ${t.median_ms} ms, p95 ${t.p95_ms} ms, ${t.bytes_saved} bytes saved\n")?
+        }
+    }
+    0
+}

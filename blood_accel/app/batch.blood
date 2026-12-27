@@ -18,24 +18,27 @@ priv struct Finished {
 }
 
 priv fn run_one(env: std.sys.EnvMap, req: Request) -> Finished needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    if !req.bindings.is_empty() {
-        if Workspace.root() != "" || env.get("FASTSH_NATIVE_ONLY").is_some() {
-            return skipped("shell disabled")
-        }
-        let launch = bash_command(env, req.cmd, req.cwd, req.timeout)
-        let vars: Vec<str> = []
-        for entry in env.entries_bytes() {
-            let name = entry.key.to_str() ?? ""
-            let upper = std.text.ascii_upper_str(name)
-            if name.is_empty() || upper.starts_with("OUT_") || upper.starts_with("FILE_") { continue }
-            let value = entry.value.to_str() ?? ""
-            vars.push("$name=$value")
-        }
-        for binding in req.bindings { vars.push(binding.clone()) }
-        launch.env = .Some(move vars)
-        return Finished { result: child(launch), external: true }
-    }
     let external = false
+    if !req.bindings.is_empty() {
+        if Workspace.root() != "" { return skipped("dependencies disabled in fenced mode") }
+        let scoped = env.clone()
+        for entry in env.entries_bytes() {
+            let key = entry.key.to_str() ?? ""
+            let upper = std.text.ascii_upper_str(key)
+            if upper.starts_with("OUT_") || upper.starts_with("FILE_") {
+                scoped = std.sys.EnvMap.unset(move scoped, key)
+            }
+        }
+        for binding in req.bindings {
+            let pos = binding.find("=") ?? binding.len()
+            if pos == binding.len() { return skipped("invalid binding") }
+            scoped = std.sys.EnvMap.set(move scoped, binding[0..pos], binding[pos+1..binding.len()]) catch {
+                std.Malformed { .. } => { return skipped("invalid binding") }
+            }
+        }
+        let result = execute(scoped, req.cmd, req.cwd, req.timeout, "", mut external)
+        return Finished { result: move result, external: external }
+    }
     let r = execute(env, req.cmd, req.cwd, req.timeout, "", mut external)
     Finished { result: move r, external: external }
 }
@@ -139,7 +142,9 @@ priv fn cli_batch(args: Vec<str>) -> u8 needs { Workspace, std.sys.Fs, std.sys.C
         if items.is_empty() { return 2 }
         results = run_graph(JobPlan { items: items.clone() }, width, fail_fast)
     }
-    let text = render_batch(items, results, (std.sys.Clock.now()-start)/1000000, json)
+    let elapsed = (std.sys.Clock.now()-start)/1000000
+    let text = render_batch(items, results, elapsed, json)
+    record_batch("cli", items, results, elapsed, text.len()+1, false)
     std.sys.Stdio.write_out("$text\n")?
     for r in results { if r.result.exit_code != 0 { return 1 } }
     0

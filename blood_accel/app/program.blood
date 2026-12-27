@@ -13,7 +13,7 @@ priv struct Instruction {
     on_error: bool
 }
 
-priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
+priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
     let plan: Vec<Instruction> = []
     let i: u64 = 0
     let conditional = false
@@ -188,6 +188,7 @@ priv fn plan_list(script: str) -> Option<Vec<Instruction>> {
             words = ["export", move assign]
         }
         match words[0] {
+            "sleep" | "read" if streaming => {},
             "for" => {
                 if !loop_var.is_empty() || words.len() < 4 || words[2] != "in" || !var_name(words[1]) || !filters.is_empty() || conditional || on_error { return .None }
                 loop_var = words[1].clone()
@@ -318,7 +319,7 @@ priv fn expanded_args(words: Vec<str>, env: std.sys.EnvMap, dir: str, nullglob: 
 
 priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option<JobResult>
     needs { Workspace, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let .Some(plan) = plan_list(script) else { return .None }
+    let .Some(plan) = plan_list(script, false) else { return .None }
     let directory = cwd.clone()
     let vars = env.clone()
     let result = JobResult {}

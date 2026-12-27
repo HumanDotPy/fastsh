@@ -29,10 +29,29 @@ priv fn child(cmd: std.sys.Command) -> JobResult needs { std.sys.Process } {
         exit_code: if result.timed_out { 124 } else { code }, timed_out: result.timed_out }
 }
 
+priv fn enabled_flag(value: Option<str>) -> bool {
+    match std.text.lower((value ?? "").trim()) {
+        "" | "0" | "false" | "no" | "off" => false,
+        _ => true,
+    }
+}
+
+priv fn command_env(env: std.sys.EnvMap) -> Vec<str> {
+    let pairs: Vec<str> = []
+    for entry in env.entries_bytes() {
+        let key = entry.key.to_str() ?? ""
+        if key.is_empty() { continue }
+        let value = entry.value.to_str() ?? ""
+        pairs.push("$key=$value")
+    }
+    pairs
+}
+
 priv fn bash_command(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> std.sys.Command {
     let root = env.get("ProgramFiles") ?? "C:/Program Files"
     let path = std.path.join(root, "Git/bin/bash.exe")
     let cmd = std.sys.command(path)
+    cmd.env = .Some(command_env(env))
     std.sys.arg(mut cmd, "--noprofile")
     std.sys.arg(mut cmd, "--norc")
     std.sys.arg(mut cmd, "-c")
@@ -58,7 +77,7 @@ priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str,
         std.sys.IoError { .. } => .Some(error_text(1, "fastsh: file operation failed"))
     }
     external = local.is_none() || script.starts_with("git ")
-    let result = if local is .Some(r) { r } else if root != "" || input != "" || env.get("FASTSH_NATIVE_ONLY").is_some() {
+    let result = if local is .Some(r) { r } else if root != "" || input != "" || enabled_flag(env.get("FASTSH_NATIVE_ONLY")) {
         error_text(126, "fastsh: script requires an external shell")
     } else { child(bash_command(env, script, cwd, ms)) }
     result.elapsed_ms = (std.sys.Clock.now() - start) / 1000000
@@ -73,7 +92,9 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio,
     }
     if args[0] == "install" || args[0] == "uninstall" { return install(args)? }
     if args[0] == "hook" && args.len() == 2 { return hook_cli(args[1])? }
+    if args[0] == "stats" { return stats_cli(args)? }
     if args[0] == "doctor" { return doctor(arg_at(args, 1) == "--json")? }
+    if args[0] == "--session-worker" && args.len() == 2 && Workspace.root() == "" { return stream_commands(args[1])? }
     if args[0] == "batch" { return cli_batch(args)? }
     if args[0] == "mcp" { return serve()? }
     if args[0] != "run" { std.sys.Stdio.eprintln("usage: fastsh run [options] <cmd>"); return 2 }
@@ -102,13 +123,17 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio,
         input = std.text.from_utf8_lossy(data.view_of())
     }
     let r = execute(std.sys.Env.snapshot(), args[i], cwd, ms, input, mut external)
+    let sent = r.stdout.len()+r.stderr.len()
     if json {
-        std.sys.Stdio.write_out(std.json.encode(r))?
+        let encoded = std.json.encode(r)
+        sent = encoded.len()+1
+        std.sys.Stdio.write_out(encoded)?
         std.sys.Stdio.write_out("\n")?
     } else {
         std.sys.Stdio.write_out(r.stdout)?
         std.sys.Stdio.write_err_bytes(r.stderr)?
     }
+    record_job("cli", args[i], cwd, r, external, sent, false)
     r.exit_code
 }
 
@@ -127,7 +152,7 @@ pub fn main() -> u8 {
             if resolved.is_empty() || st.kind != .Dir { return 2 }
             fence = canonical_path(resolved)
         }
-        provide { CachedFiles(std.sys.Env.var("FASTSH_NO_CACHE").is_none(), move fence, std.sys.Env.var("FASTSH_SSRF_ALLOW_CIDRS") ?? "") } {
+        provide { CachedFiles(!enabled_flag(std.sys.Env.var("FASTSH_NO_CACHE")), move fence, std.sys.Env.var("FASTSH_SSRF_ALLOW_CIDRS") ?? "") } {
             cli(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("fastsh: I/O error"); 1 } }
         }
     }
