@@ -1559,7 +1559,7 @@ pub(super) struct WcCommand {
     pub ctx: ExecCtx,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct WcCounts {
     directory: bool,
     lines: usize,
@@ -2009,7 +2009,43 @@ impl WcCounter {
         }
     }
 
-    fn update(&mut self, chunk: &[u8]) {
+    fn update(&mut self, mut chunk: &[u8]) {
+        // Keep memchr for line-only reads and avoid DLL setup on tiny pipes.
+        if chunk.len() >= 1024 && (self.need_words || self.need_chars || self.need_max) {
+            for _ in 0..3 {
+                if self.utf8_tail_len == 0 {
+                    break;
+                }
+                self.update_scalar(&chunk[..1]);
+                chunk = &chunk[1..];
+            }
+            if self.utf8_tail_len != 0 {
+                self.update_scalar(chunk);
+                return;
+            }
+            let flags = self.need_words as u32
+                | ((self.need_chars as u32) << 1)
+                | ((self.need_max as u32) << 2);
+            if let Some(part) =
+                crate::blood_accel::try_wc(chunk, flags, self.in_word, self.cur_line_len)
+            {
+                self.counts.bytes += part.consumed;
+                self.counts.lines += part.lines as usize;
+                self.counts.words += part.words as usize;
+                self.counts.chars += part.chars as usize;
+                self.counts.max_line = self.counts.max_line.max(part.longest as usize);
+                self.cur_line_len = part.column as usize;
+                self.in_word = part.in_word != 0;
+                chunk = &chunk[part.consumed..];
+                if chunk.is_empty() {
+                    return;
+                }
+            }
+        }
+        self.update_scalar(chunk);
+    }
+
+    fn update_scalar(&mut self, chunk: &[u8]) {
         self.counts.bytes += chunk.len();
         self.counts.lines += memchr::memchr_iter(b'\n', chunk).count();
         if self.need_words || self.need_max {
@@ -3485,6 +3521,30 @@ impl ShellCommand for GuardedMvCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wc_streaming_matches_scalar_for_every_mode() {
+        let mut data = Vec::new();
+        for n in 0..=255u8 {
+            data.extend_from_slice(b"one\ttwo\r\nthree\x0b\x0c");
+            data.extend(std::iter::repeat_n(b'x', n as usize));
+            data.extend_from_slice("😀β界".as_bytes());
+            data.extend_from_slice(&[n, 0x80, 0xe0, 0xa0, 0xf4, 0x90]);
+        }
+        for flags in 1..8 {
+            let make = || WcCounter::new(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+            let mut reference = make();
+            reference.update_scalar(&data);
+            let expected = reference.finish();
+            for size in [1024, 1025, 1031, 4095, 65536] {
+                let mut actual = make();
+                for chunk in data.chunks(size) {
+                    actual.update(chunk);
+                }
+                assert_eq!(actual.finish(), expected, "flags={flags}, size={size}");
+            }
+        }
+    }
 
     #[test]
     fn a_folder_copy_never_writes_over_a_folder_that_was_a_junction() {

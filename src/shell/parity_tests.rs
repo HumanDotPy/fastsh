@@ -3,15 +3,47 @@
 use super::run_command;
 use std::fs;
 
+// Exercise the same fixtures against a separately compiled implementation.
+// Preserve the raw strings, including trailing newlines and nonzero exits.
+#[derive(serde::Deserialize)]
+struct CliResult {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+    timed_out: bool,
+}
+
+fn check_cli(exe: &std::ffi::OsStr, dir: &std::path::Path, script: &str, stdout: &str, code: i32) {
+    let output = std::process::Command::new(exe)
+        .args(["run", "--json", "--no-stdin", "--timeout-ms", "30000", "--cwd"])
+        .arg(dir)
+        .arg("--")
+        .arg(script)
+        .env("FASTSH_NO_METRICS", "1")
+        .output()
+        .expect("launch FASTSH_PARITY_EXE");
+    let ran: CliResult = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!("{script}\n{err}\n{}", String::from_utf8_lossy(&output.stderr))
+    });
+    assert!(!ran.timed_out, "{script}");
+    assert_eq!(output.status.code(), Some(code), "{script}");
+    assert_eq!((ran.stdout.as_str(), ran.exit_code), (stdout, code), "{script}\n{}", ran.stderr);
+}
+
 /// Runs each script in an empty folder of its own and compares its output and exit code.
 async fn check(topic: &str, cases: &[(&str, &str, i32)]) {
+    let exe = std::env::var_os("FASTSH_PARITY_EXE");
     for (i, (script, stdout, code)) in cases.iter().enumerate() {
         let name = format!("fastsh_parity_{topic}_{i}_{}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let ran = run_command(script, dir.to_str(), None).await.unwrap();
-        assert_eq!((ran.stdout.as_str(), ran.exit_code), (*stdout, *code), "{script}\n{}", ran.stderr);
+        if let Some(exe) = &exe {
+            check_cli(exe, &dir, script, stdout, *code);
+        } else {
+            let ran = run_command(script, dir.to_str(), None).await.unwrap();
+            assert_eq!((ran.stdout.as_str(), ran.exit_code), (*stdout, *code), "{script}\n{}", ran.stderr);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -450,6 +482,11 @@ nx
 #[tokio::test]
 async fn text_tools_match_bash() {
     let cases = [
+        (
+            r#"printf '%065535d' 0 >blob; printf '€€\n' >>blob; wc -lwmcL blob"#,
+            "    1     1 65538 65542 65537 blob\n",
+            0,
+        ),
         (
             r#"seq 9 >f; for n in 1TiB 1m 1mB 1T K +K; do head -n $n f 2>/dev/null | wc -l; tail -n $n f 2>/dev/null | wc -l; done; tail -c +K f 2>/dev/null; echo $?; mkdir d; ls -d --indicator-style=file-type d | cat; ls -d --indicator-style=bad -p d 2>/dev/null | cat"#,
             r#"9

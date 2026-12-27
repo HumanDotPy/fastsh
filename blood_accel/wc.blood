@@ -1,0 +1,159 @@
+namespace fastsh_blood
+
+// Rust's is_ascii_whitespace excludes vertical tab.
+@inline(always)
+priv fn wc_space(b: u8) -> bool {
+    b == ' ' || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+// Consume one Unicode scalar or one maximal invalid subpart. A short valid
+// prefix at the end must be retried with the next read.
+priv fn wc_scalar(data: [u8], i: u64) -> u64 {
+    let lead = data[i]
+    if lead < 0xc2 || lead > 0xf4 { return 1 }
+    let width: u64 = if lead < 0xe0 { 2 } else if lead < 0xf0 { 3 } else { 4 }
+    for j in 1..width {
+        if j == data.len - i { return 0 }
+        let b = data[i+j]
+        if b < 0x80 || b >= 0xc0 { return j }
+        if j == 1 && ((lead == 0xe0 && b < 0xa0) || (lead == 0xed && b >= 0xa0)
+            || (lead == 0xf0 && b < 0x90) || (lead == 0xf4 && b >= 0x90)) {
+            return 1
+        }
+    }
+    width
+}
+
+// Leave a possible incomplete scalar for the next read or vector.
+priv fn wc_complete(data: [u8]) -> u64 {
+    let i = data.len
+    while i > 0 && data.len - i < 3 {
+        i -= 1
+        let b = data[i]
+        if b < 128 { break }
+        if b >= 192 {
+            if wc_scalar(data, i) == 0 { return i }
+            break
+        }
+    }
+    data.len
+}
+
+priv fn wc_valid(data: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(data)?
+        true
+    } catch { std.Malformed { .. } => false }
+}
+
+// A malformed subpart counts once. Subtract only continuation bytes
+// attached to a legal prefix, including the prefix of a broken sequence.
+priv fn wc_lossy_count(data: [u8]) -> u64 {
+    let i: u64 = 0
+    let count: u64 = 0
+    while data.len - i >= 32 {
+        let v = std.simd.u8x32.load(data, i)
+        let n = wc_complete(data[i..i+32])
+        let cont = ((v >= std.simd.u8x32.splat(128)) & (v < std.simd.u8x32.splat(192))).bitmask()
+        let lead = ((v >= std.simd.u8x32.splat(194)) & (v <= std.simd.u8x32.splat(244))).bitmask()
+        let ge3 = (v >= std.simd.u8x32.splat(224)).bitmask()
+        let ge4 = (v >= std.simd.u8x32.splat(240)).bitmask()
+        let bad = (((v == std.simd.u8x32.splat(224)).bitmask() << 1) & (v < std.simd.u8x32.splat(160)).bitmask())
+            | (((v == std.simd.u8x32.splat(237)).bitmask() << 1) & (v >= std.simd.u8x32.splat(160)).bitmask())
+            | (((v == std.simd.u8x32.splat(240)).bitmask() << 1) & (v < std.simd.u8x32.splat(144)).bitmask())
+            | (((v == std.simd.u8x32.splat(244)).bitmask() << 1) & (v >= std.simd.u8x32.splat(144)).bitmask())
+        let first = (lead << 1) & cont & (bad ^ 0xffffffffu32)
+        let second = (first << 1) & cont & (ge3 << 2)
+        let third = (second << 1) & cont & (ge4 << 3)
+        let used = 0xffffffffu32 >> (32 - n).to_u32()
+        count += n - ((first | second | third) & used).popcount().to_u64()
+        i += n
+    }
+    while i < data.len {
+        let size = wc_scalar(data, i)
+        count += 1
+        if size == 0 { break }
+        i += size
+    }
+    count
+}
+
+/// State carries the previous word bit and display column across reads.
+/// The returned byte count excludes a pending UTF-8 prefix (at most 3 bytes).
+@export("fastsh_blood_wc")
+pub fn fastsh_blood_wc(data: [u8], flags: u32, mut prev: u32, mut column: u64,
+    mut lines: u64, mut words: u64, mut chars: u64, mut longest: u64) -> u64 {
+    let want_words = (flags & 1) != 0
+    let want_chars = (flags & 2) != 0
+    let want_width = (flags & 4) != 0
+    let end = if want_chars { wc_complete(data) } else { data.len }
+    // Valid UTF-8 needs only a count of non-continuation bytes.
+    if want_chars && !wc_valid(data[0..end]) {
+        chars += wc_lossy_count(data[0..end])
+        want_chars = false
+    }
+    let i: u64 = 0
+    let lf = std.simd.u8x32.splat(10)
+    let space = std.simd.u8x32.splat(32)
+    let tab = std.simd.u8x32.splat(9)
+    let ff = std.simd.u8x32.splat(12)
+    let cr = std.simd.u8x32.splat(13)
+    let hi = std.simd.u8x32.splat(128)
+    let del = std.simd.u8x32.splat(127)
+    while i < end {
+        if i + 32 <= end {
+            let v = std.simd.u8x32.load(data, i)
+            let starts = (v < hi) | (v >= std.simd.u8x32.splat(192))
+            let nl = (v == lf).bitmask()
+            lines += nl.popcount().to_u64()
+            if want_words {
+                let ws = ((v == space) | (v == tab) | (v == lf) | (v == ff) | (v == cr)).bitmask()
+                let occupied = ws ^ 0xffffffffu32
+                let preceding = (occupied << 1) | prev
+                words += (occupied & (preceding ^ 0xffffffffu32)).popcount().to_u64()
+                prev = occupied >> 31
+            }
+            if want_width {
+                let visible = ((v >= space) & (v != del) & starts).bitmask()
+                let events = nl | (v == tab).bitmask()
+                let remaining = visible
+                while events != 0 {
+                    let bit = events & (0xffffffffu32 ^ (events - 1))
+                    column += (remaining & (bit - 1)).popcount().to_u64()
+                    remaining &= 0xffffffffu32 ^ (bit - 1)
+                    if (bit & nl) != 0 {
+                        longest = std.num.max(longest, column)
+                        column = 0
+                    } else {
+                        column += 8 - column % 8
+                    }
+                    events &= events - 1
+                }
+                column += remaining.popcount().to_u64()
+            }
+            if want_chars { chars += starts.bitmask().popcount().to_u64() }
+            i += 32
+            continue
+        }
+        let b = data[i]
+        if b == 10 { lines += 1 }
+        if want_words {
+            let current: u32 = if wc_space(b) { 0 } else { 1 }
+            if current > prev { words += 1 }
+            prev = current
+        }
+        if want_width {
+            if b == 10 {
+                longest = std.num.max(longest, column)
+                column = 0
+            } else if b == 9 {
+                column += 8 - column % 8
+            } else if b >= 32 && b != 127 && (b & 0xc0) != 0x80 {
+                column += 1
+            }
+        }
+        if want_chars && (b & 0xc0) != 0x80 { chars += 1 }
+        i += 1
+    }
+    i
+}

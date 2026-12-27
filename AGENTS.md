@@ -27,6 +27,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 | Path | Responsibility |
 | --- | --- |
+| `blood_accel/wc.blood`, `src/blood_accel.rs`, `src/shell/fs_ops.rs` | Streaming word, character and display-width counts. Keep the optional export compatible with older DLLs and compare every mode against the scalar counter. |
 | `build.rs` + `assets/fastsh.ico` | Zero-crate Win32 `.res` icon embedding for `fastsh.exe` |
 | `src/main.rs` | Clap CLI + `rmcp` stdio MCP server (`run`, `run_batch`, `session` with `_meta.anthropic/alwaysLoad` + `2026-07-28` `clientInfo`) |
 | `src/shell/` | `deno_task_shell` POSIX execution (`exec`, `batch`, `fs_ops`, `search`, `text_ops`, `fence`, `preprocess`), Windows paths, `--root` fence, DAG `run_batch` |

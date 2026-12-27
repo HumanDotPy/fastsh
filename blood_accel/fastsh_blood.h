@@ -29,6 +29,7 @@ extern int32_t fastsh_blood_git_ls_files(const uint8_t *cwd_ptr, size_t cwd_len,
 extern int32_t fastsh_blood_git_rev_parse(const uint8_t *cwd_ptr, size_t cwd_len, const uint8_t *rev_ptr, size_t rev_len, uint32_t short_len, uint8_t *out_ptr, size_t out_len, uint64_t *out_len_4);
 extern int32_t fastsh_blood_git_status(const uint8_t *cwd_ptr, size_t cwd_len, uint32_t flags, uint8_t *out_ptr, size_t out_len, uint64_t *out_len_3);
 extern int32_t fastsh_blood_json_query_file(const uint8_t *path_ptr, size_t path_len, uint32_t flags, uint8_t *out_ptr, size_t out_len, uint64_t *out_len_3);
+extern uint64_t fastsh_blood_wc(const uint8_t *data_ptr, size_t data_len, uint32_t flags, uint32_t *prev, uint64_t *column, uint64_t *lines, uint64_t *words, uint64_t *chars, uint64_t *longest);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

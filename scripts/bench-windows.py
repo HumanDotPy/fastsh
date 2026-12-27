@@ -6,6 +6,7 @@ import math
 import random
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 from contextlib import ExitStack
@@ -93,18 +94,33 @@ class Session:
         return result["content"][0]["text"].rstrip().rsplit("\n", 1)[0]
 
 
-def benchmark(exes, warm, count, writer):
+def wc_cases(directory):
+    cases = {}
+    for name, pattern in [
+        ("ascii", b"one two\tthree four five\r\n"),
+        ("mixed", "one β\t世界 four 😀\r\n".encode()),
+        ("binary", bytes(range(256))),
+    ]:
+        path = directory / (name + ".bin")
+        size = 4 * 1024 * 1024
+        path.write_bytes((pattern * (size // len(pattern) + 1))[:size])
+        for option in ("", "-m", "-L", "-lwmcL"):
+            cases[name + (option or "-default")] = (f"wc {option} {path.as_posix()}", "")
+    return cases
+
+
+def benchmark(exes, warm, count, writer, cases):
     rng = random.Random(73)
     with ExitStack() as stack:
         sessions = {k: Session(stack, v) for k, v in exes.items()} if warm else {}
-        samples = {(task, key): [] for task in CASES for key in exes}
+        samples = {(task, key): [] for task in cases for key in exes}
         expected = {}
         for i in range(-2, count):
             order = list(samples)
             rng.shuffle(order)
             for task, key in order:
                 exe = exes[key]
-                cmd = CASES[task][0 if exe else 1]
+                cmd = cases[task][0 if exe else 1]
                 args = [exe, "run", cmd] if exe else [*PWSH, cmd]
                 start = time.perf_counter_ns()
                 if warm:
@@ -130,12 +146,15 @@ def benchmark(exes, warm, count, writer):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--wc", action="store_true", help="Compare wc against a baseline fastsh build")
     parser.add_argument("--exe", type=Path, default=Path("target/release/fastsh.exe"))
     parser.add_argument("--warm", type=int, default=60)
     parser.add_argument("--fresh", type=int, default=11)
     parser.add_argument("--rg-exe", type=Path, help="Also measure PowerShell bypassing PATH shims")
     parser.add_argument("--csv", type=Path, default=Path("target/windows-timings.csv"))
     opts = parser.parse_args()
+    if opts.wc and not opts.baseline:
+        parser.error("--wc requires --baseline")
     if opts.rg_exe:
         direct = opts.rg_exe.resolve(strict=True).as_posix().replace("'", "''")
         CASES["direct-rg"] = (CASES["search"][0], f"& '{direct}' -c 'fn ' src/shell/mod.rs")
@@ -143,8 +162,16 @@ if __name__ == "__main__":
     if opts.baseline:
         engines["upstream"] = str(opts.baseline.resolve())
     print("mode task engine median_ms p95_ms")
-    with opts.csv.open("w", newline="", encoding="utf8") as file:
+    with ExitStack() as stack:
+        cases = CASES
+        if opts.wc:
+            del engines["pwsh"]
+            directory = stack.enter_context(tempfile.TemporaryDirectory(dir="target"))
+            cases = wc_cases(Path(directory).resolve().relative_to(Path.cwd()))
+        file = stack.enter_context(opts.csv.open("w", newline="", encoding="utf8"))
         rows = csv.writer(file)
         rows.writerow(["mode", "task", "engine", "trial", "ms"])
-        benchmark(engines, True, opts.warm, rows)
-        benchmark(engines, False, opts.fresh, rows)
+        if opts.warm:
+            benchmark(engines, True, opts.warm, rows, cases)
+        if opts.fresh:
+            benchmark(engines, False, opts.fresh, rows, cases)

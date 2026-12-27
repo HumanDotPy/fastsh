@@ -68,7 +68,7 @@ jobs:
             blood pkg fetch; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            blood lint lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood
+            blood lint lib.blood index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood wc.blood wc_tests.blood
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             blood build fastsh_blood --release --emit cdylib -o fastsh_blood.dll
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

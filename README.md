@@ -1,6 +1,6 @@
 # fastsh
 
-Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) keeps the Rust server and uses [Blood v0.0.22](https://github.com/anomalyco/blood) for selected read-only Git commands and JSON summaries on x64 CPUs with AVX2.
+Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) keeps the Rust server and uses [Blood v0.0.22](https://github.com/anomalyco/blood) for selected read-only Git commands, JSON summaries and streaming `wc` counts on x64 CPUs with AVX2.
 
 ## What changed with Blood
 

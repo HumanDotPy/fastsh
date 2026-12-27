@@ -1,0 +1,50 @@
+namespace fastsh_blood
+
+test "wc counts a broken prefix immediately before a pending scalar" {
+    let data: Vec<u8> = [6, 142, 106, 239, 244]
+    let n = wc_complete(data.view_of())
+    assert n == 4
+    assert wc_lossy_count(data.view_of()[0..n]) == 4
+}
+
+test "wc leaves a truncated scalar after a valid vector for the next read" {
+    let prev: u32 = 0
+    let column: u64 = 0
+    let lines: u64 = 0
+    let words: u64 = 0
+    let chars: u64 = 0
+    let longest: u64 = 0
+    let data = Vec.filled<u8>(65534, 97)
+    data.push(240)
+    data.push(159)
+    assert fastsh_blood_wc(data.view_of(), 2, mut prev, mut column, mut lines, mut words, mut chars, mut longest) == 65534
+    assert chars == 65534
+}
+
+test "wc carries word and column across SIMD boundaries" {
+    let prev: u32 = 0
+    let column: u64 = 0
+    let lines: u64 = 0
+    let words: u64 = 0
+    let chars: u64 = 0
+    let longest: u64 = 0
+    let line = "01234567890123456789012345678901"
+    assert fastsh_blood_wc(line, 7, mut prev, mut column, mut lines, mut words, mut chars, mut longest) == 32
+    assert prev == 1 && column == 32 && words == 1
+    let rest = "x\tA\nB\rC\u{b}D\u{c}E\n01234567890123456789"
+    assert fastsh_blood_wc(rest, 7, mut prev, mut column, mut lines, mut words, mut chars, mut longest) == 32
+    assert lines == 2 && words == 6 && chars == 64
+    assert longest == 41 && column == 20
+}
+
+test "wc stops before split UTF-8 and counts invalid maximal subparts" {
+    let prev: u32 = 0
+    let column: u64 = 0
+    let lines: u64 = 0
+    let words: u64 = 0
+    let chars: u64 = 0
+    let longest: u64 = 0
+    let data: Vec<u8> = [0xe0, 0x80, 0xf0, 0x90, 0x80, 32, 0xe2, 0x82]
+    assert fastsh_blood_wc(data.view_of(), 7, mut prev, mut column, mut lines, mut words, mut chars, mut longest) == 6
+    assert chars == 4 && words == 1 && column == 3 && prev == 0
+}

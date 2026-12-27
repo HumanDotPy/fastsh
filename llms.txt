@@ -6,6 +6,8 @@ In a repository, inspect `fastsh doctor --json` under `git_acceleration.configur
 
 ## Docs
 
+The optional Blood DLL accelerates Git, JSON summaries and streaming `wc`. See [build and comparison instructions](blood_accel/README.md).
+
 - [README.md](README.md): Problem overview, showcase, benchmarks, utilities, and 5-second install
 - [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md): Auto-install scope, drop-in rules, manual client configs, and env vars
 - [BENCHMARKS.md](BENCHMARKS.md): End-to-end agent, web distillation, and microbenchmark results + caveats

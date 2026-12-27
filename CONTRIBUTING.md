@@ -11,6 +11,17 @@ cargo build --release --locked
 .\target\release\fastsh.exe doctor
 ```
 
+## Testing another executable
+
+Set `FASTSH_PARITY_EXE` to run the same Bash fixtures through a candidate's `run --json` interface. An unset variable runs the in-process tests. Each script gets a fresh directory and must match stdout and exit code exactly.
+
+```powershell
+$env:FASTSH_PARITY_EXE = (Resolve-Path target/release/fastsh.exe).Path
+try { cargo test --locked shell::parity_tests } finally { Remove-Item Env:FASTSH_PARITY_EXE }
+```
+
+For a quick offline comparison, run `python scripts/compare-builtins.py --baseline target/base.exe --exe target/release/fastsh.exe`. This checks one example per registered name, including shell controls. Network commands use their help screens. The comparison covers stdout, stderr and both exit codes. It does not establish how a command was dispatched internally.
+
 ## Guidelines
 
 1. **Preserve the 3-tool MCP schema:** `fastsh mcp` exposes strictly `run`, `run_batch`, and `session` with `0` `anyOf` and `0` `oneOf` fields (`mcp_schema_has_zero_anyof_and_keeps_three_tools` must pass). Add new utilities as built-ins, not new MCP tools.

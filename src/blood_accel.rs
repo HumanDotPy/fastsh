@@ -134,7 +134,12 @@ type FnGitLogOneline = unsafe extern "C" fn(
 type FnJsonQueryFile =
     unsafe extern "C" fn(*const u8, usize, u32, *mut u8, usize, *mut u64) -> i32;
 
+type FnWc = unsafe extern "C" fn(
+    *const u8, usize, u32, *mut u32, *mut u64, *mut u64, *mut u64, *mut u64, *mut u64,
+) -> u64;
+
 struct BloodLib {
+    wc: Option<FnWc>,
     _module: usize,
     dll_path: PathBuf,
     abi_version: u32,
@@ -275,6 +280,7 @@ fn load_blood_lib() -> Option<BloodLib> {
                 continue;
             }
             return Some(BloodLib {
+                wc: load_sym(module, b"fastsh_blood_wc\0"),
                 _module: module as usize,
                 dll_path: path,
                 abi_version: ver,
@@ -291,6 +297,41 @@ fn load_blood_lib() -> Option<BloodLib> {
         }
     }
     None
+}
+
+#[derive(Default)]
+pub(crate) struct WcChunk {
+    pub consumed: usize,
+    pub in_word: u32,
+    pub column: u64,
+    pub lines: u64,
+    pub words: u64,
+    pub chars: u64,
+    pub longest: u64,
+}
+
+pub(crate) fn try_wc(data: &[u8], flags: u32, in_word: bool, column: usize) -> Option<WcChunk> {
+    let lib = global_lib()?;
+    let count = lib.wc?;
+    if !ensure_thread_attached(lib) {
+        return None;
+    }
+    // Keep results private until the runtime confirms the whole call succeeded.
+    let mut part = WcChunk {
+        in_word: in_word.into(),
+        column: column as u64,
+        ..Default::default()
+    };
+    unsafe {
+        part.consumed = count(
+            data.as_ptr(), data.len(), flags, &mut part.in_word, &mut part.column,
+            &mut part.lines, &mut part.words, &mut part.chars, &mut part.longest,
+        ) as usize;
+        if (lib.last_trap_code)() != 0 || data.len().checked_sub(part.consumed)? > 3 {
+            return None;
+        }
+    }
+    Some(part)
 }
 
 fn global_lib() -> Option<&'static BloodLib> {
