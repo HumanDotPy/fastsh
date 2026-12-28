@@ -18,7 +18,7 @@ priv fn producer_output(words: Vec<str>, mut vars: Variables) -> str from {} fai
         if result.exit_code != 0 { fail Unsupported {} }
         return move result.stdout
     }
-    if args[0] == "echo" { return "${tail_args(args, 1)}\n" }
+    if args[0] == "echo" { return echo_text(args) }
     if args[0] == "seq" {
         let result = seq_command(args)
         if result.exit_code != 0 { fail Unsupported {} }

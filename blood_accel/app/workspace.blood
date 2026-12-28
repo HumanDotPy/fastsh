@@ -75,6 +75,7 @@ priv shareable service Workspace {
     fn encode(cp: u32, data: str) -> Option<std.bytes.Bytes>
     fn ansi_page() -> u32
     fn unlink_readonly(path: str) -> bool
+    fn remove_entry(path: str, recursive: bool) -> bool
     fn date_ticks(value: str) -> u64
     fn details(path: str) -> Option<FileDetails>
     fn set_time(path: str, ticks: u64) -> bool
@@ -199,6 +200,7 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Wo
         let flags: u32 = 0x13
         FileApi.disposition(h, 21, mut flags, 4) != 0
     }
+    fn remove_entry(path: str, recursive: bool) -> bool { remove_entry(path,recursive,0) }
     fn date_ticks(value: str) -> u64 { local_ticks(value) }
     fn details(path: str) -> Option<FileDetails> { file_details(path) }
     fn set_time(path: str, ticks: u64) -> bool { write_time(path, ticks) }

@@ -1,0 +1,213 @@
+namespace fastsh_blood
+
+// Native temporary creation with exclusive names and root-fence validation.
+priv fn temp_usage() -> str {
+    "Usage: mktemp [OPTIONS] [TEMPLATE]\n\nCreate a temporary file or directory and print its name.\n\nOptions:\n  -d, --directory\n  -u, --dry-run\n  -q, --quiet\n  -t, --legacy\n  -p, --parent <DIR>\n      --tmpdir[=<DIR>]\n      --suffix <SUFFIX>\n  -h, --help\n"
+}
+
+priv fn temp_fail(quiet: bool, message: str) -> JobResult {
+    if quiet { return JobResult { exit_code: 1 } }
+    error_text(1, message)
+}
+
+priv fn temp_env(env: std.sys.EnvMap, name: str) -> str {
+    if env.get(name) is .Some(value) { return value.clone() }
+    for entry in env.entries_bytes() {
+        if std.text.ascii_upper_str(entry.key.to_str() ?? "") == name { return entry.value.to_str() ?? "" }
+    }
+    ""
+}
+
+priv fn temp_system_dir(env: std.sys.EnvMap) -> str {
+    let value = temp_env(env, "TMP")
+    if value.is_empty() { value = temp_env(env, "TEMP") }
+    if value.is_empty() { value = "." }
+    value.replace("\\", "/")
+}
+
+priv fn temp_random_name(length: u64, pattern: str, attempt: u64) -> str needs { std.sys.Fs } {
+    let (_, seed) = std.sys.Fs.temp_seed(pattern)
+    let chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let out: str = ""
+    let x = seed ^ (attempt * 131 + 17)
+    for j in 0..length {
+        let slot = x % 62
+        out.push(chars[slot..slot+1])
+        x = (x >> 5) ^ (x << 11) ^ j
+    }
+    out
+}
+
+priv fn temp_command(a: Vec<str>, cwd: str, env: std.sys.EnvMap) -> JobResult
+    needs { Workspace, std.sys.Fs, std.sys.Clock } {
+    let dir_flag = false
+    let dry = false
+    let quiet = false
+    let legacy = false
+    let parent_set = false
+    let parent: str = ""
+    let suffix: str = ""
+    let help = false
+    let end_opts = false
+    let template: str = ""
+    let positional_count: u64 = 0
+    let extra = false
+    let i: u64 = 1
+    while i < a.len() {
+        let arg = a[i]
+        if !end_opts && arg == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && arg.len() > 2 && arg.starts_with("--") {
+            let eq = arg.find("=") ?? std.u64.MAX
+            let has_value = eq != std.u64.MAX
+            let key = if has_value { arg[2..eq].clone() } else { arg[2..arg.len()].clone() }
+            let value = if has_value { arg[eq+1..arg.len()].clone() } else { "" }
+            match key {
+                "dir" | "directory" => {
+                    if has_value { return temp_fail(false, "mktemp: option '--$key' does not take an argument") }
+                    dir_flag = true
+                },
+                "dry" | "dry-run" => {
+                    if has_value { return temp_fail(false, "mktemp: option '--$key' does not take an argument") }
+                    dry = true
+                },
+                "quiet" => {
+                    if has_value { return temp_fail(false, "mktemp: option '--$key' does not take an argument") }
+                    quiet = true
+                },
+                "legacy" => {
+                    if has_value { return temp_fail(false, "mktemp: option '--$key' does not take an argument") }
+                    legacy = true
+                },
+                "help" => {
+                    if has_value { return temp_fail(false, "mktemp: option '--$key' does not take an argument") }
+                    help = true
+                },
+                "parent" => {
+                    let chosen = value.clone()
+                    if !has_value {
+                        if i + 1 >= a.len() { return temp_fail(false, "mktemp: option '--parent' requires an argument") }
+                        i += 1
+                        chosen = a[i].clone()
+                    }
+                    parent = move chosen
+                    parent_set = true
+                },
+                "tmpdir" => {
+                    parent = if has_value { value.clone() } else { "" }
+                    parent_set = true
+                },
+                "suffix" => {
+                    let chosen = value.clone()
+                    if !has_value {
+                        if i + 1 >= a.len() { return temp_fail(false, "mktemp: option '--suffix' requires an argument") }
+                        i += 1
+                        chosen = a[i].clone()
+                    }
+                    suffix = move chosen
+                },
+                _ => { return temp_fail(false, "mktemp: unsupported option '--$key'") },
+            }
+            i += 1
+            continue
+        }
+        if !end_opts && arg.len() > 1 && arg.byte(0) == '-' {
+            let j: u64 = 1
+            let short_done = false
+            while j < arg.len() && !short_done {
+                let c = arg.byte(j)
+                if c == 'd' { dir_flag = true }
+                else if c == 'u' { dry = true }
+                else if c == 'q' { quiet = true }
+                else if c == 't' { legacy = true }
+                else if c == 'h' { help = true }
+                else if c == 'p' {
+                    let rest = arg[j+1..arg.len()].clone()
+                    if rest.is_empty() {
+                        if i + 1 >= a.len() { return temp_fail(false, "mktemp: option '-p' requires an argument") }
+                        i += 1
+                        parent = a[i].clone()
+                    } else {
+                        parent = move rest
+                    }
+                    parent_set = true
+                    short_done = true
+                } else {
+                    return temp_fail(false, "mktemp: unsupported option '-$c'")
+                }
+                j += 1
+            }
+            i += 1
+            continue
+        }
+        if positional_count == 0 {
+            template = arg.clone()
+        } else {
+            extra = true
+        }
+        positional_count += 1
+        i += 1
+    }
+    if help {
+        let usage = temp_usage()
+        return ok_text(move usage)
+    }
+    if extra { return temp_fail(false, "mktemp: extra operand") }
+    if positional_count == 0 { template = "tmp.XXXXXXXXXX" }
+    if suffix.contains("/") || suffix.contains("\\") || (!suffix.is_empty() && !template.ends_with("X")) {
+        return temp_fail(false, "mktemp: invalid suffix or template")
+    }
+    let end: u64 = 0
+    for k in 0..template.len() {
+        if template.byte(k) == 'X' { end = k + 1 }
+    }
+    let prefix_end = end
+    while prefix_end > 0 && template.byte(prefix_end-1) == 'X' { prefix_end -= 1 }
+    let prefix = template[0..prefix_end].clone()
+    let count = end - prefix_end
+    let tail = template[end..template.len()].clone()
+    if count < 3 || tail.contains("/") || tail.contains("\\") {
+        return temp_fail(false, "mktemp: too few X's in template '$template'")
+    }
+    let base: str = ""
+    if legacy || parent_set || positional_count == 0 {
+        if template.starts_with("/") || template.starts_with("\\") || template.contains(":")
+            || (legacy && (template.contains("/") || template.contains("\\"))) {
+            return temp_fail(false, "mktemp: invalid relative template '$template'")
+        }
+        let tmp = temp_env(env, "TMPDIR")
+        base = if !tmp.is_empty() && (legacy || parent.is_empty()) { move tmp } else { move parent }
+        if base.is_empty() { base = temp_system_dir(env) }
+        if !base.ends_with("/") && !base.ends_with("\\") { base.push("/") }
+    }
+    let root = Workspace.root()
+    for attempt in 0..128 {
+        let random = temp_random_name(count, template, attempt)
+        let name = "$base$prefix$random$tail$suffix"
+        let target = full_path(cwd, name)
+        if root != "" && !file_allowed(root, cwd, target) {
+            return temp_fail(false, "mktemp: path denied by root fence")
+        }
+        if dry {
+            let existing: Option<std.sys.Stat> = try std.sys.Fs.lstat(target)
+            if existing.is_some() { continue }
+            return ok_text("$name\n")
+        }
+        if dir_flag {
+            let _ = std.sys.Fs.create_dir(target) catch {
+                std.sys.IoError { .. } => { continue }
+            }
+        } else {
+            let fd = std.sys.Fs.open(target, .CreateNew) catch {
+                std.sys.IoError { .. } => { continue }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        Workspace.reset()
+        return ok_text("$name\n")
+    }
+    temp_fail(quiet, "mktemp: could not find an unused name")
+}

@@ -1,0 +1,147 @@
+namespace fastsh_blood
+
+priv fn remove_reserved(name: str) -> bool {
+    let device = std.text.ascii_upper_str(name.split(".")[0].trim())
+    return device == "CON" || device == "PRN" || device == "AUX" || device == "NUL" ||
+        device == "CONIN$" || device == "CONOUT$" || ((device.starts_with("COM") || device.starts_with("LPT")) && device.len() <= 5)
+}
+
+priv fn remove_ambiguous(raw: str) -> bool {
+    let n = raw.len()
+    if n >= 2 && (raw.byte(0) == 47 || raw.byte(0) == 92) && (raw.byte(1) == 47 || raw.byte(1) == 92) { return true }
+    let start: u64 = 0
+    let dot_tail = false
+    for i in 0..(n+1) {
+        if i < n && raw.byte(i) != 47 && raw.byte(i) != 92 { continue }
+        let part = raw[start..i]
+        if part == ".." { return true }
+        if part == "." {
+            dot_tail = true
+        } else if part != "" {
+            let drive = start == 0 && part.len() == 2 && part.byte(1) == 58 &&
+                ((part.byte(0) >= 65 && part.byte(0) <= 90) || (part.byte(0) >= 97 && part.byte(0) <= 122))
+            if part.contains(":") && !drive { return true }
+            if part.ends_with(".") || part.ends_with(" ") || remove_reserved(part) { return true }
+            dot_tail = false
+        }
+        start = i + 1
+    }
+    return dot_tail
+}
+
+// Hold each directory without FILE_SHARE_DELETE while walking its children.
+// A junction is an entry to unlink, never a directory to enumerate.
+priv fn remove_entry(path: str, recursive: bool, depth: u64) -> bool needs { FileApi, std.sys.Fs } {
+    if depth > 128 { return false }
+    let pins: Vec<u64> = []
+    defer {
+        for k in 0..pins.len() {
+            let _ = FileApi.close(pins[k])
+        }
+    }
+    if depth == 0 {
+        if path.len() <= 3 || path.byte(1) != 58 || path.byte(2) != 47 { return false }
+        let at: u64 = 3
+        while at < path.len() {
+            if path.byte(at) == 47 && at + 1 < path.len() {
+                if at == 3 { return false }
+                let pwide = scan_path(path[0..at],false)
+                if pwide.is_empty() { return false }
+                let ph = FileApi.open(pwide.view_of(),0x80,3,0,3,0x02200000,0)
+                if ph == std.u64.MAX { return false }
+                pins.push(ph)
+                let pid: [u32; 13] = [0; 13]
+                if FileApi.identity(ph,mut pid[0..13]) == 0 { return false }
+                if pid[0] & 0x410 != 16 { return false }
+            }
+            at += 1
+        }
+    }
+    let wide = scan_path(path,false)
+    if wide.is_empty() { return false }
+    let h = FileApi.open(wide.view_of(),0x10080,3,0,3,0x02200000,0)
+    if h == std.u64.MAX { return false }
+    defer { let _ = FileApi.close(h) }
+    let id: [u32; 13] = [0; 13]
+    if FileApi.identity(h,mut id[0..13]) == 0 { return false }
+    if recursive && id[0] & 0x410 == 16 {
+        let files = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => { return false } }
+        for k in 0..files.len() {
+            if remove_ambiguous(files[k].name) { return false }
+        }
+        for e in files {
+            if !remove_entry("$path/${e.name}",true,depth+1) { return false }
+        }
+    }
+    let flags: u32 = 0x13
+    FileApi.disposition(h,21,mut flags,4) != 0
+}
+
+priv fn remove_command(a: Vec<str>, cwd: str) -> JobResult needs { Workspace, std.sys.Fs } {
+    let recursive = false
+    let force = false
+    let dirs = false
+    let flags = true
+    let paths: Vec<u64> = []
+    for i in 1..a.len() {
+        let s = a[i]
+        if !flags || !s.starts_with("-") || s == "-" { paths.push(i); continue }
+        match s {
+            "--" => flags = false,
+            "--recursive" => recursive = true,
+            "--force" => force = true,
+            "--dir" => dirs = true,
+            _ => {
+                for k in 1..s.len() {
+                    match s.byte(k) {
+                        'r' | 'R' => recursive = true,
+                        'd' => dirs = true,
+                        'f' => force = true,
+                        _ => { return error_text(1,"rm: unsupported flag '$s'") },
+                    }
+                }
+            },
+        }
+    }
+    if paths.is_empty() && !force { return error_text(1,"rm: missing operand") }
+    let root = Workspace.root()
+    let here = std.text.lower(canonical_path(cwd))
+    let err: str = ""
+    for index in paths {
+        let raw = a[index]
+        if raw.is_empty() {
+            if !force { err.push("rm: cannot remove '': No such file or directory\n") }
+            continue
+        }
+        if raw.contains("\u{0}") {
+            err.push("rm: refusing to remove '.' or '..' directory: skipping '$raw'\n")
+            continue
+        }
+        let path = canonical_path(full_path(cwd,raw))
+        if path.len() <= 3 || path.byte(1) != 58 || path.byte(2) != 47 || inside(std.text.lower(path),here) ||
+            (!root.is_empty() && (!inside(root,path) || path == root)) {
+            err.push("rm: refusing to remove root directory '$raw'\n")
+            continue
+        }
+        let parent = std.path.parent(path) ?? ""
+        let leaf = std.path.file_name(path) ?? ""
+        if remove_reserved(leaf) {
+            err.push("rm: $raw: reserved device\n")
+            continue
+        }
+        if !file_allowed(path[0..2],cwd,parent) || remove_ambiguous(raw) ||
+            path[3..path.len()].contains(":") || path.ends_with(".") || path.ends_with(" ") {
+            err.push("rm: refusing to remove '.' or '..' directory: skipping '$raw'\n")
+            continue
+        }
+        let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        let .Some(st) = info else {
+            if !force { err.push("rm: $raw: No such file or directory\n") }
+            continue
+        }
+        if st.kind == .Dir && !recursive && !dirs { err.push("rm: $raw: is a directory\n"); continue }
+        Workspace.reset()
+        if !Workspace.remove_entry(path,recursive) { err.push("rm: $raw: cannot remove\n") }
+    }
+    if err.is_empty() { JobResult {} } else { JobResult { exit_code: 1, stderr: move err } }
+}

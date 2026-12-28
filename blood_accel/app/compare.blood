@@ -4,63 +4,480 @@ priv fn line_range(start: u64, count: u64) -> str {
     if count == 0 { "$start" } else if count == 1 { "${start+1}" } else { "${start+1},${start+count}" }
 }
 
-priv fn diff_side(mut out: str, text: str, lines: Vec<str>, start: u64, n: u64, marker: str) {
-    for i in start..start+n {
-        out.push("$marker ${lines[i]}\n")
-        if i+1 == lines.len() && !text.ends_with("\n") { out.push("\\ No newline at end of file\n") }
-    }
+priv struct CmpLineFile {
+    lines: Vec<str>
+    ends_nl: bool
 }
 
-priv fn plain_diff(a: str, b: str) -> str {
-    let left = a.lines()
-    let right = b.lines()
-    let edits = diff.diff_lines(a, b)
-    let out: str = ""
+priv struct CmpStep {
+    kind: u8
+    a: u64
+    b: u64
+}
+
+priv struct CmpHunk {
+    start: u64
+    end: u64
+}
+
+priv fn cmp_is_null_device(p: str) -> bool {
+    p == "/dev/null" || std.text.ascii_upper_str(p) == "NUL"
+}
+
+priv fn cmp_is_space(b: u8) -> bool {
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+priv fn cmp_ws_len(s: str, i: u64) -> u64 {
+    let b = s.byte(i)
+    if cmp_is_space(b) { return 1 }
+    if b == 194 && i + 1 < s.len() {
+        let b1 = s.byte(i + 1)
+        if b1 == 133 || b1 == 160 { return 2 }
+    } else if b == 225 && i + 2 < s.len() {
+        if s.byte(i + 1) == 154 && s.byte(i + 2) == 128 { return 3 }
+    } else if b == 226 && i + 2 < s.len() {
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        if b1 == 128 && ((b2 >= 128 && b2 <= 138) || b2 == 168 || b2 == 169 || b2 == 175) { return 3 }
+        if b1 == 129 && b2 == 159 { return 3 }
+    } else if b == 227 && i + 2 < s.len() {
+        if s.byte(i + 1) == 128 && s.byte(i + 2) == 128 { return 3 }
+    }
+    0
+}
+
+priv fn cmp_digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn cmp_context(text: str) -> Option<u64> {
+    if !cmp_digits_only(text) { return .None }
+    try std.num.parse_u64(text)
+}
+
+priv fn cmp_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn cmp_split_lines(text: str, strip_cr: bool) -> CmpLineFile {
+    if text.len() == 0 { return CmpLineFile { lines: [], ends_nl: true } }
+    let ends_nl = text.ends_with("\n")
+    let lines: Vec<str> = []
+    let start: u64 = 0
     let i: u64 = 0
-    while i < edits.len() {
-        let edit = edits[i]
-        if edit.op == .Equal { i += 1; continue }
-        let deleted: u64 = 0
-        let inserted: u64 = 0
-        while i < edits.len() && edits[i].op != .Equal {
-            deleted += edits[i].a_len
-            inserted += edits[i].b_len
-            i += 1
+    while i < text.len() {
+        if text.byte(i) == 10 {
+            let end = if strip_cr && i > start && text.byte(i - 1) == 13 { i - 1 } else { i }
+            lines.push(text[start..end].clone())
+            start = i + 1
         }
-        let action = if deleted == 0 { "a" } else if inserted == 0 { "d" } else { "c" }
-        out.push("${line_range(edit.a_start, deleted)}$action${line_range(edit.b_start, inserted)}\n")
-        diff_side(mut out, a, left, edit.a_start, deleted, "<")
-        if inserted > 0 && deleted > 0 { out.push("---\n") }
-        diff_side(mut out, b, right, edit.b_start, inserted, ">")
+        i += 1
+    }
+    if start < text.len() {
+        let end = if strip_cr && text.byte(text.len() - 1) == 13 { text.len() - 1 } else { text.len() }
+        lines.push(text[start..end].clone())
+    }
+    CmpLineFile { lines: move lines, ends_nl: ends_nl }
+}
+
+priv fn cmp_normalize_line(s: str, ws_mode: u8, ignore_case: bool) -> str {
+    let out: str = ""
+    if ws_mode == 0 {
+        out.push(s)
+    } else if ws_mode == 2 {
+        let seg: u64 = 0
+        let i: u64 = 0
+        while i < s.len() {
+            let wl = cmp_ws_len(s, i)
+            if wl > 0 {
+                if seg < i { out.push(s[seg..i].clone()) }
+                i += wl
+                while i < s.len() {
+                    let next = cmp_ws_len(s, i)
+                    if next == 0 { break }
+                    i += next
+                }
+                seg = i
+            } else {
+                i += 1
+            }
+        }
+        if seg < s.len() { out.push(s[seg..s.len()].clone()) }
+    } else {
+        let i: u64 = 0
+        let first = true
+        while i < s.len() {
+            while i < s.len() {
+                let wl = cmp_ws_len(s, i)
+                if wl == 0 { break }
+                i += wl
+            }
+            if i >= s.len() { break }
+            if !first { out.push(" ") }
+            first = false
+            let start = i
+            while i < s.len() && cmp_ws_len(s, i) == 0 { i += 1 }
+            out.push(s[start..i].clone())
+        }
+    }
+    if ignore_case { std.text.ascii_upper_str(out) } else { out }
+}
+
+priv fn cmp_normalized_text(lines: Vec<str>, ws_mode: u8, ignore_case: bool) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        out.push(cmp_normalize_line(lines[i], ws_mode, ignore_case))
+        out.push("\n")
     }
     out
 }
 
-priv fn compare_files(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace } {
-    let mode = if a.len() == 4 { a[1].clone() } else { "" }
-    if a.len() != 3 && a.len() != 4 { return .None }
-    if mode != "" && mode != "-u" && mode != "-q" && mode != "--brief" && mode != "--unified" { return .None }
-    let old = a[a.len()-2]
-    let new = a[a.len()-1]
-    if old.starts_with("-") && old != "-" { return .None }
-    let left = if old == "-" { stdin.clone() } else {
-        let .Some(x) = Workspace.read(read_path(cwd, old)) else { return .None }
-        move x
+priv fn cmp_side_text(lines: Vec<str>, ends_nl: bool, start: u64, count: u64, marker: str) -> str {
+    let out: str = ""
+    for i in start..start+count {
+        out.push("$marker ${lines[i]}\n")
+        if i+1 == lines.len() && !ends_nl { out.push("\\ No newline at end of file\n") }
     }
-    let right = if new == "-" { stdin.clone() } else {
-        let .Some(x) = Workspace.read(read_path(cwd, new)) else { return .None }
-        move x
+    out
+}
+
+priv fn cmp_normal_output(a: CmpLineFile, b: CmpLineFile, steps: Vec<CmpStep>) -> str {
+    let out: str = ""
+    let a_pos: u64 = 0
+    let b_pos: u64 = 0
+    let i: u64 = 0
+    while i < steps.len() {
+        if steps[i].kind == 0 {
+            a_pos += 1
+            b_pos += 1
+            i += 1
+            continue
+        }
+        let deleted: u64 = 0
+        let inserted: u64 = 0
+        let start_a = a_pos
+        let start_b = b_pos
+        while i < steps.len() && steps[i].kind != 0 {
+            if steps[i].kind == 1 {
+                deleted += 1
+                a_pos += 1
+            } else {
+                inserted += 1
+                b_pos += 1
+            }
+            i += 1
+        }
+        let action = if deleted == 0 { "a" } else if inserted == 0 { "d" } else { "c" }
+        out.push("${line_range(start_a, deleted)}$action${line_range(start_b, inserted)}\n")
+        out.push(cmp_side_text(a.lines, a.ends_nl, start_a, deleted, "<"))
+        if deleted > 0 && inserted > 0 { out.push("---\n") }
+        out.push(cmp_side_text(b.lines, b.ends_nl, start_b, inserted, ">"))
     }
-    if left == right { return .Some(JobResult {}) }
-    let text = if mode == "-u" || mode == "--unified" {
-        let patch = diff.format_unified(left, right, old, new, 3)
-        std.text.from_utf8_lossy(patch.view_of())
-    } else if mode != "" { "Files $old and $new differ\n" }
-    else { plain_diff(left, right) }
+    out
+}
+
+priv fn cmp_unified_range(start: u64, count: u64) -> str {
+    if count == 1 { "$start" } else { "$start,$count" }
+}
+
+priv fn cmp_unified_output(old: str, new: str, a: CmpLineFile, b: CmpLineFile, steps: Vec<CmpStep>, ctx_in: u64) -> str {
+    let ctx = if ctx_in > 100000 { 100000 } else { ctx_in }
+    let out: str = "--- $old\n+++ $new\n"
+    let groups: Vec<CmpHunk> = []
+    for idx in 0..steps.len() {
+        if steps[idx].kind == 0 { continue }
+        let start = if idx > ctx { idx - ctx } else { 0 }
+        let raw_end = idx + ctx + 1
+        let end = if raw_end > steps.len() { steps.len() } else { raw_end }
+        if groups.len() > 0 && start <= groups[groups.len()-1].end {
+            let last = groups.len() - 1
+            if end > groups[last].end { groups[last].end = end }
+        } else {
+            groups.push(CmpHunk { start: start, end: end })
+        }
+    }
+    let cursor: u64 = 0
+    let a_pos: u64 = 0
+    let b_pos: u64 = 0
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        while cursor < g.start {
+            let step = steps[cursor]
+            if step.kind == 0 {
+                a_pos += 1
+                b_pos += 1
+            } else if step.kind == 1 {
+                a_pos += 1
+            } else {
+                b_pos += 1
+            }
+            cursor += 1
+        }
+        let a_before = a_pos
+        let b_before = b_pos
+        let a_start: u64 = 0
+        let b_start: u64 = 0
+        let has_a_start = false
+        let has_b_start = false
+        let a_count: u64 = 0
+        let b_count: u64 = 0
+        let k = g.start
+        while k < g.end {
+            let step = steps[k]
+            if step.kind == 0 {
+                if !has_a_start { a_start = step.a + 1; has_a_start = true }
+                if !has_b_start { b_start = step.b + 1; has_b_start = true }
+                a_count += 1
+                b_count += 1
+            } else if step.kind == 1 {
+                if !has_a_start { a_start = step.a + 1; has_a_start = true }
+                a_count += 1
+            } else {
+                if !has_b_start { b_start = step.b + 1; has_b_start = true }
+                b_count += 1
+            }
+            k += 1
+        }
+        a_pos += a_count
+        b_pos += b_count
+        cursor = g.end
+        let sa = if a_count == 0 { a_before } else { a_start }
+        let sb = if b_count == 0 { b_before } else { b_start }
+        out.push("@@ -${cmp_unified_range(sa, a_count)} +${cmp_unified_range(sb, b_count)} @@\n")
+        let r = g.start
+        while r < g.end {
+            let step = steps[r]
+            if step.kind == 0 {
+                let line = a.lines[step.a].clone()
+                out.push(" ${line}\n")
+                if (step.a + 1 == a.lines.len() && !a.ends_nl) || (step.b + 1 == b.lines.len() && !b.ends_nl) {
+                    out.push("\\ No newline at end of file\n")
+                }
+            } else if step.kind == 1 {
+                let line = a.lines[step.a].clone()
+                out.push("-${line}\n")
+                if step.a + 1 == a.lines.len() && !a.ends_nl {
+                    out.push("\\ No newline at end of file\n")
+                }
+            } else {
+                let line = b.lines[step.b].clone()
+                out.push("+${line}\n")
+                if step.b + 1 == b.lines.len() && !b.ends_nl {
+                    out.push("\\ No newline at end of file\n")
+                }
+            }
+            r += 1
+        }
+    }
+    out
+}
+
+priv fn cmp_operand(raw: str, cwd: str, stdin: str, new_file: bool) -> Option<str> needs { Workspace } {
+    if raw == "-" { return .Some(stdin.clone()) }
+    if cmp_is_null_device(raw) { return .Some("") }
+    let result = Workspace.read(read_path(cwd, raw))
+    if result is .Some(text) {
+        return .Some(move text)
+    }
+    if new_file { return .Some("") }
+    .None
+}
+
+priv fn cmp_error(msg: str) -> JobResult {
+    JobResult { stderr: "${msg}\n", exit_code: 2 }
+}
+
+priv fn compare_files(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
+    let unified = false
+    let normal_flag = false
+    let has_context = false
+    let new_file = false
+    let brief = false
+    let ignore_case = false
+    let b_flag = false
+    let w_flag = false
+    let strip_cr_flag = false
+    let context: u64 = 3
+    let invalid = false
+    let operands: Vec<str> = []
+    let after_dd = false
+    let ai = 1
+    while ai < a.len() && !invalid {
+        let arg = a[ai].clone()
+        if !after_dd && arg == "--" {
+            after_dd = true
+            ai += 1
+            continue
+        }
+        if !after_dd && arg.len() > 1 && arg.starts_with("-") {
+            if arg.starts_with("--") {
+                let name = arg[2..arg.len()].clone()
+                if name == "unified" { unified = true }
+                else if name.starts_with("unified=") {
+                    let parsed = cmp_context(name[8..name.len()].clone())
+                    if parsed is .Some(n) { unified = true; context = n } else { invalid = true }
+                }
+                else if name == "normal" { normal_flag = true }
+                else if name == "new-file" { new_file = true }
+                else if name == "brief" { brief = true }
+                else if name == "ignore-case" { ignore_case = true }
+                else if name == "ignore-space-change" { b_flag = true }
+                else if name == "ignore-all-space" { w_flag = true }
+                else if name == "strip-trailing-cr" { strip_cr_flag = true }
+                else { invalid = true }
+            } else {
+                let j: u64 = 1
+                while j < arg.len() {
+                    let c = arg.byte(j)
+                    if c == 117 { unified = true }
+                    else if c == 78 { new_file = true }
+                    else if c == 113 { brief = true }
+                    else if c == 105 { ignore_case = true }
+                    else if c == 98 { b_flag = true }
+                    else if c == 119 { w_flag = true }
+                    else if c == 85 {
+                        has_context = true
+                        let value: Option<str> = .None
+                        if j + 1 < arg.len() {
+                            let raw = arg[j+1..arg.len()].clone()
+                            value = .Some(move raw)
+                            j = arg.len()
+                        } else {
+                            if ai + 1 >= a.len() {
+                                invalid = true
+                                break
+                            }
+                            ai += 1
+                            let raw = a[ai].clone()
+                            value = .Some(move raw)
+                            j = arg.len()
+                        }
+                        if value is .Some(text) {
+                            let digits = if text.starts_with("=") { text[1..text.len()].clone() } else { text.clone() }
+                            let parsed = cmp_context(digits)
+                            if parsed is .Some(n) { context = n } else {
+                                invalid = true
+                                break
+                            }
+                        }
+                        continue
+                    } else {
+                        invalid = true
+                        break
+                    }
+                    j += 1
+                }
+            }
+        } else {
+            operands.push(arg.clone())
+        }
+        ai += 1
+    }
+    if invalid { return .Some(cmp_error("diff: invalid option")) }
+    if operands.len() != 2 {
+        return .Some(cmp_error("diff: expected 2 file arguments (usage: diff [-u] <file1> <file2>)"))
+    }
+    let old = operands[0].clone()
+    let new = operands[1].clone()
+    if old == "-" && new == "-" { return .Some(JobResult {}) }
+    let root = Workspace.root()
+    if root != "" {
+        if old != "-" && !cmp_is_null_device(old) && !file_allowed(root, cwd, old) {
+            return .Some(error_text(1, "fastsh: denied by root fence"))
+        }
+        if new != "-" && !cmp_is_null_device(new) && !file_allowed(root, cwd, new) {
+            return .Some(error_text(1, "fastsh: denied by root fence"))
+        }
+    }
+    let left_opt: Option<str> = if old == "-" { .Some(stdin.clone()) } else { cmp_operand(old, cwd, "", new_file) }
+    let left = if left_opt is .Some(x) { move x } else { return .None }
+    let right_opt: Option<str> = if new == "-" { .Some(stdin.clone()) } else { cmp_operand(new, cwd, "", new_file) }
+    let right = if right_opt is .Some(x) { move x } else { return .None }
+    let normal = normal_flag && !unified && !has_context
+    let ws_mode: u8 = if w_flag { 2 } else if b_flag { 1 } else { 0 }
+    let strip_cr = strip_cr_flag || ws_mode != 0
+    let exact_bytes = ws_mode == 0 && !ignore_case && !strip_cr
+    let raw_equal = left == right
+    if raw_equal { return .Some(JobResult {}) }
+    if exact_bytes && (cmp_has_nul(left) || cmp_has_nul(right)) {
+        let msg = if brief { "Files $old and $new differ\n" } else { "Binary files $old and $new differ\n" }
+        return .Some(JobResult { stdout: move msg, exit_code: 1 })
+    }
+    let left_file = cmp_split_lines(left, strip_cr)
+    let right_file = cmp_split_lines(right, strip_cr)
+    left = ""
+    right = ""
+    cmp_render(left_file,right_file,old,new,ws_mode,ignore_case,exact_bytes,brief,normal,context)
+}
+
+priv fn cmp_render(left_file: CmpLineFile,right_file: CmpLineFile,old: str,new: str,ws_mode: u8,
+    ignore_case: bool,exact_bytes: bool,brief: bool,normal: bool,context: u64) -> Option<JobResult> {
+    let left_text = cmp_normalized_text(left_file.lines, ws_mode, ignore_case)
+    let right_text = cmp_normalized_text(right_file.lines, ws_mode, ignore_case)
+    let edits = diff.diff_lines(left_text, right_text)
+    left_text = ""
+    right_text = ""
+    let a_len = left_file.lines.len()
+    let b_len = right_file.lines.len()
+    let adjust = ws_mode == 0
+    let steps: Vec<CmpStep> = []
+    let differs = false
+    for ei in 0..edits.len() {
+        let edit = edits[ei]
+        if edit.op == .Equal {
+            for k in 0..edit.a_len {
+                let ai = edit.a_start + k
+                let bi = edit.b_start + k
+                let last_a = ai + 1 == a_len && !left_file.ends_nl
+                let last_b = bi + 1 == b_len && !right_file.ends_nl
+                if adjust && (last_a || last_b) && !(last_a && last_b) {
+                    steps.push(CmpStep { kind: 1, a: ai, b: 0 })
+                    steps.push(CmpStep { kind: 2, a: 0, b: bi })
+                    differs = true
+                } else {
+                    steps.push(CmpStep { kind: 0, a: ai, b: bi })
+                }
+            }
+        } else {
+            differs = true
+            for k in 0..edit.a_len {
+                steps.push(CmpStep { kind: 1, a: edit.a_start + k, b: 0 })
+            }
+            for k in 0..edit.b_len {
+                steps.push(CmpStep { kind: 2, a: 0, b: edit.b_start + k })
+            }
+        }
+    }
+    if !differs {
+        if exact_bytes {
+            let msg = if brief { "Files $old and $new differ\n" } else { "Binary files $old and $new differ\n" }
+            return .Some(JobResult { stdout: move msg, exit_code: 1 })
+        }
+        return .Some(JobResult {})
+    }
+    if brief {
+        return .Some(JobResult { stdout: "Files $old and $new differ\n", exit_code: 1 })
+    }
+    let text = if normal {
+        cmp_normal_output(left_file, right_file, steps)
+    } else {
+        cmp_unified_output(old, new, left_file, right_file, steps, context)
+    }
     .Some(JobResult { stdout: move text, exit_code: 1 })
 }
 
 test "normal diff merges replacement edits and preserves missing LF" {
-    let out = plain_diff("1\n2\n3\n", "1\nx\n3\n4")
+    let a = cmp_split_lines("1\n2\n3\n",false)
+    let b = cmp_split_lines("1\nx\n3\n4",false)
+    let out = (cmp_render(a,b,"a","b",0,false,true,false,true,3) ?? JobResult {}).stdout
     assert out == "2c2\n< 2\n---\n> x\n3a4\n> 4\n\\ No newline at end of file\n"
 }

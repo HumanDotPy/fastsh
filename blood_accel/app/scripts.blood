@@ -94,3 +94,31 @@ priv fn list_command(env: std.sys.EnvMap, args: Vec<str>, cwd: str, input: str, 
     if name.contains("/") { return .Some(run_file(env, full_path(cwd, name), args)) }
     local_command(env, args, cwd, input, ms, has_input)?
 }
+
+// Parse "name=$(mktemp ...)" with an optional ";" or "&&" tail.
+// Conditional tails keep a leading "&& " so callers can distinguish them.
+priv fn temp_assignment(script: str) -> Option<(str, Vec<str>, str)> {
+    let at: u64 = 0
+    while at < script.len() && (script.byte(at) == 32 || script.byte(at) == 9) { at += 1 }
+    let eq = script.find_from("=", at) ?? script.len()
+    let name = script[at..eq].clone()
+    if !var_name(name) || !script[eq..script.len()].starts_with("=\u{24}(") { return .None }
+    let begin = eq+3
+    let end = script.find_from(")", begin) ?? script.len()
+    if end == script.len() { return .None }
+    let body = script[begin..end]
+    if body.contains("\u{24}") || body.contains("\u{60}") || body.contains("\n") || body.contains("\r") { return .None }
+    let .Some(stages) = parse_stages(body) else { return .None }
+    if stages.len() != 1 { return .None }
+    let stage = stages[0]
+    if stage.input != "" || stage.discard_errors || stage.argv.is_empty() || stage.argv[0] != "mktemp" { return .None }
+    let argv = stage.argv.clone()
+    let pos = end+1
+    while pos < script.len() && (script.byte(pos) == 32 || script.byte(pos) == 9) { pos += 1 }
+    if pos == script.len() { return .Some((name, argv, "")) }
+    if script.byte(pos) == ';' { return .Some((name, argv, script[pos+1..script.len()].trim().clone())) }
+    if script.byte(pos) != '&' || pos+1 >= script.len() || script.byte(pos+1) != '&' { return .None }
+    let tail = script[pos+2..script.len()].trim().clone()
+    if tail.is_empty() { return .None }
+    .Some((name, argv, "&& $tail"))
+}

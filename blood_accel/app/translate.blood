@@ -19,6 +19,16 @@ priv fn tr_atom(s: str, mut i: u64) -> u8 {
     match c { 'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => c }
 }
 
+priv fn tr_char(b: u8) -> str {
+    let tmp = std.bytes.Bytes.with_capacity(2)
+    let v = b.to_u64()
+    if v < 128 { tmp.push_byte(b) } else {
+        tmp.push_byte((192 + v/64).to_u8())
+        tmp.push_byte((128 + v%64).to_u8())
+    }
+    std.text.from_utf8_lossy(tmp.view_of())
+}
+
 priv fn tr_class(name: str, mut values: Vec<u8>) -> bool {
     for n in 0..128 {
         let c = n.to_u8()
@@ -40,8 +50,7 @@ priv fn tr_class(name: str, mut values: Vec<u8>) -> bool {
     true
 }
 
-priv fn tr_set(s: str) -> Option<Vec<u8>> {
-    let values: Vec<u8> = []
+priv fn tr_set(s: str, mut values: Vec<u8>) -> str {
     let i: u64 = 0
     while i < s.len() {
         if i+1 < s.len() && s.byte(i) == 91 && s.byte(i+1) == 58 {
@@ -55,40 +64,63 @@ priv fn tr_set(s: str) -> Option<Vec<u8>> {
         if i+1 < s.len() && s.byte(i) == 45 && !(i+2 < s.len() && s.byte(i+1) == 91 && s.byte(i+2) == 58) {
             i += 1
             let b = tr_atom(s, mut i)
-            if b < a { return .None }
+            if b < a {
+                let lo = tr_char(a)
+                let hi = tr_char(b)
+                return "tr: range-endpoints of '$lo-$hi' are in reverse collating sequence order"
+            }
             for x in a.to_u64()..=b.to_u64() { values.push(x.to_u8()) }
         } else { values.push(a) }
     }
-    .Some(move values)
+    ""
 }
 
-priv fn tr_command(args: Vec<str>, text: str) -> JobResult {
+priv fn tr_apply(args: Vec<str>, data: [u8], mut out: std.bytes.Bytes) -> str {
     let delete = false
     let squeeze = false
     let complement = false
+    let help = false
+    let sets: Vec<str> = []
+    let positional = false
     let i: u64 = 1
     while i < args.len() {
-        let flag = args[i]
-        if !flag.starts_with("-") || flag == "-" { break }
+        let arg = args[i]
         i += 1
-        if flag == "--" { break }
-        if flag == "--help" || flag == "-h" {
-            return ok_text("usage: tr [OPTIONS] SET1 [SET2]\n  -d, --delete\n  -s, --squeeze-repeats\n  -c, -C, --complement\n")
-        }
-        let opts = match flag {
-            "--delete" => "d", "--squeeze-repeats" => "s", "--complement" => "c",
-            _ => flag[1..flag.len()].clone(),
-        }
-        for j in 0..opts.len() {
-            match opts.byte(j) {
-                'd' => delete = true, 's' => squeeze = true, 'c' | 'C' => complement = true,
-                _ => { return error_text(1, "tr: unknown option $flag") },
+        if positional || arg == "-" || !arg.starts_with("-") {
+            sets.push(arg.clone())
+        } else if arg == "--" {
+            positional = true
+        } else if arg.starts_with("--") {
+            match arg {
+                "--delete" => delete = true, "--squeeze-repeats" => squeeze = true,
+                "--complement" => complement = true, "--help" => help = true,
+                _ => { return "tr: unknown option $arg" },
+            }
+        } else {
+            let opts = arg[1..arg.len()].clone()
+            for j in 0..opts.len() {
+                match opts.byte(j) {
+                    'd' => delete = true, 's' => squeeze = true,
+                    'c' | 'C' => complement = true, 'h' => help = true,
+                    _ => { return "tr: unknown option $arg" },
+                }
             }
         }
     }
-    if i == args.len() { return error_text(1, "tr: missing set1") }
-    let .Some(first) = tr_set(args[i]) else { return error_text(1, "tr: reversed range in SET1") }
-    let .Some(second) = tr_set(arg_at(args, i+1)) else { return error_text(1, "tr: reversed range in SET2") }
+    if help {
+        let usage = "usage: tr [OPTIONS] SET1 [SET2]\n  -d, --delete\n  -s, --squeeze-repeats\n  -c, -C, --complement\n"
+        for j in 0..usage.len() { out.push_byte(usage.byte(j)) }
+        return ""
+    }
+    if sets.len() == 0 { return "tr: missing set1" }
+    let first: Vec<u8> = []
+    let err1 = tr_set(sets[0], mut first)
+    if err1 != "" { return err1 }
+    let second: Vec<u8> = []
+    if sets.len() > 1 {
+        let err2 = tr_set(sets[1], mut second)
+        if err2 != "" { return err2 }
+    }
     let flags = Vec.zeroed_u8(256)
     let table = Vec.zeroed_u8(256)
     for x in 0..256 { table[x] = x.to_u8() }
@@ -107,10 +139,9 @@ priv fn tr_command(args: Vec<str>, text: str) -> JobResult {
         else if squeeze { flags[x] = 2 }
     }
     if squeeze { for b in second { flags[b.to_u64()] = flags[b.to_u64()] | 2 } }
-    let out = std.bytes.Bytes.with_capacity(text.len())
     let previous: u64 = 256
-    for j in 0..text.len() {
-        let b = text.byte(j).to_u64()
+    for j in 0..data.len() {
+        let b = data[j].to_u64()
         if flags[b] & 1 != 0 { continue }
         let mapped = table[b]
         let x = mapped.to_u64()
@@ -118,5 +149,20 @@ priv fn tr_command(args: Vec<str>, text: str) -> JobResult {
         out.push_byte(mapped)
         previous = x
     }
+    ""
+}
+
+priv fn tr_bytes(args: Vec<str>, data: [u8], mut out: std.bytes.Bytes) -> JobResult {
+    let problem = tr_apply(args, data, mut out)
+    if problem != "" { return error_text(1, problem) }
+    ok_text("")
+}
+
+priv fn tr_command(args: Vec<str>, text: str) -> JobResult {
+    let input = std.bytes.Bytes.with_capacity(text.len())
+    for j in 0..text.len() { input.push_byte(text.byte(j)) }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let problem = tr_apply(args, input.view_of(), mut out)
+    if problem != "" { return error_text(1, problem) }
     ok_text(std.text.from_utf8_lossy(out.view_of()))
 }

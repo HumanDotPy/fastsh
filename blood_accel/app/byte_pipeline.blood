@@ -1,0 +1,65 @@
+namespace fastsh_blood
+
+// Plan all stages before writing any targets. JSON and MCP use the text
+// path, while direct CLI pipelines retain bytes through the final write.
+priv fn byte_pipeline(stages: Vec<Stage>) -> bool {
+    // A standalone echo uses the text renderer in the 3.2 CLI.
+    if stages.len() == 1 && stages[0].argv[0] == "echo" { return false }
+    for stage in stages {
+        match stage.argv[0] {
+            "iconv" | "echo" | "tr" => {},
+            "cat" | "tee" => { if stream_args(stage.argv).is_none() { return false } },
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn cli_bytes(stages: Vec<Stage>,cwd: str,move data: std.bytes.Bytes,script: str,ms: u64) -> u8
+    needs { Workspace,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Env } fails { std.sys.IoError } {
+    let root = Workspace.root()
+    if !root.is_empty() {
+        for stage in stages {
+            if !file_allowed(root,cwd,".") || !stage_allowed(stage,cwd,root) {
+                std.sys.Stdio.eprintln("fastsh: denied by root fence")
+                return 1
+            }
+        }
+    }
+    let start = std.sys.Clock.now()
+    let input = move data
+    let result = JobResult {}
+    let sent: u64 = 0
+    for stage in stages {
+        if (std.sys.Clock.now()-start)/1000000 >= ms { return 124 }
+        if !stage.input.is_empty() { input = std.bytes.Bytes.from_vec(std.sys.Fs.read(read_path(cwd,stage.input))?) }
+        if stage.argv[0] == "cat" && stage.argv.len() == 1 {
+            result = JobResult {}
+            continue
+        }
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let a = stage.argv
+        result = match a[0] {
+            "tr" => tr_bytes(a,input.view_of(),mut out),
+            "iconv" => iconv_convert(a,cwd,input.view_of(),true,mut out),
+            "echo" => { echo_bytes(a,mut out); JobResult {} },
+            _ => {
+                let .Some(opts) = stream_args(a) else { return 2 }
+                if a[0] == "cat" { cat_data(move opts,cwd,input.view_of(),true,mut out) }
+                else { tee_data(opts,cwd,input.view_of(),mut out,mut err) }
+            },
+        }
+        if !stage.discard_errors {
+            if !err.is_empty() { std.sys.Stdio.write_err_bytes(err.view_of())? }
+            if !result.stderr.is_empty() { std.sys.Stdio.write_err_bytes(result.stderr)? }
+            sent += err.len()+result.stderr.len()
+        }
+        out.push_str(result.stdout)
+        input = move out
+    }
+    result.elapsed_ms = (std.sys.Clock.now()-start)/1000000
+    std.sys.Stdio.write_out(input.view_of())?
+    flush_metric(record_job("cli",script,cwd,result,false,sent+input.len(),false))
+    result.exit_code
+}

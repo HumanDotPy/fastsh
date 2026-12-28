@@ -126,30 +126,12 @@ priv fn cli(args: Vec<str>) -> u8 needs { Desktop, std.sys.Random, std.sys.Net, 
     if i + 1 != args.len() { return 2 }
     let external = false
     let data = if use_input { std.sys.Stdio.read_all_bytes(67108864)? } else { std.bytes.Bytes.new() }
-    // Preserve arbitrary bytes for a direct CLI conversion. MCP and JSON
-    // responses go through the text interface so their wire format stays valid.
-    if !json && ms > 0 && args[i].trim().starts_with("iconv") {
-        if parse_stages(args[i]) is .Some(stages) && stages.len() == 1 && stages[0].argv[0] == "iconv" {
-            let stage = stages[0]
-            let root = Workspace.root()
-            if !root.is_empty() && (!file_allowed(root, cwd, ".") || !stage_allowed(stage, cwd, root)) {
-                std.sys.Stdio.eprintln("fastsh: denied by root fence")
-                return 1
+    if !json && ms > 0 {
+        let script = args[i].trim()
+        if script.starts_with("tr") || script.starts_with("cat") || script.starts_with("tee") || script.starts_with("iconv") || script.starts_with("echo") {
+            if parse_stages(script) is .Some(stages) && byte_pipeline(stages) {
+                return cli_bytes(stages,cwd,move data,script,ms)?
             }
-            let start = std.sys.Clock.now()
-            let bytes = std.bytes.Bytes.new()
-            let converted = if !stage.input.is_empty() {
-                let file = std.sys.Fs.read(read_path(cwd,stage.input))?
-                iconv_convert(stage.argv,cwd,file.view_of(),true,mut bytes)
-            } else { iconv_convert(stage.argv,cwd,data.view_of(),true,mut bytes) }
-            converted.elapsed_ms = (std.sys.Clock.now()-start)/1000000
-            if stage.discard_errors { converted.stderr = "" }
-            std.sys.Stdio.write_out(bytes.view_of())?
-            std.sys.Stdio.write_out(converted.stdout)?
-            std.sys.Stdio.write_err_bytes(converted.stderr)?
-            let size = bytes.len()+converted.stdout.len()+converted.stderr.len()
-            flush_metric(record_job("cli", args[i], cwd, converted, false, size, false))
-            return converted.exit_code
         }
     }
     let input = std.text.from_utf8_lossy(data.view_of())

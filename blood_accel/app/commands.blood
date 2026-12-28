@@ -10,34 +10,6 @@ priv fn simple_file(a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.
     let opt = arg_at(a, 1)
     let file = full_path(cwd, opt)
     let out: str = ""
-    if name == "test" || name == "[" {
-        if ((name == "[" && a.len() == 5 && a[4] == "]") || (name == "test" && a.len() == 4)) && (a[2] == "-nt" || a[2] == "-ot") {
-            let left: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
-            let right: Option<std.sys.Stat> = try std.sys.Fs.stat(full_path(cwd, a[3]))
-            let yes = if left is .Some(l) && right is .Some(r) {
-                if a[2] == "-nt" { l.modified.ns > r.modified.ns } else { l.modified.ns < r.modified.ns }
-            } else if a[2] == "-nt" { left.is_some() } else { right.is_some() }
-            return .Some(JobResult { exit_code: if yes { 0 } else { 1 } })
-        }
-        if name == "[" && (a.len() != 4 || a[3] != "]") { return .None }
-        if name == "test" && a.len() != 3 { return .None }
-        let p = full_path(cwd, a[2])
-        let yes = match opt {
-            "-z" => a[2].is_empty(), "-n" => !a[2].is_empty(),
-            "-e" => a[2] == "/dev/null" || (std.sys.Fs.exists(p) ?? false),
-            "-c" => a[2] == "/dev/null",
-            "-x" => executable_file(p),
-            "-d" | "-f" | "-s" => {
-                let info: Option<std.sys.Stat> = try std.sys.Fs.stat(p)
-                if info is .Some(st) {
-                    if opt == "-s" { st.len > 0 }
-                    else if opt == "-d" { st.kind == .Dir } else { st.kind == .File }
-                } else { false }
-            },
-            _ => { return .None },
-        }
-        return .Some(JobResult { exit_code: if yes { 0 } else { 1 } })
-    }
     if name == "expr" && a.len() == 4 && a[2] == ":" {
         let bre = a[3]
         if bre.contains("+") || bre.contains("|") || bre.contains("?") { return .None }
@@ -60,7 +32,6 @@ priv fn simple_file(a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.
     if opt == "" { return .None }
     if a.len() != 2 { return .None }
     match name {
-        "rm" => std.sys.Fs.remove(file)?,
         "cd" => { if std.sys.Fs.stat(file)?.kind != .Dir { return .None } },
         _ => { return .None },
     }
@@ -88,19 +59,13 @@ priv fn local_leaf(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms: u
             if code > 255 || a.len() > 2 { return .None }
             return .Some(JobResult { exit_code: code.to_u8() })
         },
-        "echo" => {
-            if opt == "-e" || opt == "-E" { return .None }
-            out.push(tail_args(a, if opt == "-n" { 2 } else { 1 }))
-            if opt != "-n" { out.push("\n") }
-        },
+        "echo" => { return .Some(ok_text(echo_text(a))) },
+        "test" | "[" => { return .Some(predicate_command(a,cwd)) },
+        "rm" => { return .Some(remove_command(a,cwd)) },
         "printf" => { return printf_command(a) },
         "diff" => { return compare_files(a, cwd, stdin) },
         "pwd" => out.push("$cwd\n"),
-        "date" if opt.starts_with("+") => {
-            let dt = std.time.local(std.sys.Clock.wall())?
-            out.push(std.time.format_civil(dt, opt[1..opt.len()]))
-            out.push("\n")
-        },
+        "date" => { return .Some(date_with_reference(a,cwd)) },
         "hostname" => { out.push(env.get("HOSTNAME") ?? "unknown"); out.push("\n") },
         "whoami" => {
             let domain = env.get("USERDOMAIN") ?? ""
@@ -116,17 +81,9 @@ priv fn local_leaf(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms: u
         "basename" | "dirname" | "realpath" => { return .Some(path_command(a,cwd)) },
         "tee" => { return tee_command(a,cwd,stdin) },
         "cat" => { return cat_command(a,cwd,stdin) },
-        "sleep" if a.len() == 2 => {
-            let seconds = std.num.parse_u64(opt) ?? std.u64.MAX
-            if seconds > 86400 { return .None }
-            if seconds * 1000 >= ms {
-                std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
-                return .Some(JobResult { timed_out: true, exit_code: 124 })
-            }
-            std.sys.Clock.sleep(std.time.seconds(seconds.to_i64()))
-        },
+        "sleep" => { return .Some(sleep_command(a,ms)) },
         "stat" => { return stat_command(a,cwd) },
-        "mktemp" if a.len() <= 2 && !opt.starts_with("-") => { return .Some(make_temp(cwd, opt)) },
+        "mktemp" => { return .Some(temp_command(a,cwd,env)) },
         "ls" => { return .Some(list_command_files(env,a,cwd)) },
         "touch" => { return touch_command(a, cwd)? },
         "chmod" if a.len() >= 3 => {
@@ -176,11 +133,53 @@ priv fn local_leaf(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms: u
     .Some(ok_text(move out))
 }
 
+priv fn date_with_reference(a: Vec<str>, cwd: str) -> JobResult needs { Workspace,std.sys.Fs,std.sys.Clock } {
+    if !a.contains("-r") && !a.contains("--reference") { return date_command(a) }
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while i < a.len() {
+        let arg = a[i]
+        i += 1
+        if arg != "-r" && arg != "--reference" { args.push(arg.clone()); continue }
+        if i == a.len() { return error_text(1,"date: missing reference") }
+        let name = a[i]
+        i += 1
+        let root = Workspace.root()
+        if !root.is_empty() && !file_allowed(root,cwd,name) { return error_text(1,"date: denied by root fence") }
+        let st = std.sys.Fs.stat(full_path(cwd,name)) catch { std.sys.IoError { .. } => { return error_text(1,"date: cannot stat '$name'") } }
+        args.push("-d")
+        args.push("@${st.modified.ns/1000000000}")
+    }
+    date_command(args)
+}
+
+priv fn remaining_ms(start: u64, ms: u64) -> u64 needs { std.sys.Clock } {
+    let elapsed = (std.sys.Clock.now()-start)/1000000
+    if elapsed >= ms { 0 } else { ms-elapsed }
+}
+
 priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str, has_input: bool) -> Option<JobResult>
     needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let root = Workspace.root()
     let .Some(stages) = parse_stages(script) else {
         if root != "" || input != "" { return .None }
+        if script.contains("=\u{24}(mktemp") && temp_assignment(script) is .Some(pair) {
+            let (key,argv,tail) = pair
+            let conditional = tail.starts_with("&& ")
+            let body = if conditional { tail[3..tail.len()].clone() } else { tail.clone() }
+            if !body.is_empty() && plan_list(body,false).is_none() { return .None }
+            let made = temp_command(argv,cwd,env)
+            if body.is_empty() || (conditional && made.exit_code != 0) {
+                made.stdout = ""
+                return .Some(move made)
+            }
+            let vars = std.sys.EnvMap.set(env.clone(),key.clone(),made.stdout.trim()) catch {
+                std.Malformed { .. } => { return .Some(error_text(1,"invalid assignment")) }
+            }
+            let .Some(row) = eval_list(vars,body,cwd,ms)? else { return .Some(error_text(2,"unsupported assignment tail")) }
+            if !made.stderr.is_empty() { row.stderr = "${made.stderr}${row.stderr}" }
+            return .Some(move row)
+        }
         if !script.contains("PIPESTATUS[") && !script.contains("printf -v") && (script.contains("\u{24}") || script.contains("=") || script.contains("for ") || script.contains("while ") || script.contains("until ") || script.contains("if ") || script.contains("()") || script.contains("set -e")) {
             let pure: Option<JobResult> = try pure_script(env, script)
             if pure.is_some() { return pure }
@@ -188,6 +187,7 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
         return eval_list(env, script, cwd, ms)?
     }
     let result = JobResult { stdout: input.clone() }
+    let start = std.sys.Clock.now()
     let committed = false
     let errors: str = ""
     for i in 0..stages.len() {
@@ -203,7 +203,9 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
             }
             result.stdout = move data
         }
-        let .Some(next) = local_command(env, stage.argv, cwd, result.stdout, ms, has_input || i > 0 || !stage.input.is_empty())? else {
+        let left = remaining_ms(start,ms)
+        if left == 0 { return .Some(JobResult { timed_out: true, exit_code: 124, stderr: move errors }) }
+        let .Some(next) = local_command(env, stage.argv, cwd, result.stdout, left, has_input || i > 0 || !stage.input.is_empty())? else {
             if committed { return .Some(error_text(2,"fastsh: unsupported arguments after a side effect: $name")) }
             return .None
         }
@@ -221,6 +223,7 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
         }
         result = move next
         if !stage.discard_errors { errors.push(result.stderr) }
+        if result.timed_out { break }
     }
     result.stderr = move errors
     .Some(move result)

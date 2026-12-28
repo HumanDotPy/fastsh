@@ -41,10 +41,10 @@ priv fn stage_allowed(stage: Stage, cwd: str, root: str) -> bool needs { std.sys
     match a[0] {
         "echo" | "printf" | "seq" | "true" | "false" | ":" | "exit" | "pwd" | "sleep" | "date"
         | "hostname" | "whoami" | "which" | "env" | "printenv" | "unset" | "tr" | "xargs" | "time" => { return true },
-        "chmod" | "ln" | "git" | "fetch" | "websearch" | "mktemp" => { return false },
+        "chmod" | "ln" | "git" | "fetch" | "websearch" => { return false },
         // These commands resolve and fence the parsed file operands, including
         // names containing '#' or ':' and targets discovered during a walk.
-        "cat" | "tee" | "du" | "ls" | "basename" | "dirname" | "realpath" => { return true },
+        "test" | "[" | "diff" | "mktemp" | "rm" | "cat" | "tee" | "du" | "ls" | "basename" | "dirname" | "realpath" => { return true },
         "sort" | "find" | "stat" | "awk" | "uniq" | "nl" | "fold" | "iconv" | "slice" | "outline" | "cut" | "sed" | "jq" | "rg" | "grep" | "egrep" | "fgrep" | "fd" => { return true },
         _ => {},
     }

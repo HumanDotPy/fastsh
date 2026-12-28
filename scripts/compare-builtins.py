@@ -153,12 +153,84 @@ env -i X=one env -u X printenv X
 false | true; echo "${PIPESTATUS[@]}"
 true | false | true; echo ${PIPESTATUS[1]}
 set -o pipefail; false | true; echo $?
-set -o pipefail; false | true""".splitlines()
+set -o pipefail; false | true
+date -u -d @0 '+%Y-%m-%dT%H:%M:%SZ'
+date -u -d @0
+date -u -d @946684800 '+%Y-%m-%d %H:%M:%S %s'
+date -u -d @1234567890 '+%Y-%m-%dT%H:%M:%SZ %s %j %u'
+date -u -d '2001-02-03 04:05:06' '+%Y-%m-%d %H:%M:%S %s'
+date -u -d 2020-02-29 '+%Y-%m-%d %j %u'
+date -u -r ../diff-fixtures/diff-a '+%Y-%m-%dT%H:%M:%SZ'
+date -u -d nope +%s
+test -s text
+test -s empty
+test -e missing
+test ! -e missing
+test abc
+test ""
+[ -e text -a -f extra ]
+[ -e text -o -e missing ]
+[ ! -d text ]
+[ -d text ]
+[ -n abc -a -z '' ]
+[ abc = abc -a abc != abd ]
+[ abc = abd ]
+[ "" = "" ]
+[ 7 -eq 7 ]
+[ 7 -ne 8 ]
+[ 2 -lt 3 ]
+[ 2 -le 2 ]
+[ 9 -gt 2 ]
+[ 3 -ge 3 ]
+[ 3 -lt 2 ]
+[ -f missing ]
+test -f text && echo yes
+[ -f text ] && test ! -d text
+echo -n one; echo two
+echo -n ''
+echo -ne 'a\tb'
+echo -n -e 'a\tb'
+echo -e 'a\tb\nc'
+echo -e 'a\cignored'; echo tail
+echo -E 'a\tb'
+echo 'a\tb'
+echo -e 'a\\b'
+echo -e 'x\rY'
+diff ../diff-fixtures/diff-a ../diff-fixtures/diff-b
+diff -u ../diff-fixtures/diff-a ../diff-fixtures/diff-b
+diff -u ../diff-fixtures/diff-a ../diff-fixtures/diff-a
+set -o pipefail; diff -u ../diff-fixtures/diff-a ../diff-fixtures/diff-b | cat
+cat ../diff-fixtures/diff-a | diff - ../diff-fixtures/diff-b
+cat ../diff-fixtures/diff-b | diff - ../diff-fixtures/diff-a
+cat ../diff-fixtures/diff-a | diff -u - ../diff-fixtures/diff-b
+diff -u ../diff-fixtures/diff-a - < ../diff-fixtures/diff-b
+p=$(mktemp tmp.XXXXXX) && test -f "$p" && rm "$p" && echo ok
+p=$(mktemp tmp.XXXXXX); basename "$p" | grep -q '^tmp\.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]$' && test -f "$p" && rm "$p" && echo ok
+d=$(mktemp -d tmp.XXXXXX) && test -d "$d" && rm -r "$d" && echo ok
+p=$(mktemp -u tmp.XXXXXX) && test ! -e "$p" && echo ok
+p=$(mktemp -p . tmp.XXXXXX) && test -f "$p" && rm "$p" && echo ok
+rm -f missing && test ! -e missing
+rm -f extra missing && test ! -e extra
+rm -rf missing && test ! -e missing
+mkdir d && touch d/a && rm -r d && test ! -e d
+mkdir d && touch d/a && rm -R d && test ! -e d
+mkdir d && touch d/a && rm -rf d && test ! -e d
+mkdir d && touch d/a && rm -fr d && test ! -e d
+mkdir d && touch d/a && rm -r d extra && test ! -e d && test ! -e extra
+rm missing
+touch ./-dash && rm -- -dash && test ! -e ./-dash
+touch 'a b' && rm -f 'a b' && test ! -e 'a b'""".splitlines()
 
 
 def run(exe: Path, folder: Path, script: str) -> tuple[int, str, str]:
     folder.mkdir()
+    fixtures = folder.parent / "diff-fixtures"
     try:
+        fixtures.mkdir(exist_ok=True)
+        (fixtures / "diff-a").write_bytes(b"l01\nl02\nl03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\n")
+        (fixtures / "diff-b").write_bytes(b"l01\nL02\nl03\nl04\nl05\nl07\nl08\nl09\nl10\nL11\nextra\nl12\n")
+        for name in ("diff-a", "diff-b"):
+            os.utime(fixtures / name, (946684800, 946684800))
         (folder / "text").write_bytes(b"alpha\nbeta\n")
         (folder / "extra").write_bytes(b"abc\n")
         (folder / "sample.json").write_bytes(b'{"x":42}')
@@ -175,7 +247,8 @@ def run(exe: Path, folder: Path, script: str) -> tuple[int, str, str]:
             [exe, "run", "--json", "--no-stdin", "--cwd", folder, "--", script],
             capture_output=True,
             timeout=15,
-            env={**os.environ, "FASTSH_NO_METRICS": "1"},
+            # The 3.2.0 reference can route date through Git Bash. Pin diagnostic quoting.
+            env={**os.environ, "FASTSH_NO_METRICS": "1", "LC_ALL": "C", "LANG": "C"},
         )
         reply = json.loads(proc.stdout)
         expected = {
@@ -186,12 +259,29 @@ def run(exe: Path, folder: Path, script: str) -> tuple[int, str, str]:
             r"printf '%u\n' -1 18446744073709551616": 1,
             "env -i X=one env -u X printenv X": 1,
             "set -o pipefail; false | true": 1,
+            "date -u -d nope +%s": 1,
+            "test -s empty": 1,
+            "test -e missing": 1,
+            'test ""': 1,
+            "[ -d text ]": 1,
+            "[ abc = abd ]": 1,
+            "[ 3 -lt 2 ]": 1,
+            "[ -f missing ]": 1,
+            "diff ../diff-fixtures/diff-a ../diff-fixtures/diff-b": 1,
+            "diff -u ../diff-fixtures/diff-a ../diff-fixtures/diff-b": 1,
+            "set -o pipefail; diff -u ../diff-fixtures/diff-a ../diff-fixtures/diff-b | cat": 1,
+            "cat ../diff-fixtures/diff-a | diff - ../diff-fixtures/diff-b": 1,
+            "cat ../diff-fixtures/diff-b | diff - ../diff-fixtures/diff-a": 1,
+            "cat ../diff-fixtures/diff-a | diff -u - ../diff-fixtures/diff-b": 1,
+            "diff -u ../diff-fixtures/diff-a - < ../diff-fixtures/diff-b": 1,
+            "rm missing": 1,
         }.get(script, 0)
         if reply["timed_out"] or proc.returncode != expected or reply["exit_code"] != expected:
             raise RuntimeError(f"{exe.name} failed on {script!r} (expected {expected})")
         return proc.returncode, reply["stdout"], reply["stderr"]
     finally:
         shutil.rmtree(folder)
+        shutil.rmtree(fixtures, ignore_errors=True)
 
 
 def main() -> None:

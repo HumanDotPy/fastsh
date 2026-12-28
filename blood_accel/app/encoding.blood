@@ -45,15 +45,32 @@ priv fn decode_page(cp: u32, data: [u8]) -> Option<str> needs { FileApi } {
             wide.push(if cp == 1200 { a | (b << 8) } else { (a << 8) | b })
             i += 2
         }
-        return try std.sys.utf16_slice_to_utf8(wide.view_of())
+        return wide_text(wide.view_of())
     }
+    let .Some(units) = wide_units(cp,data) else { return .None }
+    wide_text(units.view_of())
+}
+
+// Use explicit lengths throughout. The OS string helpers treat NUL as a terminator.
+priv fn wide_text(data: [u16]) -> Option<str> needs { FileApi } {
+    let probe = [0u8; 1]
+    let n = data.len.to_i32()
+    let size = FileApi.encode(65001,128,data,n,mut probe[0..1],0,0,0)
+    if size <= 0 { return .None }
+    let bytes = Vec.zeroed_u8(size.to_u64())
+    if FileApi.encode(65001,128,data,n,mut bytes[0..size.to_u64()],size,0,0) != size { return .None }
+    try std.text.from_utf8(bytes)
+}
+
+priv fn wide_units(cp: u32, data: [u8]) -> Option<Vec<u16>> needs { FileApi } {
+    let wide: Vec<u16> = []
     let probe = [0u16; 1]
     let size = FileApi.decode(cp, 8, data, data.len.to_i32(), mut probe[0..1], 0)
     if size <= 0 { return .None }
     for i in 0..size.to_u64() { wide.push(0) }
     let n = FileApi.decode(cp, 8, data, data.len.to_i32(), mut wide[0..size.to_u64()], size)
     if n != size { return .None }
-    try std.sys.utf16_slice_to_utf8(wide.view_of())
+    .Some(move wide)
 }
 
 // Windows may silently choose a best-fit character. Reject such an encoding
@@ -63,9 +80,8 @@ priv fn encode_page(cp: u32, data: str) -> Option<std.bytes.Bytes> needs { FileA
     if data.is_empty() { return .Some(move out) }
     if cp == 65001 { out.push_str(data); return .Some(move out) }
     if cp == 0 || data.len() > 2147483647 { return .None }
-    let wide = std.sys.utf8_to_utf16_nul(data)
-    if wide.is_empty() { return .None }
-    let n = wide.len()-1
+    let .Some(wide) = wide_units(65001,data) else { return .None }
+    let n = wide.len()
     if cp == 1200 || cp == 1201 {
         for i in 0..n {
             let lo = (wide[i] & 255).to_u8()

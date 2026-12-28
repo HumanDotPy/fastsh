@@ -1,0 +1,95 @@
+namespace fastsh_blood
+
+priv fn echo_bytes(a: Vec<str>, mut out: std.bytes.Bytes) {
+    let newline = true
+    let escapes = false
+    let first: u64 = 1
+    while first < a.len() {
+        let arg = a[first]
+        if arg.len() < 2 || !arg.starts_with("-") { break }
+        let nl = newline
+        let esc = escapes
+        let valid = true
+        for k in 1..arg.len() {
+            match arg.byte(k) {
+                'n' => nl = false, 'e' => esc = true, 'E' => esc = false,
+                _ => { valid = false; break },
+            }
+        }
+        if !valid { break }
+        newline = nl
+        escapes = esc
+        first += 1
+    }
+    for j in first..a.len() {
+        if j > first { out.push_byte(32) }
+        let s = a[j]
+        if !escapes { out.push_str(s); continue }
+        let i: u64 = 0
+        while i < s.len() {
+            let slash = s.find_from("\\",i) ?? s.len()
+            out.push_str_range(s,i,slash-i)
+            if slash == s.len() { break }
+            if slash+1 == s.len() { out.push_byte(92); break }
+            let kind = s.byte(slash+1)
+            i = slash+2
+            match kind {
+                'c' => { return },
+                'n' => out.push_byte(10), 'r' => out.push_byte(13),
+                't' => out.push_byte(9), 'a' => out.push_byte(7),
+                'b' => out.push_byte(8), 'f' => out.push_byte(12),
+                'v' => out.push_byte(11), 'e' | 'E' => out.push_byte(27),
+                92 => out.push_byte(92),
+                '0' | 'x' | 'u' | 'U' => {
+                    let radix: u64 = if kind == 48 { 8 } else { 16 }
+                    let digits: u64 = match kind { '0' => 3, 'x' => 2, 'u' => 4, _ => 8 }
+                    let start = i
+                    let value: u64 = 0
+                    while i < s.len() && i-start < digits {
+                        let digit = printf_digit_value(s.byte(i),radix)
+                        if digit < 0 { break }
+                        value = value*radix + digit.to_u64()
+                        i += 1
+                    }
+                    if kind == 48 || (kind == 120 && start != i) { out.push_byte((value & 255).to_u8()) }
+                    else if start == i || value > 1114111 || (value >= 55296 && value <= 57343) {
+                        out.push_str_range(s,slash,i-slash)
+                    } else { let _ = out.push_scalar(value.to_u32()) }
+                },
+                _ => { out.push_byte(92); i -= 1 },
+            }
+        }
+    }
+    if newline { out.push_byte(10) }
+}
+
+priv fn echo_text(a: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    echo_bytes(a,mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn sleep_command(a: Vec<str>,ms: u64) -> JobResult needs { std.sys.Clock } {
+    if a.len() == 1 { return error_text(1,"sleep: missing operand") }
+    let limit = std.num.min(ms,18446744073709u64)*1000000
+    let total: u64 = 0
+    for i in 1..a.len() {
+        let raw = a[i]
+        let scale = if raw.is_empty() { 0.0 } else {
+            match raw.byte(raw.len()-1) {
+                's' => 1.0, 'm' => 60.0, 'h' => 3600.0, 'd' => 86400.0, _ => 0.0,
+            }
+        }
+        let n = if scale == 0.0 { raw.len() } else { raw.len()-1 }
+        let number = std.num.parse_f64(raw[0..n]) ?? -1.0
+        let seconds = if scale == 0.0 { number } else { number*scale }
+        if seconds < 0.0 || !std.f64.is_finite(seconds) || raw.trim() != raw {
+            return error_text(1,"sleep: invalid time interval '$raw'")
+        }
+        let ns: u64 = if seconds >= 31536000.0 { 31536000000000000 } else { (seconds*1000000000.0+0.5).to_u64() }
+        total += std.num.min(ns,limit-total)
+    }
+    if total > 0 { std.sys.Clock.sleep(std.time.nanos(total)) }
+    if total == limit { return JobResult { timed_out: true, exit_code: 124 } }
+    JobResult {}
+}

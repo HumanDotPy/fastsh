@@ -193,16 +193,10 @@ priv fn simple_statement(a: Vec<str>, mut sh: Shell) fails { Unsupported } {
             status = if arithmetic(expr, mut sh.vars, 0)? == 0 { 1 } else { 0 }
         }
     } else if name == "echo" {
-        let newline = arg_at(a, 1) != "-n"
-        let first: u64 = if newline { 1 } else { 2 }
-        if arg_at(a, 1) == "-e" || arg_at(a, 1) == "-E" { fail Unsupported {} }
-        for j in first..a.len() {
-            let value = expand_word(a[j], mut sh.vars, false)?
-            if j > first { sh.out.push(" ") }
-            sh.out.push(value)
-            if sh.out.len() > 8388608 { fail Unsupported {} }
-        }
-        if newline { sh.out.push("\n") }
+        let args: Vec<str> = ["echo"]
+        for j in 1..a.len() { args.push(expand_word(a[j],mut sh.vars,false)?) }
+        sh.out.push(echo_text(args))
+        if sh.out.len() > 8388608 { fail Unsupported {} }
     } else if name == "[" || name == "[[" {
         if !shell_test(a, mut sh.vars)? { status = 1 }
     } else if name == "false" { status = 1 }

@@ -15,6 +15,7 @@ priv fn data_output(mut args: Vec<str>) {
     let flag = match args[0] {
         "ls" => "--indicator-style=none",
         "rg" => "--no-line-number",
+        "diff" => "--normal",
         _ => { return },
     }
     args.insert(1,move flag) catch { std.NotFound { .. } => { return } }

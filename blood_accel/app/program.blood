@@ -191,7 +191,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
             words = ["export", move assign]
         }
         match words[0] {
-            "sleep" | "read" if streaming => {},
+            "read" if streaming => {},
             "for" => {
                 if !loop_var.is_empty() || words.len() < 4 || words[2] != "in" || !var_name(words[1]) || !filters.is_empty() || conditional || on_error { return .None }
                 loop_var = words[1].clone()
@@ -202,7 +202,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                 loop_var = ""
             },
             "env" | "time" | "which" | "printenv" | "tee" | "du" | "basename" | "realpath" | "compact" | "awk" | "jq" | "iconv" | "nl" | "uniq" | "fold" | "xargs" => {},
-            "echo" | "pwd" | "true" | "false" | ":" | "cd" | "mkdir" | "rm" | "cp" | "mv"
+            "date" | "sleep" | "echo" | "pwd" | "true" | "false" | ":" | "cd" | "mkdir" | "rm" | "cp" | "mv"
             | "sed" | "cut" | "tr" | "slice" | "outline" | "rg" | "fd"
             | "return" | "." | "source" | "egrep" | "fgrep" | "type" | "expr" | "dirname" | "sort" | "grep" | "head" | "tail" | "ls" | "printf" | "seq" | "diff" | "wc" | "mktemp" | "touch" | "ln" | "chmod" | "stat" | "find" | "test" | "[" | "cat" | "export" | "unset" | "set" | "shopt" | "exit" => {},
             "cmd" | "/bin/echo" | "/usr/bin/printf" | "/usr/bin/echo" | "/bin/printf" => {},
@@ -212,7 +212,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
         }
         let opt = arg_at(words, 1)
         match words[0] {
-            "rm" | "cd" if words.len() != 2 || opt.starts_with("-") => { return .None },
+            "cd" if words.len() != 2 || opt.starts_with("-") => { return .None },
             "mkdir" => {
                 for k in 1..words.len() {
                     if !words[k].starts_with("-") || words[k] == "--" { break }
@@ -222,7 +222,6 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                     }
                 }
             },
-            "echo" if opt == "-e" || opt == "-E" => { return .None },
             "cp" | "mv" => {
                 for k in 1..words.len() {
                     if !words[k].starts_with("-") || words[k] == "--" { break }
@@ -361,7 +360,10 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
     let loop_start: u64 = 0
     let items: Vec<str> = []
     let item: u64 = 0
+    let start = std.sys.Clock.now()
     while pc < plan.len() {
+        let left = remaining_ms(start,ms)
+        if left == 0 { result.timed_out = true; result.exit_code = 124; break }
         let line = plan[pc]
         pc += 1
         if line.args[0] == "function" {
@@ -445,11 +447,8 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             if std.sys.Fs.stat(target)?.kind != .Dir { return .Some(error_text(1, "cd: not a directory")) }
             directory = std.sys.Fs.resolve(target)?
         } else {
-            let invert = name == "test" && option == "!"
-            let args = if invert { a.slice(1, a.len()) } else { a.clone() }
-            if invert { args[0] = "test" }
             let input = if line.input == "" || line.input == "/dev/null" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(read_path(directory, line.input))?.view_of()) }
-            let .Some(part) = list_command(vars, args, directory, input, ms, functions, !line.input.is_empty()) catch {
+            let .Some(part) = list_command(vars, a, directory, input, left, functions, !line.input.is_empty()) catch {
                 std.sys.IoError { .. } => .Some(error_text(1, "$name: I/O error"))
             } else {
                 return .Some(error_text(2, "unsupported arguments for $name"))
@@ -457,16 +456,19 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             let failed = part.exit_code
             let next_codes: Vec<u8> = []
             for filter in line.filters {
+                let budget = remaining_ms(start,ms)
+                if part.timed_out || budget == 0 { part.timed_out = true; break }
                 if track_pipe { next_codes.push(part.exit_code) }
                 let stage = expanded_args(filter,vars,directory,nullglob,previous,codes)?
                 if stage.is_empty() { return .Some(error_text(2,"empty pipeline stage")) }
-                let .Some(next) = list_command(vars, stage, directory, part.stdout, ms, functions, true)? else {
+                let .Some(next) = list_command(vars, stage, directory, part.stdout, budget, functions, true)? else {
                     return .Some(error_text(2, "unsupported arguments for ${stage[0]}"))
                 }
                 if !line.silent { result.stderr.push(part.stderr) }
                 if next.exit_code != 0 { failed = next.exit_code }
                 part = move next
             }
+            if part.timed_out { result.timed_out = true; result.exit_code = 124; break }
             if track_pipe { next_codes.push(part.exit_code); codes = move next_codes }
             if pipefail { part.exit_code = failed }
             if line.redirect == "" { result.stdout.push(part.stdout) }
@@ -480,7 +482,7 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             if line.redirect != "" || name == "cp" || name == "mv" || name == "chmod" || name == "ln" || name == "touch" || name == "rm" || name == "mkdir" || name == "mktemp" {
                 Workspace.reset()
             }
-            result.exit_code = if !invert { part.exit_code } else if part.exit_code == 0 { 1 } else { 0 }
+            result.exit_code = part.exit_code
             let tested = pc < plan.len() && (plan[pc].conditional || plan[pc].on_error)
             if name == "exit" || (errexit && !tested && result.exit_code != 0) { break }
             continue

@@ -25,6 +25,10 @@ def check(home: Path) -> None:
                               encoding="utf-8", stdout=subprocess.PIPE,
                               timeout=15, check=True).stdout
 
+    def raw(*args: str, data: bytes = b"") -> bytes:
+        return subprocess.run([exe, *args], cwd=home, env=env, input=data,
+                              stdout=subprocess.PIPE, timeout=15, check=True).stdout
+
     profiles = """.cursor .codex .omp/agent .gemini/config Claude devin
         .codeium/windsurf .zcode/cli .dsh/profiles/web .grok hermes .config/opencode
         .config/muse .pi/agent .openclaw .minimax .kimi-code .copilot .codebuddy
@@ -98,6 +102,22 @@ def check(home: Path) -> None:
 
     assert cli("run", "--stdin", "cat", data="hello\n") == "hello\n"
     env["FASTSH_NATIVE_ONLY"] = "1"
+    blob = b"\x00\xff\r\nA\x80"
+    assert raw("run", "--stdin", "cat", data=blob) == blob
+    assert raw("run", "--stdin", "cat | tee blob.bin", data=blob) == blob
+    assert (home / "blob.bin").read_bytes() == blob
+    escaped = "echo -ne 'A\\x00B\\xff'"
+    assert raw("run", "--stdin", escaped) == b"A\x00B\xef\xbf\xbd"
+    assert raw("run", "--stdin", escaped + " | cat") == b"A\x00B\xff"
+    euro = b"\xe2\x82\xac\x00"
+    assert raw("run", "--stdin", "iconv -f WINDOWS-1252 -t UTF-8", data=b"\x80\x00") == euro
+    assert raw("run", "--stdin", "iconv -f UTF-8 -t WINDOWS-1252", data=euro) == b"\x80\x00"
+    assert raw("run", "--stdin", "tr A B", data=blob) == blob.replace(b"A", b"B")
+    for script in ("sleep .02s; sleep 2; touch late", "sleep 2 | tee late"):
+        timed = subprocess.run([exe, "run", "--json", "--timeout-ms", "60", script],
+                               cwd=home, env=env, capture_output=True, timeout=4)
+        assert timed.returncode == 124 and json.loads(timed.stdout)["timed_out"], timed
+        assert not (home / "late").exists()
     assert cli("run", "seq 6 | head -n -2 | tail -n +3") == "3\n4\n"
     assert cli("run", "printf '123456' | tail -c +3 | head -c -2") == "34"
     assert cli("run", "printf 'a\\nb\\nc\\nd\\n' | grep -A1 'a|c'") == "a\nb\nc\nd\n"
@@ -293,11 +313,14 @@ def check(home: Path) -> None:
                    cwd=home, check=True, stdout=subprocess.PIPE)
     commands = ["cat ok", "cat ../work2/secret", "cat link/secret", "touch link/new",
                 "echo x; cat ../work2/secret", "rg outside .",
-                "slice ok:1-2 ../work2/secret:1-2", "slice link/secret:1-2"]
+                "slice ok:1-2 ../work2/secret:1-2", "slice link/secret:1-2",
+                "rm -rf link/secret", "rm -rf ../work2", "mktemp -p link file.XXXXXX",
+                "diff ok link/secret", "test -f link/secret"]
     replies = rpc("--root", str(root), calls=[("run", dict(cmd=c)) for c in commands])
     assert output(replies[0]).startswith("allowed"), replies
     assert all(r["isError"] for r in replies[1:]), replies
-    assert not (other / "new").exists()
+    assert [p.name for p in other.iterdir()] == ["secret"]
+    assert (other / "secret").read_text() == "outside"
     (root / "@1").write_text("inside")
     ok, redirect = rpc("--root", str(root), calls=[
         ("run", dict(cmd="slice @1:1,1-2")), ("run", dict(cmd="cat < @1"))])

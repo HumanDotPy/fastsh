@@ -44,29 +44,37 @@ priv struct CatState {
     result: JobResult = JobResult {}
 }
 
-priv fn cat_chunk(data: str, opts: StreamArgs, mut state: CatState) {
-    if !opts.number && !opts.nonblank && !opts.squeeze { state.result.stdout.push(data); return }
+priv fn cat_chunk(data: [u8], opts: StreamArgs, mut state: CatState, mut out: std.bytes.Bytes) {
+    if !opts.number && !opts.nonblank && !opts.squeeze { out.push_bytes(data); return }
     let pos: u64 = 0
     while pos < data.len() {
         let start = pos
-        let end = data.find_from("\n",pos) ?? data.len()
+        let end = pos
+        while end < data.len() && data[end] != 10 { end += 1 }
         pos = if end == data.len() { end } else { end+1 }
-        let blank = end < data.len() && (start == end || (end == start+1 && data.byte(start) == 13))
+        let blank = end < data.len() && (start == end || (end == start+1 && data[start] == 13))
         if blank && state.blank && opts.squeeze { continue }
         state.blank = blank
         if (opts.nonblank && !blank) || (!opts.nonblank && opts.number) {
             let label = "${state.row}"
-            if label.len() < 6 { state.result.stdout.push("      "[label.len()..6]) }
-            state.result.stdout.push(label)
-            state.result.stdout.push("\t")
+            if label.len() < 6 { out.push_str("      "[label.len()..6]) }
+            out.push_str(label)
+            out.push_str("\t")
             state.row += 1
         }
-        state.result.stdout.push(data[start..pos])
+        out.push_bytes(data[start..pos])
     }
 }
 
 priv fn cat_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
     let .Some(opts) = stream_args(a) else { return .None }
+    let out = std.bytes.Bytes.new()
+    let r = cat_data(move opts,cwd,stdin,false,mut out)
+    if !out.is_empty() { r.stdout = std.bytes.Bytes.into_str_lossy(move out) }
+    .Some(move r)
+}
+
+priv fn cat_data(move opts: StreamArgs,cwd: str,stdin: [u8],raw: bool,mut out: std.bytes.Bytes) -> JobResult needs { Workspace,std.sys.Fs } {
     let root = Workspace.root()
     let state = CatState {}
     if opts.paths.is_empty() { opts.paths.push("-") }
@@ -74,7 +82,7 @@ priv fn cat_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
     for name in opts.paths {
         if record_null(name) { continue }
         if name == "-" {
-            if !used { cat_chunk(stdin,opts,mut state); used = true }
+            if !used { cat_chunk(stdin,opts,mut state,mut out); used = true }
             continue
         }
         if !root.is_empty() && !file_allowed(root,cwd,name) {
@@ -82,18 +90,29 @@ priv fn cat_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
             state.result.exit_code = 1
             continue
         }
-        let .Some(text) = Workspace.read(read_path(cwd,name)) else {
+        let path = read_path(cwd,name)
+        if raw {
+            let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => {
+                state.result.stderr.push("cat: $name: cannot read file\n")
+                state.result.exit_code = 1
+                continue
+            } }
+            if opts.paths.len() == 1 && !opts.number && !opts.squeeze && !opts.nonblank { out = std.bytes.Bytes.from_vec(move bytes) }
+            else { cat_chunk(bytes.view_of(),opts,mut state,mut out) }
+            continue
+        }
+        let .Some(text) = Workspace.read(path) else {
             state.result.stderr.push("cat: $name: cannot read file\n")
             state.result.exit_code = 1
             continue
         }
-        if opts.paths.len() == 1 && !opts.number && !opts.squeeze && !opts.nonblank { return .Some(ok_text(move text)) }
-        cat_chunk(text,opts,mut state)
+        if opts.paths.len() == 1 && !opts.number && !opts.squeeze && !opts.nonblank { return ok_text(move text) }
+        cat_chunk(text,opts,mut state,mut out)
     }
-    .Some(move state.result)
+    move state.result
 }
 
-priv fn tee_file(path: str, input: str, append: bool) needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
+priv fn tee_file(path: str, input: [u8], append: bool) needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path,if append { .Append } else { .Truncate })?
     defer { std.sys.Fs.close_quiet(move fd); Workspace.reset() }
     std.sys.Fs.write_all(fd,input)?
@@ -101,20 +120,30 @@ priv fn tee_file(path: str, input: str, append: bool) needs { Workspace, std.sys
 
 priv fn tee_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
     let .Some(opts) = stream_args(a) else { return .None }
-    if opts.help { return .Some(ok_text("Usage: tee [OPTIONS] [FILE...]\nCopy standard input to files and standard output.\n  -a, --append\n  -i, --ignore-interrupts\n")) }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let r = tee_data(opts,cwd,stdin,mut out,mut err)
+    if !out.is_empty() { r.stdout = std.bytes.Bytes.into_str_lossy(move out) }
+    r.stderr = std.bytes.Bytes.into_str_lossy(move err)
+    .Some(move r)
+}
+
+priv fn tee_data(opts: StreamArgs,cwd: str,stdin: [u8],mut out: std.bytes.Bytes,mut err: std.bytes.Bytes) -> JobResult needs { Workspace,std.sys.Fs } {
+    if opts.help { return ok_text("Usage: tee [OPTIONS] [FILE...]\nCopy standard input to files and standard output.\n  -a, --append\n  -i, --ignore-interrupts\n") }
     let root = Workspace.root()
-    let r = JobResult { stdout: stdin.clone() }
+    let r = JobResult {}
+    out.push_bytes(stdin)
     for name in opts.paths {
         if record_null(name) { continue }
-        if name == "/dev/stdout" { r.stdout.push(stdin); continue }
-        if name == "/dev/stderr" { r.stderr.push(stdin); continue }
+        if name == "/dev/stdout" { out.push_bytes(stdin); continue }
+        if name == "/dev/stderr" { err.push_bytes(stdin); continue }
         if name.ends_with("/") || name.ends_with("\\") {
-            r.stderr.push("tee: $name: Is a directory\n")
+            err.push_str("tee: $name: Is a directory\n")
             r.exit_code = 1
             continue
         }
         if !root.is_empty() && !file_allowed(root,cwd,name) {
-            r.stderr.push("tee: $name: denied by root fence\n")
+            err.push_str("tee: $name: denied by root fence\n")
             r.exit_code = 1
             continue
         }
@@ -123,13 +152,13 @@ priv fn tee_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
         if name.is_empty() || name.ends_with(".") || name.ends_with(" ") || name.contains("\u{0}")
             || (name.len() > 2 && name[name.floor_char_boundary(2)..name.len()].contains(":"))
             || (meta is .Some(st) && st.kind != .File) {
-            r.stderr.push("tee: $name: invalid file target\n")
+            err.push_str("tee: $name: invalid file target\n")
             r.exit_code = 1
             continue
         }
         tee_file(path,stdin,opts.append) catch {
-            std.sys.IoError { .. } => { r.stderr.push("tee: $name: write failed\n"); r.exit_code = 1 }
+            std.sys.IoError { .. } => { err.push_str("tee: $name: write failed\n"); r.exit_code = 1 }
         }
     }
-    .Some(move r)
+    r
 }
