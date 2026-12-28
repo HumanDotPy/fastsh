@@ -68,18 +68,6 @@ priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str,
     if ms == 0 { return JobResult { exit_code: 124, timed_out: true } }
     let root = Workspace.root()
     if root != "" && !file_allowed(root, cwd, ".") { return error_text(1, "fastsh: cwd outside root") }
-    // Only a complete, unredirected query can bypass the pipeline runner.
-    if root == "" && script.starts_with("git ") && parse_stages(script) is .Some(stages) &&
-        stages.len() == 1 && stages[0].input.is_empty() && !stages[0].discard_errors {
-        let a = stages[0].argv
-        let answer: Option<JobResult> = if a.len() == 3 && a[1] == "rev-parse" && a[2] == "HEAD" {
-            if git_head(env,cwd) is .Some(text) { .Some(ok_text(move text)) } else { .None }
-        } else { Workspace.git_query(env,a,cwd) }
-        if answer is .Some(hit) {
-            hit.elapsed_ms = (std.sys.Clock.now()-start)/1000000
-            return move hit
-        }
-    }
     if input.is_empty() && (script.contains(":") || script.contains("-")) {
         let verb = script.find(" ") ?? script.len()
         if (script.contains("\u{24}") && script.contains(":")) || script[0..verb].contains("-") {
@@ -92,10 +80,10 @@ priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str,
             }
         }
     }
-    let local = native_run(env, script, cwd, ms, input, has_input) catch {
+    let local = native_run(env, script, cwd, ms, input, has_input, mut external) catch {
         std.sys.IoError { .. } => .Some(error_text(1, "fastsh: file operation failed"))
     }
-    external = local.is_none() || script.starts_with("git ")
+    external = external || local.is_none()
     let result = if local is .Some(r) { r } else if root != "" || input != "" || enabled_flag(env.get("FASTSH_NATIVE_ONLY")) {
         error_text(126, "fastsh: script requires an external shell")
     } else { child(bash_command(env, script, cwd, ms)) }
@@ -170,7 +158,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { Desktop, std.sys.Random, std.sys.Net, 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, WinDirScan, Change, WinHttp, FileApi, Desktop } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinDirScan, Change, WinHttp, WinReg, FileApi, Desktop } {
         let args = std.os.args()
         let fence = std.sys.Env.var("FASTSH_ROOT") ?? ""
         if arg_at(args, 0) == "mcp" && args.len() > 1 {
@@ -184,7 +172,7 @@ pub fn main() -> u8 {
             if resolved.is_empty() || st.kind != .Dir { return 2 }
             fence = canonical_path(resolved)
         }
-        provide { CachedFiles(!enabled_flag(std.sys.Env.var("FASTSH_NO_CACHE")), move fence, std.sys.Env.var("FASTSH_SSRF_ALLOW_CIDRS") ?? "") } {
+        provide { CachedFiles(!enabled_flag(std.sys.Env.var("FASTSH_NO_CACHE")), move fence, std.sys.Env.var("FASTSH_SSRF_ALLOW_CIDRS") ?? "", web_disk_dir(), web_proxy_config()) } {
             cli(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("fastsh: I/O error"); 1 } }
         }
     }

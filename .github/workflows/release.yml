@@ -102,6 +102,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-native-dispatch.py $exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-web-cache.py $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-blood.py $exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-blood-ui.py $exe

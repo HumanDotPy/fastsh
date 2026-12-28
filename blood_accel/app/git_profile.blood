@@ -103,7 +103,7 @@ priv fn git_profile_key_blocks(section: str, has_sub: bool, key: str, v: str, na
         (section == "color" && (key == "diff" || key == "ui"))))
     let status = ds || paths || excludes || section == "status" ||
         (plain && section == "color" && (key == "status" || key == "ui"))
-    let log = short || section == "log" || (plain && ((section == "i18n" && key == "logoutputencoding") ||
+    let log = short || section == "log" || section == "notes" || (plain && ((section == "i18n" && key == "logoutputencoding") ||
         (section == "format" && key == "pretty") || (section == "color" && key == "ui")))
     if v == "LS-FILES" { return paths }
     if v == "STATUS" { return status }

@@ -12,17 +12,96 @@ priv fn git_native_dir_exists(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .Dir
 }
 
+priv fn git_native_pack_objects(size: u64) -> Option<u64> {
+    let v2: Option<u64> = .None
+    let v1: Option<u64> = .None
+    if size >= 1072u64 {
+        let body: u64 = size - 1072u64
+        if body % 28u64 == 0u64 { v2 = .Some(body / 28u64) }
+    }
+    if size >= 1064u64 {
+        let body: u64 = size - 1064u64
+        if body % 24u64 == 0u64 { v1 = .Some(body / 24u64) }
+    }
+    if v2.is_none() { return v1 }
+    if v1.is_none() { return v2 }
+    .None
+}
+
 priv fn git_native_auto_abbrev(cwd: str) -> Option<u32> needs { std.sys.Fs } {
-    let git_dir = full_path(cwd, ".git")
-    if !git_native_dir_exists(git_dir) { return .None }
-    if git_native_path_exists(full_path(git_dir, "objects/info/alternates")) { return .None }
-    let pack_dir = full_path(git_dir, "objects/pack")
+    let opened: Option<git.Repo> = try git.open(cwd)
+    let .Some(repo) = opened else { return .None }
+    let objects_dir: str = full_path(repo.common_dir, "objects")
+    if git_native_path_exists(full_path(objects_dir, "info/alternates")) { return .None }
+    if repo.git_dir != repo.common_dir {
+        if git_native_path_exists(full_path(repo.git_dir, "objects/info/alternates")) { return .None }
+    }
+    let pack_dir: str = full_path(objects_dir, "pack")
+    let count: u64 = 0u64
     if git_native_dir_exists(pack_dir) {
+        if git_native_path_exists(full_path(pack_dir, "multi-pack-index")) { return .None }
         let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(pack_dir)
         let .Some(items) = entries else { return .None }
-        if !items.is_empty() { return .None }
+        for entry in items {
+            let name: str = entry.name
+            if !name.ends_with(".idx") { continue }
+            let pack_name: str = name.replace(".idx", ".pack")
+            let pack_info: Option<std.sys.Stat> = try std.sys.Fs.stat(full_path(pack_dir, pack_name))
+            if pack_info.is_none() { continue }
+            let .Some(pack_st) = pack_info else { continue }
+            if pack_st.len >= 2147483648u64 { return .None }
+            let idx_info: Option<std.sys.Stat> = try std.sys.Fs.stat(full_path(pack_dir, name))
+            let .Some(idx_st) = idx_info else { return .None }
+            let n_opt: Option<u64> = git_native_pack_objects(idx_st.len)
+            let .Some(n) = n_opt else { return .None }
+            count = count + n
+        }
     }
-    .Some(7u32)
+    let bits: u32 = 0u32
+    let c: u64 = count
+    while c > 0u64 {
+        bits = bits + 1u32
+        c = c / 2u64
+    }
+    let len: u32 = 7u32
+    if bits > 0u32 {
+        let est: u32 = (bits + 1u32) / 2u32
+        if est > len { len = est }
+    }
+    .Some(len)
+}
+
+priv fn git_native_parse_u32_range(s: str, lo: u64, hi: u64) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let first = s.byte(0)
+    if first < 49 || first > 57 { return .None }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        i = i + 1u64
+    }
+    let parsed_opt: Option<u64> = try std.num.parse_u64(s)
+    let .Some(n) = parsed_opt else { return .None }
+    if n < lo || n > hi { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn git_native_limit_value(s: str) -> Option<u32> {
+    git_native_parse_u32_range(s, 1u64, 256u64)
+}
+
+priv fn git_native_limit_flag(tok: str) -> Option<u32> {
+    if tok.starts_with("-n") && tok.len() > 2u64 {
+        return git_native_limit_value(tok[2..tok.len()])
+    }
+    if tok.starts_with("--max-count=") && tok.len() > 12u64 {
+        return git_native_limit_value(tok[12..tok.len()])
+    }
+    if tok.starts_with("-") && tok.len() > 1u64 {
+        return git_native_limit_value(tok[1..tok.len()])
+    }
+    .None
 }
 
 priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.Fs,WinDirScan } {
@@ -103,16 +182,16 @@ priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResu
     }
     if sub == "rev-parse" {
         if a.len() != 4 || a[3] != "HEAD" { return .None }
+        let short_tok = a[2]
         let short_len: u32 = 0u32
-        if a[2] == "--short" {
+        if short_tok == "--short" {
             let abbrev_opt = git_native_auto_abbrev(cwd)
             let .Some(abbrev) = abbrev_opt else { return .None }
             short_len = abbrev
-        } else if a[2].starts_with("--short=") {
-            for n in 4u64..41u64 {
-                if a[2] == "--short=$n" { short_len = n.to_u32() }
-            }
-            if short_len == 0u32 { return .None }
+        } else if short_tok.starts_with("--short=") {
+            let len_opt: Option<u32> = git_native_parse_u32_range(short_tok[8..short_tok.len()], 4u64, 40u64)
+            let .Some(n) = len_opt else { return .None }
+            short_len = n
         } else {
             return .None
         }
@@ -123,25 +202,57 @@ priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResu
         return .Some(JobResult { stdout: move text })
     }
     if sub == "log" {
-        if a.len() != 4 && a.len() != 5 { return .None }
-        if a.len() == 5 && a[4] != "HEAD" { return .None }
         let oneline = false
-        let one = false
-        for i in 2u64..4u64 {
+        let formatted = false
+        let first_parent = false
+        let have_rev = false
+        let got_limit = false
+        let limit: u32 = 0u32
+        let i: u64 = 2u64
+        while i < a.len() {
+            if have_rev { return .None }
             let tok = a[i]
-            if tok == "--oneline" {
+            if tok == "HEAD" {
+                have_rev = true
+                i = i + 1u64
+            } else if tok == "--oneline" {
+                if oneline { return .None }
                 oneline = true
-            } else if tok == "-1" {
-                one = true
+                i = i + 1u64
+            } else if tok == "--format=%h %s" {
+                if formatted { return .None }
+                formatted = true
+                i = i + 1u64
+            } else if tok == "--first-parent" {
+                if first_parent { return .None }
+                first_parent = true
+                i = i + 1u64
+            } else if tok == "-n" {
+                if got_limit || i + 1u64 >= a.len() { return .None }
+                let val_opt: Option<u32> = git_native_limit_value(a[i + 1u64])
+                let .Some(lim_val) = val_opt else { return .None }
+                limit = lim_val
+                got_limit = true
+                i = i + 2u64
             } else {
-                return .None
+                if got_limit { return .None }
+                let lim_opt: Option<u32> = git_native_limit_flag(tok)
+                if lim_opt.is_none() { return .None }
+                let .Some(flag_val) = lim_opt else { return .None }
+                limit = flag_val
+                got_limit = true
+                i = i + 1u64
             }
         }
-        if !oneline || !one { return .None }
+        if !oneline && !formatted { return .None }
+        if !got_limit && !oneline { return .None }
+        let flags: u32 = 0u32
+        if first_parent { flags = LOG_FLAG_FIRST_PARENT }
         let abbrev_opt = git_native_auto_abbrev(cwd)
         let .Some(abbrev) = abbrev_opt else { return .None }
-        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
-        let res: Option<bool> = try run_log_oneline(cwd, "HEAD", 1u32, abbrev, 0u32, mut buf)
+        let cap: u64 = if limit == 0u32 { 65536u64 } else { 4096u64 }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+        let res: Option<bool> = try run_log_oneline(cwd, "HEAD", limit, abbrev, flags, mut buf)
         if !(res ?? false) { return .None }
         let text = std.text.from_utf8_lossy(buf.view_of())
         return .Some(JobResult { stdout: move text })

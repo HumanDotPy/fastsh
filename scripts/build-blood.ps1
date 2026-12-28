@@ -25,7 +25,7 @@ try {
     }
     # The 0.0.25 IR bootstrap omits package-specific Windows import libraries.
     $bootstrap = $bootstrap.Replace('-fms-runtime-lib=dll', '-fms-runtime-lib=static').
-        Replace('-Wl,/NODEFAULTLIB:libcmt', '-Wl,/NODEFAULTLIB:msvcrt,/DEFAULTLIB:winhttp.lib,/DEFAULTLIB:shell32.lib').
+        Replace('-Wl,/NODEFAULTLIB:libcmt', '-Wl,/NODEFAULTLIB:msvcrt,/DEFAULTLIB:advapi32.lib,/DEFAULTLIB:winhttp.lib,/DEFAULTLIB:shell32.lib').
         Replace('-lmsvcrt', '-llibcmt').Replace('-lucrt', '-llibucrt').Replace('-lvcruntime', '-llibvcruntime')
     Set-Content -LiteralPath bootstrap-static.ps1 -Value $bootstrap -Encoding utf8NoBOM
     $manifest = (Get-Content -LiteralPath MANIFEST.txt -Raw).Replace('-fms-runtime-lib=dll','-fms-runtime-lib=static')

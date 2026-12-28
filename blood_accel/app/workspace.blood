@@ -60,6 +60,21 @@ priv struct WebPage {
     strict: bool
     text: str
     loaded: u64
+    etag: str = ""
+    recheck: bool = false
+    ttl: u64 = 3600
+}
+
+priv fn cidr_exception(address: str, strict: bool, cidrs: str) -> bool {
+    if cidrs == "" || address == "" { return false }
+    if address.contains(":") {
+        let ip: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse(address)
+        let .Some(v6) = ip else { return false }
+        return !permit_ipv6(v6, strict) && permitted_exception(v6.text(), cidrs)
+    }
+    let ip: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(address)
+    let .Some(v4) = ip else { return false }
+    !permit_ipv4(v4, strict) && permitted_exception(v4.text(), cidrs)
 }
 
 priv shareable service Workspace {
@@ -91,6 +106,28 @@ priv fn drop_pages(move pages: std.sync.Mutex<Vec<WebPage>>) {
     let _ = std.sync.Mutex.into_inner(move pages)
 }
 
+priv fn remember_page(mut store: Vec<WebPage>, move page: WebPage) {
+    let index = store.len()
+    for k in 0..store.len() {
+        if store[k].url == page.url && store[k].strict == page.strict { index = k; break }
+    }
+    if index < store.len() { let _ = store.swap_remove(index) ?? WebPage { url: "", text: "", strict: true, loaded: 0 } }
+    if store.len() == 16 {
+        let oldest: u64 = 0
+        for k in 1..store.len() { if store[k].loaded < store[oldest].loaded { oldest = k } }
+        let _ = store.swap_remove(oldest) ?? WebPage { url: "", text: "", strict: true, loaded: 0 }
+    }
+    store.push(page)
+}
+
+priv fn forget_memory(mut store: Vec<WebPage>, url: str, strict: bool) {
+    let index = store.len()
+    for k in 0..store.len() {
+        if store[k].url == url && store[k].strict == strict { index = k; break }
+    }
+    if index < store.len() { let _ = store.swap_remove(index) ?? WebPage { url: "", text: "", strict: true, loaded: 0 } }
+}
+
 priv fn drop_store(move files: std.sync.Mutex<FileStore>) needs { Change } {
     let store = std.sync.Mutex.into_inner(move files)
     while !store.trees.is_empty() { discard_tree(mut store.trees, 0) }
@@ -100,7 +137,7 @@ priv fn drop_ledger(move ledger: std.sync.Mutex<Ledger>) {
     let _ = std.sync.Mutex.into_inner(move ledger)
 }
 
-priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Workspace needs { std.sys.Fs, Change, std.sys.Clock, std.sys.Dns, WinHttp, FileApi, WinDirScan } {
+priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str, move web_dir: str, move proxy_config: WebProxy): Workspace needs { std.sys.Fs, Change, std.sys.Clock, std.sys.Dns, WinHttp, FileApi, WinDirScan } {
     let files: std.sync.Mutex<FileStore> = std.sync.Mutex.new(FileStore {})
     let ledger: std.sync.Mutex<Ledger> = std.sync.Mutex.new(Ledger {})
     let pages: std.sync.Mutex<Vec<WebPage>> = std.sync.Mutex.new([])
@@ -110,46 +147,92 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Wo
 
     fn web(req: WebRequest) -> JobResult {
         let cacheable = enabled && !req.release && req.output == "" && req.body == "" && req.headers == ""
-        let now = std.sys.Clock.now()
+        let now = (std.sys.Clock.wall().ns/1000000000).to_u64()
+        let stale_text = ""
+        let stale_etag = ""
+        let stale_recheck = false
+        let stale_ttl: u64 = 3600
         if cacheable && !req.fresh {
-            let hit: Option<str> = pages.with { mut store =>
-                let found: Option<str> = .None
+            let found: Option<WebPage> = pages.with { mut store =>
+                let hit: Option<WebPage> = .None
                 for page in store {
-                    if page.url == req.url && page.strict == req.strict && now >= page.loaded && now-page.loaded < 3600000000000 {
-                        found = .Some(page.text.clone())
+                    if page.url == req.url && page.strict == req.strict {
+                        hit = .Some(WebPage { url: page.url.clone(), strict: page.strict, text: page.text.clone(), loaded: page.loaded, etag: page.etag.clone(), recheck: page.recheck, ttl: page.ttl })
                         break
                     }
                 }
-                found
+                hit
             }
-            if hit is .Some(data) { return ok_text(move data) }
+            let cached: Option<WebPage> = .None
+            cached = found
+            if cached.is_none() && web_dir != "" {
+                cached = disk_page(web_dir, req.url, req.strict)
+                if cached is .Some(page) {
+                    pages.with { mut store => remember_page(mut store, WebPage { url: page.url.clone(), strict: page.strict, text: page.text.clone(), loaded: page.loaded, etag: page.etag.clone(), recheck: page.recheck, ttl: page.ttl }) }
+                }
+            }
+            if cached is .Some(page) {
+                if !page.recheck && now >= page.loaded && now-page.loaded < page.ttl { return ok_text(page.text.clone()) }
+                stale_text = page.text.clone()
+                stale_etag = page.etag.clone()
+                stale_recheck = page.recheck
+                stale_ttl = page.ttl
+            }
         }
         let url = req.url.clone()
         let strict = req.strict
         let allowed = if req.release { "" } else { cidrs.clone() }
+        let validator = stale_etag.clone()
+        let exception = false
+        let no_store_redirect = false
         for attempt in 0..6 {
             let .Some(addr) = web_address(url) else { return error_text(1, "fetch: invalid or blocked URL") }
             if req.release && !release_host(addr) { return error_text(1, "update: blocked release URL") }
-            let .Some(ip) = pin_address(addr.host, strict, allowed) else { return error_text(1, "fetch: blocked address or DNS failure") }
-            let result = web_send(req, addr, ip)
+            let .Some(proxy) = web_route(proxy_config, addr, strict, allowed) else { return error_text(1, "fetch: blocked address or DNS failure") }
+            let ip = ""
+            if proxy == "" {
+                let .Some(pinned) = pin_address(addr.host, strict, allowed) else { return error_text(1, "fetch: blocked address or DNS failure") }
+                ip = pinned
+                if cidr_exception(ip, strict, allowed) { exception = true }
+            } else if cidr_exception(addr.host, strict, allowed) { exception = true }
+            let meta = WebMeta {}
+            let result = web_send(req, addr, ip, proxy, validator, mut meta)
+            validator = ""
+            if cacheable && meta.no_store {
+                pages.with { mut store => forget_memory(mut store, req.url, req.strict) }
+                if web_dir != "" { forget_page(web_dir, req.url, req.strict) }
+            }
             if result.exit_code != 3 {
-                if result.exit_code == 0 && cacheable && result.stdout.len() <= 1048576 {
-                    pages.with { mut store =>
-                        let index = store.len()
-                        for k in 0..store.len() {
-                            if store[k].url == req.url && store[k].strict == req.strict { index = k; break }
-                        }
-                        if index < store.len() { let _ = store.swap_remove(index) ?? WebPage { url: "", text: "", strict: true, loaded: 0 } }
-                        if store.len() == 16 {
-                            let oldest: u64 = 0
-                            for k in 1..store.len() { if store[k].loaded < store[oldest].loaded { oldest = k } }
-                            let _ = store.swap_remove(oldest) ?? WebPage { url: "", text: "", strict: true, loaded: 0 }
-                        }
-                        store.push(WebPage { url: req.url.clone(), strict: req.strict, loaded: now, text: result.stdout.clone() })
+                if result.exit_code == 4 {
+                    if attempt == 0 && stale_etag != "" {
+                        meta.etag = if meta.etag != "" { meta.etag.clone() } else { stale_etag.clone() }
+                        meta.recheck = meta.recheck || stale_recheck
+                        meta.ttl = std.num.min(meta.ttl, stale_ttl)
+                        result = ok_text(move stale_text)
+                    } else {
+                        return error_text(1, "fetch: unexpected HTTP 304")
                     }
+                }
+                if result.exit_code == 0 {
+                    if cacheable && !meta.no_store && !no_store_redirect {
+                        if result.stdout.len() <= 1048576 {
+                            let etag = if attempt == 0 { meta.etag.clone() } else { "" }
+                            let page = WebPage { url: req.url.clone(), strict: req.strict, text: result.stdout.clone(), loaded: now, etag: etag, recheck: meta.recheck, ttl: meta.ttl }
+                            if web_dir != "" {
+                                if exception { forget_page(web_dir, req.url, req.strict) }
+                                else { save_page(web_dir, page) }
+                            }
+                            pages.with { mut store => remember_page(mut store, move page) }
+                        } else {
+                            pages.with { mut store => forget_memory(mut store, req.url, req.strict) }
+                            if web_dir != "" { forget_page(web_dir, req.url, req.strict) }
+                        }
+                    }
+                    return move result
                 }
                 return move result
             }
+            if meta.no_store { no_store_redirect = true }
             if req.headers != "" || req.body != "" || result.stdout == "" || result.stdout.starts_with("//") {
                 return error_text(1, "fetch: redirect refused")
             }

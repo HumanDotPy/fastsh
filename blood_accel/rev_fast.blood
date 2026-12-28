@@ -31,6 +31,8 @@ pub fn run_rev_parse(
 
 /// Pure Blood in-process `git log -n <limit> --oneline [--first-parent] [<rev>]`.
 /// Uses `short_len` (caller supplies Git's authoritative `repo_abbrev_len`, >= 4).
+/// `limit == 0` is the unbounded-small-history sentinel: walks up to 256 entries and
+/// returns false if the result reaches 256 so callers never receive truncated output.
 pub fn run_log_oneline(
     cwd: str,
     rev: str,
@@ -39,7 +41,9 @@ pub fn run_log_oneline(
     flags: u32,
     mut out: std.bytes.Bytes,
 ) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    if limit == 0u32 || limit > 256u32 || short_len < 4u32 { return false }
+    if limit > 256u32 || short_len < 4u32 { return false }
+    let unbounded: bool = limit == 0u32
+    let walk_limit: u32 = if unbounded { 256u32 } else { limit }
     let repo: git.Repo = git.open(cwd)?
     let store: git.object.Store = git.object.Store.open(repo)?
     let start_rev: str = if rev.len() > 0u64 { rev } else { "HEAD" }
@@ -48,11 +52,12 @@ pub fn run_log_oneline(
     let w: git.rev.Walk = git.rev.Walk.new(git.rev.WalkOptions {
         order: git.rev.SortOrder.CommitDate,
         first_parent: first_parent,
-        max_count: limit.to_u64(),
+        max_count: walk_limit.to_u64(),
         max_visited: 4096u64,
     })
     w.push(tip_oid)
     let entries: Vec<git.rev.Entry> = w.walk(mut store)?
+    if unbounded && entries.len() >= 256u64 { return false }
     let slen: u64 = short_len.to_u64()
     for e in entries {
         let prefix: str = e.oid.short_hex(slen)

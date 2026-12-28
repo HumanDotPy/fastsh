@@ -1,0 +1,262 @@
+namespace fastsh_blood
+
+// One atomic bounded web-cache file per SHA-256 key (URL plus strict flag).
+// Metadata never contains a plaintext URL.
+
+priv struct GcEntry {
+    key: str
+    path: str
+    bytes: u64
+    modified: u64
+    dead: bool
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("\\") || dir.ends_with("/") { return "${dir}${name}" }
+    "${dir}\\${name}"
+}
+
+priv fn strip_trailing(value: str) -> str {
+    let end = value.len()
+    while end > 1 {
+        let c = value.byte(end-1)
+        if c != 92 && c != 47 { break }
+        end -= 1
+    }
+    value[0..end].clone()
+}
+
+priv fn absolute_path(value: str) -> bool {
+    if value.starts_with("\\\\") || value.starts_with("//") { return true }
+    if value.len() < 3 { return false }
+    let a = value.byte(0)
+    let b = value.byte(1)
+    let c = value.byte(2)
+    if !((a >= 65 && a <= 90) || (a >= 97 && a <= 122)) { return false }
+    b == 58 && (c == 92 || c == 47)
+}
+
+priv fn web_disk_dir() -> str needs { std.sys.Env } {
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let trimmed = local.trim()
+    if !trimmed.is_empty() && absolute_path(trimmed) {
+        let root = strip_trailing(trimmed)
+        let a = join_path(root, "fastsh")
+        let b = join_path(a, "cache")
+        let c = join_path(b, "web")
+        return join_path(c, "blood-v1")
+    }
+    let temp = std.sys.Env.var("TEMP") ?? ""
+    let tmp = temp.trim()
+    if !tmp.is_empty() && absolute_path(tmp) {
+        let root = strip_trailing(tmp)
+        let a = join_path(root, "fastsh-web-cache")
+        return join_path(a, "blood-v1")
+    }
+    ""
+}
+
+priv fn sha_hex(text: str) -> str {
+    let digest: str = ""
+    std.enc.push_hex(mut digest, std.crypto.sha256(text), 32)
+    digest
+}
+
+priv fn is_hex64(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64 {
+        let c = value.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+priv fn page_key(url: str, strict: bool) -> str {
+    let material = if strict { "strict:1\n${url}" } else { "strict:0\n${url}" }
+    sha_hex(material)
+}
+
+priv fn page_path(dir: str, key: str) -> str {
+    join_path(dir, "${key}.web")
+}
+
+priv fn key_from_name(name: str) -> str {
+    if name.len() != 68 || !name.ends_with(".web") { return "" }
+    for i in 0..64 {
+        let c = name.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return "" }
+    }
+    name[0..64].clone()
+}
+
+priv fn safe_etag(value: str) -> str {
+    if value.len() > 1024 || value.contains("\n") || value.contains("\r") { return "" }
+    value.clone()
+}
+
+priv fn cache_part(line: str, prefix: str) -> Option<str> {
+    if !line.starts_with(prefix) { return .None }
+    let start = prefix.len()
+    .Some(line[start..line.len()].clone())
+}
+
+priv fn parse_cache(content: str, url: str, expected_key: str, strict: bool) -> Option<WebPage> {
+    if content.len() > 1052672 { return .None }
+    let split = content.find("\n\n") ?? content.len()
+    if split == content.len() || split + 2 > content.len() { return .None }
+    let header = content[0..split].clone()
+    let lines = header.split("\n")
+    if lines.len() != 9 || lines[0] != "FSHWEBCACHE1" { return .None }
+    let key_opt = cache_part(lines[1], "key=")
+    let .Some(key) = key_opt else { return .None }
+    if !is_hex64(key) || key != expected_key { return .None }
+    let strict_opt = cache_part(lines[2], "strict=")
+    let .Some(strict_raw) = strict_opt else { return .None }
+    let strict_value = false
+    if strict_raw == "1" { strict_value = true }
+    else if strict_raw != "0" { return .None }
+    if strict_value != strict { return .None }
+    let loaded_opt = cache_part(lines[3], "loaded=")
+    let .Some(loaded_raw) = loaded_opt else { return .None }
+    let parsed_loaded: Option<u64> = try std.num.parse_u64(loaded_raw)
+    let .Some(loaded) = parsed_loaded else { return .None }
+    let ttl_opt = cache_part(lines[4], "ttl=")
+    let .Some(ttl_raw) = ttl_opt else { return .None }
+    let parsed_ttl: Option<u64> = try std.num.parse_u64(ttl_raw)
+    let .Some(ttl) = parsed_ttl else { return .None }
+    if ttl > 3600 { return .None }
+    let recheck_opt = cache_part(lines[5], "recheck=")
+    let .Some(recheck_raw) = recheck_opt else { return .None }
+    let recheck = false
+    if recheck_raw == "1" { recheck = true }
+    else if recheck_raw != "0" { return .None }
+    let len_opt = cache_part(lines[6], "len=")
+    let .Some(len_raw) = len_opt else { return .None }
+    let parsed_len: Option<u64> = try std.num.parse_u64(len_raw)
+    let .Some(len) = parsed_len else { return .None }
+    let sum_opt = cache_part(lines[7], "sum=")
+    let .Some(sum) = sum_opt else { return .None }
+    if !is_hex64(sum) { return .None }
+    let etag_opt = cache_part(lines[8], "etag=")
+    let .Some(etag) = etag_opt else { return .None }
+    if etag.len() > 1024 || etag.contains("\r") { return .None }
+    let start = split + 2
+    if content.len() - start > 1048576 || content.len() - start != len { return .None }
+    if sum != sha_hex(content[start..content.len()]) { return .None }
+    .Some(WebPage { url: url.clone(), strict: strict, text: content[start..content.len()].clone(), loaded: loaded, etag: move etag, recheck: recheck, ttl: ttl })
+}
+
+priv fn disk_page(dir: str, url: str, strict: bool) -> Option<WebPage> needs { std.sys.Fs } {
+    if dir == "" || url == "" { return .None }
+    let key = page_key(url, strict)
+    let path = page_path(dir, key)
+    let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(st) = info else { return .None }
+    if st.kind != .File || st.len > 1052672 { return .None }
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(content) = raw else { return .None }
+    parse_cache(content, url, key, strict)
+}
+
+priv fn save_page(dir: str, page: WebPage) needs { std.sys.Fs, std.sys.Clock } {
+    if dir == "" || page.url == "" || page.text.len() > 1048576 || page.ttl > 3600 { return }
+    let key = page_key(page.url, page.strict)
+    let sum = sha_hex(page.text)
+    let etag = safe_etag(page.etag)
+    let now = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    let strict_text = if page.strict { "1" } else { "0" }
+    let recheck_text = if page.recheck { "1" } else { "0" }
+    let header = "FSHWEBCACHE1\nkey=$key\nstrict=$strict_text\nloaded=${page.loaded}\nttl=${page.ttl}\nrecheck=$recheck_text\nlen=${page.text.len()}\nsum=$sum\netag=$etag\n\n"
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(header)
+    payload.push_bytes(page.text)
+    if payload.len() > 1052672 { return }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { return } }
+    let path = page_path(dir, key)
+    std.sys.Fs.write_atomic(path, payload.view_of()) catch { std.sys.IoError { .. } => { return } }
+    gc_maybe(dir, now, key)
+}
+
+priv fn forget_page(dir: str, url: str, strict: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if dir == "" || url == "" { return }
+    let key = page_key(url, strict)
+    let path = page_path(dir, key)
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { return } }
+    let now = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    gc_maybe(dir, now, "")
+}
+
+priv fn gc_maybe(dir: str, now: u64, keep: str) needs { std.sys.Fs } {
+    if dir == "" { return }
+    let stamp_path = join_path(dir, ".gc-stamp")
+    let stamp_raw: Option<str> = try std.sys.Fs.read_text(stamp_path)
+    let last: u64 = 0
+    if stamp_raw is .Some(text) {
+        let parsed_stamp: Option<u64> = try std.num.parse_u64(text.trim())
+        last = parsed_stamp ?? 0
+    }
+    if last != 0 && last <= now && now - last < 300 { return }
+    let stamp_text = "$now"
+    let stamp_payload = std.bytes.Bytes.new()
+    stamp_payload.push_bytes(stamp_text)
+    std.sys.Fs.write_atomic(stamp_path, stamp_payload.view_of()) catch { std.sys.IoError { .. } => { return } }
+    gc_scan(dir, now, keep)
+}
+
+priv fn key_less(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return x < y }
+    }
+    a.len() < b.len()
+}
+
+priv fn gc_scan(dir: str, now: u64, keep: str) needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(names) = listed else { return }
+    let entries: Vec<GcEntry> = []
+    let total: u64 = 0
+    let count: u64 = 0
+    for item in names {
+        if count >= 4096 { break }
+        count += 1
+        let name = item.name
+        let key = key_from_name(name)
+        if key == "" { continue }
+        let path = join_path(dir, name)
+        let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        let .Some(st) = info else { continue }
+        if st.kind != .File { continue }
+        let modified = (st.modified.ns / 1000000000).to_u64()
+        entries.push(GcEntry { key: move key, path: move path, bytes: st.len, modified: modified, dead: false })
+        total += st.len
+    }
+    for i in 0..entries.len() {
+        let age: u64 = if now >= entries[i].modified { now - entries[i].modified } else { 0 }
+        if !entries[i].dead && entries[i].key != keep && age > 86400 {
+            entries[i].dead = true
+            if total >= entries[i].bytes { total -= entries[i].bytes }
+            else { total = 0 }
+            std.sys.Fs.remove(entries[i].path) catch { std.sys.IoError { .. } => { continue } }
+        }
+    }
+    while total > 67108864 {
+        let victim: u64 = entries.len()
+        let oldest: u64 = 0
+        for i in 0..entries.len() {
+            if entries[i].dead || entries[i].key == keep { continue }
+            if victim == entries.len() || entries[i].modified < entries[oldest].modified
+                || (entries[i].modified == entries[oldest].modified && key_less(entries[i].key, entries[oldest].key)) {
+                victim = i
+                oldest = i
+            }
+        }
+        if victim == entries.len() { break }
+        entries[victim].dead = true
+        if total >= entries[victim].bytes { total -= entries[victim].bytes }
+        else { total = 0 }
+        std.sys.Fs.remove(entries[victim].path) catch { std.sys.IoError { .. } => { continue } }
+    }
+}

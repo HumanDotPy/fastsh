@@ -113,10 +113,18 @@ def test_native_git(exe: Path, root: Path) -> None:
         ("a.txt", b"alpha\n"),
         ("dir/b.txt", b"beta\n"),
         ("removed.txt", b"removed\n"),
+        ("lf.txt", b"one\ntwo\nthree\n"),
+        ("crlf.txt", b"one\r\ntwo\r\nthree\r\n"),
     ):
         (repo / name).write_bytes(data)
-    git_run("add", "--", "a.txt", "dir/b.txt", "removed.txt")
+    git_run("add", "--", "a.txt", "dir/b.txt", "removed.txt", "lf.txt", "crlf.txt")
     git_run("commit", "-q", "-m", "initial fixture")
+    for day, name in enumerate(("second.txt", "third.txt", "fourth.txt"), 3):
+        (repo / name).write_bytes(f"{name}\n".encode())
+        git_run("add", "--", name)
+        stamp = f"2020-01-{day:02d}T03:04:05Z"
+        env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = stamp
+        git_run("commit", "-q", "-m", f"add {name}")
     (repo / "a.txt").write_bytes(b"alpha staged\n")
     git_run("add", "--", "a.txt")
     (repo / "dir/b.txt").write_bytes(b"beta changed\n")
@@ -124,6 +132,8 @@ def test_native_git(exe: Path, root: Path) -> None:
     git_run("add", "--", "added.txt")
     (repo / "removed.txt").unlink()
     (repo / "notes.txt").write_bytes(b"untracked\n")
+    (repo / "lf.txt").write_bytes(b"one\ntwo changed\nthree\nfour\n")
+    (repo / "crlf.txt").write_bytes(b"one\r\ntwo changed\r\nthree\r\nfour\r\n")
     native = _native_env(root)
     cases = (
         ("git ls-files", ("ls-files",)),
@@ -132,37 +142,130 @@ def test_native_git(exe: Path, root: Path) -> None:
         ("git diff --name-only", ("diff", "--name-only")),
         ("git diff --cached --name-status", ("diff", "--cached", "--name-status")),
         ("git rev-parse --short HEAD", ("rev-parse", "--short", "HEAD")),
+        ("git log --oneline", ("log", "--oneline")),
         ("git log -1 --oneline", ("log", "-1", "--oneline")),
+        ("git log --oneline -3", ("log", "--oneline", "-3")),
+        ("git log --oneline -n 2", ("log", "--oneline", "-n", "2")),
+        ("git log --oneline -n2", ("log", "--oneline", "-n2")),
+        (
+            "git log --oneline --max-count=2 --first-parent HEAD",
+            ("log", "--oneline", "--max-count=2", "--first-parent", "HEAD"),
+        ),
     )
     for command, args in cases:
         want = _ok(_run([git, *args], repo, env), f"git {args}")
         got = _fastsh(exe, command, repo, native)
         if not want or got != want:
             raise AssertionError(f"{command}: real={want!r} fastsh={got!r}")
+    head = git_run("rev-parse", "--short", "HEAD")
+    log2 = git_run("log", "--oneline", "-n", "2")
+    files = git_run("ls-files")
+    names = git_run("diff", "--name-only")
+    shell_cases = (
+        ("git rev-parse --short HEAD ; git log --oneline -n 2", head + log2),
+        (
+            "git rev-parse --verify refs/heads/missing ; git rev-parse --short HEAD",
+            head,
+        ),
+        ("git rev-parse --short HEAD && git ls-files", head + files),
+        (
+            "git rev-parse --short HEAD || git rev-parse --verify refs/heads/missing",
+            head,
+        ),
+        (
+            "git rev-parse --verify refs/heads/missing || git rev-parse --short HEAD",
+            head,
+        ),
+        (
+            "git rev-parse --short HEAD\ngit log --oneline -n 2\ngit diff --name-only",
+            head + log2 + names,
+        ),
+        (
+            "git rev-parse --short HEAD\r\ngit log --oneline -n 2\r\ngit diff --name-only",
+            head + log2 + names,
+        ),
+        ("git ls-files | wc -l", f"{len(files.splitlines())}\n"),
+        (
+            "git log --oneline | wc -l",
+            f"{len(git_run('log', '--oneline').splitlines())}\n",
+        ),
+        (
+            "git status --porcelain | wc -l",
+            f"{len(git_run('status', '--porcelain').splitlines())}\n",
+        ),
+    )
+    for command, want in shell_cases:
+        got = _fastsh(exe, command, repo, native)
+        if got != want:
+            raise AssertionError(f"{command}: real={want!r} fastsh={got!r}")
+    short_circuit = _fastsh_proc(
+        exe,
+        "git rev-parse --verify refs/heads/missing && git rev-parse --short HEAD",
+        repo,
+        native,
+    )
+    if short_circuit.returncode == 0 or short_circuit.stdout:
+        raise AssertionError("&& did not short-circuit")
+    fallback = _env(root)
+    fallback.update(
+        GIT_CONFIG_GLOBAL=str(cfg), GIT_CONFIG_SYSTEM=str(cfg),
+        GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_PAGER="cat",
+        PAGER="cat", FASTSH_NO_METRICS="1",
+    )
+    if shutil.which("git", path=fallback["PATH"]) is None:
+        raise AssertionError("fallback PATH does not contain git")
+    git_run("config", "--local", "core.abbrev", "12")
+    for command, args in (
+        ("git rev-parse --short HEAD", ("rev-parse", "--short", "HEAD")),
+        ("git log -1 --oneline", ("log", "-1", "--oneline")),
+    ):
+        declined = _fastsh_proc(exe, command, repo, native)
+        if declined.returncode == 0:
+            raise AssertionError(f"native did not decline config mutation: {command}")
+        want = git_run(*args)
+        got = _fastsh(exe, command, repo, fallback)
+        if got != want or len(want.split()[0]) != 12:
+            raise AssertionError(f"fallback mismatch after config mutation: {command}")
+    git_run("config", "--local", "--unset", "core.abbrev")
+    expected_head = git_run("rev-parse", "--short", "HEAD")
+    restored = _fastsh(exe, "git rev-parse --short HEAD", repo, native)
+    if restored != expected_head:
+        raise AssertionError("head mismatch after config reset")
     version = _fastsh_proc(exe, "git --version", repo, native)
     if version.returncode == 0:
         raise AssertionError("git --version succeeded without git.exe on PATH")
-    override = {
-        **native,
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "core.abbrev",
-        "GIT_CONFIG_VALUE_0": "12",
-    }
     negatives = (
-        ("git -c core.abbrev=12 rev-parse --short HEAD", native),
-        ("git rev-parse --short HEAD", override),
+        ("command-config", "git -c core.abbrev=12 rev-parse --short HEAD", native),
+        (
+            "env-config-count",
+            "git rev-parse --short HEAD",
+            {
+                **native,
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "core.abbrev",
+                "GIT_CONFIG_VALUE_0": "12",
+            },
+        ),
+        (
+            "env-config-parameters",
+            "git rev-parse --short HEAD",
+            {**native, "GIT_CONFIG_PARAMETERS": "'core.abbrev=12'"},
+        ),
+        ("git-dir", "git rev-parse --short HEAD", {**native, "GIT_DIR": str(repo / ".git")}),
+        ("git-work-tree", "git rev-parse --short HEAD", {**native, "GIT_WORK_TREE": str(repo)}),
+        (
+            "git-index-file",
+            "git rev-parse --short HEAD",
+            {**native, "GIT_INDEX_FILE": str(repo / ".git" / "index")},
+        ),
     )
-    for command, case_env in negatives:
+    for label, command, case_env in negatives:
         proc = _fastsh_proc(exe, command, repo, case_env)
         if proc.returncode == 0:
-            raise AssertionError(f"expected fallback failure: {command}")
-    expected_head = _ok(
-        _run([git, "rev-parse", "--short", "HEAD"], repo, env),
-        "git rev-parse --short HEAD",
-    )
+            raise AssertionError(f"expected fallback failure: {label}")
     restored = _fastsh(exe, "git rev-parse --short HEAD", repo, native)
     if restored != expected_head:
-        raise AssertionError(f"head after negative controls: {restored!r}")
+        raise AssertionError("head mismatch after negative controls")
 
 
 def test_find(exe: Path, root: Path) -> None:

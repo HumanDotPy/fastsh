@@ -23,7 +23,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
     let search_path = false
     let known: Map<str, bool> = Map.new()
     while i < script.len() {
-        while i < script.len() && (script.byte(i) == 32 || script.byte(i) == 9) { i += 1 }
+        while i < script.len() && (script.byte(i) == 32 || script.byte(i) == 9 || script.byte(i) == 10 || script.byte(i) == 13) { i += 1 }
         if i == script.len() { break }
         let at = i
         while at < script.len() && (identifier(script.byte(at)) || decimal(script.byte(at))) { at += 1 }
@@ -38,7 +38,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
             known.insert(key.clone(), true)
             plan.push(Instruction { args: ["function", move key, move body], input: "", silent: false, redirect: "", append: false, conditional: false, on_error: false })
             i = stop+1
-            if i < script.len() && script.byte(i) != ';' { return .None }
+            if i < script.len() && script.byte(i) != ';' && script.byte(i) != 10 && script.byte(i) != 13 { return .None }
             i += 1
             continue
         }
@@ -52,14 +52,15 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
         let reading = false
         while i < script.len() {
             let c = script.byte(i)
+            if c == 10 || c == 13 { break }
             if c == 32 || c == 9 { i += 1; continue }
             if c == ';' || c == '&' { break }
-            if script[i..script.len()].starts_with("2>/dev/null") && (i+11 == script.len() || script.byte(i+11) == ';' || script.byte(i+11) == 32) {
+            if script[i..script.len()].starts_with("2>/dev/null") && (i+11 == script.len() || script.byte(i+11) == ';' || script.byte(i+11) == 32 || script.byte(i+11) == 10 || script.byte(i+11) == 13) {
                 silent = true
                 i += 11
                 continue
             }
-            if script[i..script.len()].starts_with("\u{24}?") && (i+2 == script.len() || script.byte(i+2) == ';' || script.byte(i+2) == 32) {
+            if script[i..script.len()].starts_with("\u{24}?") && (i+2 == script.len() || script.byte(i+2) == ';' || script.byte(i+2) == 32 || script.byte(i+2) == 10 || script.byte(i+2) == 13) {
                 words.push("\u{24}?")
                 i += 2
                 continue
@@ -71,7 +72,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                 let start = i
                 while i < script.len() {
                     let ch = script.byte(i)
-                    if (quote && ch == 34) || (!quote && (ch == 32 || ch == 59)) { break }
+                    if (quote && ch == 34) || (!quote && (ch == 32 || ch == 59 || ch == 10 || ch == 13)) { break }
                     if ch == 96 || ch == 40 || ch == 39 || ch == 92 { return .None }
                     i += 1
                 }
@@ -98,7 +99,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                 i += 1
                 while i < script.len() && (identifier(script.byte(i)) || decimal(script.byte(i))) { i += 1 }
                 if i == start+1 || !var_name(script[start+1..i]) { return .None }
-                if i < script.len() && script.byte(i) != 32 && script.byte(i) != ';' && script.byte(i) != '|' { return .None }
+                if i < script.len() && script.byte(i) != 32 && script.byte(i) != ';' && script.byte(i) != '|' && script.byte(i) != 10 && script.byte(i) != 13 { return .None }
                 words.push(script[start..i].clone())
                 continue
             }
@@ -133,7 +134,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                 }
                 if i == script.len() { return .None }
                 i += 1
-                if i < script.len() && script.byte(i) != 32 && script.byte(i) != ';' && script.byte(i) != '&' && script.byte(i) != '|' && script.byte(i) != '>' && script.byte(i) != '<' { return .None }
+                if i < script.len() && script.byte(i) != 32 && script.byte(i) != ';' && script.byte(i) != '&' && script.byte(i) != '|' && script.byte(i) != '>' && script.byte(i) != '<' && script.byte(i) != 10 && script.byte(i) != 13 { return .None }
             } else {
                 while i < script.len() {
                     let b = script.byte(i)
@@ -142,7 +143,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                         if e == 40 || e == 41 || e == 59 { i += 2; continue }
                     }
                     if b == 123 && i+1 < script.len() && script.byte(i+1) == 125 { i += 2; continue }
-                    if b == 32 || b == 9 || b == '&' || b == ';' || b == '>' || b == '|' { break }
+                    if b == 32 || b == 9 || b == 10 || b == 13 || b == '&' || b == ';' || b == '>' || b == '|' { break }
                     if words.is_empty() && script[start..i].contains("=") {
                         if b == 92 && i+1 < script.len() && script.byte(i+1) == 58 { i += 2; continue }
                         if b == 126 { i += 1; continue }
@@ -214,6 +215,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
             | "sed" | "cut" | "tr" | "slice" | "outline" | "rg" | "fd"
             | "return" | "." | "source" | "egrep" | "fgrep" | "type" | "expr" | "dirname" | "sort" | "grep" | "head" | "tail" | "ls" | "printf" | "seq" | "diff" | "wc" | "mktemp" | "touch" | "ln" | "chmod" | "stat" | "find" | "test" | "[" | "cat" | "export" | "unset" | "set" | "shopt" | "exit" => {},
             "cmd" | "/bin/echo" | "/usr/bin/printf" | "/usr/bin/echo" | "/bin/printf" => {},
+            "git" => {},
             _ if search_path && (words[0].starts_with("PATH=") || var_name(words[0])) => {},
             _ if known.contains(words[0]) || words[0].starts_with("./") || words[0].starts_with("../") || (words[0].starts_with("'") && words[0].contains("/")) => {},
             _ => { return .None },
@@ -352,7 +354,7 @@ priv fn expanded_args(words: Vec<str>, env: std.sys.EnvMap, dir: str, nullglob: 
     args
 }
 
-priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option<JobResult>
+priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, mut external: bool) -> Option<JobResult>
     needs { Workspace, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let .Some(plan) = plan_list(script, false) else { return .None }
     let directory = cwd.clone()
@@ -456,7 +458,7 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             directory = std.sys.Fs.resolve(target)?
         } else {
             let input = if line.input == "" || line.input == "/dev/null" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(read_path(directory, line.input))?.view_of()) }
-            let .Some(part) = list_command(vars, a, directory, input, left, functions, !line.input.is_empty()) catch {
+            let .Some(part) = list_command(vars, a, directory, input, left, functions, !line.input.is_empty(), mut external) catch {
                 std.sys.IoError { .. } => .Some(error_text(1, "$name: I/O error"))
             } else {
                 return .Some(error_text(2, "unsupported arguments for $name"))
@@ -469,7 +471,7 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
                 if track_pipe { next_codes.push(part.exit_code) }
                 let stage = expanded_args(filter,vars,directory,nullglob,previous,codes)?
                 if stage.is_empty() { return .Some(error_text(2,"empty pipeline stage")) }
-                let .Some(next) = list_command(vars, stage, directory, part.stdout, budget, functions, true)? else {
+                let .Some(next) = list_command(vars, stage, directory, part.stdout, budget, functions, true, mut external)? else {
                     return .Some(error_text(2, "unsupported arguments for ${stage[0]}"))
                 }
                 if !line.silent { result.stderr.push(part.stderr) }

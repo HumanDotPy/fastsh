@@ -3,7 +3,7 @@ namespace fastsh_blood
 // Use a fresh WinHTTP session per origin. Never let WinHTTP follow
 // redirects, send Windows credentials or reuse a connection for another IP.
 priv shareable extern service WinHttp {
-    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn open(@ptr agent: [u16], access: u32, @ptr proxy: [u16], bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
     fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
     fn request(conn: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
     fn option(req: u64, key: u32, @ptr data: [u16], size: u32) -> i32 = "WinHttpSetOption"
@@ -34,6 +34,13 @@ priv struct WebAddress {
     secure: bool
     path: str
     origin: str
+}
+
+priv struct WebMeta {
+    etag: str = ""
+    no_store: bool = false
+    recheck: bool = false
+    ttl: u64 = 3600
 }
 
 priv fn web_address(url: str) -> Option<WebAddress> {
@@ -164,11 +171,76 @@ priv fn header_value(handle: u64, kind: u32) -> str needs { WinHttp } {
     std.sys.utf16_slice_to_utf8(buf[0..size.to_u64()/2]) ?? ""
 }
 
-priv fn web_send(req: WebRequest, addr: WebAddress, ip: str) -> JobResult needs { WinHttp, std.sys.Clock, std.sys.Fs } {
+priv fn clean_etag(raw: str) -> str {
+    let value = raw.trim()
+    if value.len() < 2 || value.len() > 1024 { return "" }
+    let offset: u64 = if value.starts_with("W/") { 2 } else { 0 }
+    if value.len() <= offset+1 { return "" }
+    let quoted = value[offset..value.len()].clone()
+    if quoted.byte(0) != 34 || quoted.byte(quoted.len()-1) != 34 { return "" }
+    for i in 1..quoted.len()-1 {
+        let c = quoted.byte(i)
+        if c < 33 || c == 34 || c == 127 { return "" }
+    }
+    value.clone()
+}
+
+priv fn cache_headers(handle: u64, mut meta: WebMeta) needs { WinHttp } {
+    let raw = header_value(handle, 22)
+    if raw.is_empty() {
+        meta.no_store = true
+        return
+    }
+    let ttl: u64 = meta.ttl
+    let age: u64 = 0
+    for line in raw.split("\n") {
+        let lower = std.text.lower(line.trim())
+        if lower.starts_with("cache-control:") {
+            let body = lower[14..lower.len()].clone()
+            for field in body.split(",") {
+                let parts = field.trim().split("=")
+                let name = parts[0].trim()
+                if name == "no-store" || name == "private" { meta.no_store = true }
+                else if name == "no-cache" { meta.recheck = true }
+                else if name == "max-age" {
+                    let seconds: u64 = 0
+                    if parts.len() > 1 {
+                        let raw_value = parts[1].trim()
+                        let value = if raw_value.len() >= 2 && raw_value.byte(0) == 34 && raw_value.byte(raw_value.len()-1) == 34 { raw_value[1..raw_value.len()-1].clone() } else { raw_value.clone() }
+                        seconds = std.num.parse_u64(value) ?? 0
+                    }
+                    if seconds < ttl { ttl = seconds }
+                }
+            }
+        } else if lower.starts_with("vary:") {
+            let body = lower[5..lower.len()].clone()
+            for field in body.split(",") {
+                if field.trim() == "*" { meta.no_store = true }
+            }
+        } else if lower.starts_with("age:") {
+            let parsed = std.num.parse_u64(lower[4..lower.len()].trim()) ?? 0
+            if parsed > age { age = parsed }
+        }
+    }
+    if age > 0 {
+        if age >= ttl { ttl = 0 } else { ttl -= age }
+    }
+    meta.ttl = ttl
+    if ttl == 0 { meta.recheck = true }
+}
+
+priv fn web_send(req: WebRequest, addr: WebAddress, ip: str, proxy: str, validator: str, mut meta: WebMeta) -> JobResult needs { WinHttp, std.sys.Clock, std.sys.Fs } {
+    meta.etag = ""
+    meta.no_store = false
+    meta.recheck = false
+    meta.ttl = 3600
     let t = std.num.clamp(req.timeout, 1, 120000).to_i32()
     let start = std.sys.Clock.now()
     let agent = std.sys.utf8_to_utf16_nul("fastsh/3.2.0")
-    let session = WinHttp.open(agent.view_of(), 1, 0, 0, 0)
+    let via_proxy = !proxy.is_empty()
+    let proxy_wide = std.sys.utf8_to_utf16_nul(proxy)
+    let access: u32 = if via_proxy { 3 } else { 1 }
+    let session = WinHttp.open(agent.view_of(), access, proxy_wide.view_of(), 0, 0)
     if session == 0 { return error_text(1, "fetch: cannot initialize WinHTTP") }
     defer { WinHttp.close(session) }
     if WinHttp.timeouts(session, t, t, t, t) == 0 { return error_text(1, "fetch: timeout configuration failed") }
@@ -181,18 +253,36 @@ priv fn web_send(req: WebRequest, addr: WebAddress, ip: str) -> JobResult needs 
     let handle = WinHttp.request(conn, verb.view_of(), path.view_of(), 0, 0, 0, if addr.secure { 8388608 } else { 0 })
     if handle == 0 { return error_text(1, "fetch: invalid request") }
     defer { WinHttp.close(handle) }
-    // WINHTTP_OPTION_DISABLE_FEATURE and WINHTTP_OPTION_RESOLUTION_HOSTNAME.
+    // Keep DISABLE_FEATURE (cookies, redirects, authentication); pin direct hops only.
     let flags = [7u16, 0u16]
-    let pinned = std.sys.utf8_to_utf16_nul(ip)
-    if WinHttp.option(handle, 63, flags[0..2], 4) == 0 ||
-        WinHttp.option(handle, 165, pinned.view_of(), (pinned.len()*2).to_u32()) == 0 {
-        return error_text(1, "fetch: cannot enforce network policy")
+    if WinHttp.option(handle, 63, flags[0..2], 4) == 0 { return error_text(1, "fetch: cannot enforce network policy") }
+    if !via_proxy {
+        let pinned = std.sys.utf8_to_utf16_nul(ip)
+        if WinHttp.option(handle, 165, pinned.view_of(), (pinned.len()*2).to_u32()) == 0 { return error_text(1, "fetch: cannot enforce network policy") }
     }
-    let headers = std.sys.utf8_to_utf16_nul(req.headers)
+    let offered = if req.fresh { "" } else { clean_etag(validator) }
+    let conditional: str = ""
+    if offered != "" && req.body == "" { conditional = "If-None-Match: ${offered}" }
+    let header_text: str = req.headers.clone()
+    if conditional != "" {
+        if req.headers == "" { header_text = conditional }
+        else { header_text = "${req.headers}\r\n${conditional}" }
+    }
+    let headers = std.sys.utf8_to_utf16_nul(header_text)
     let size = req.body.len().to_u32()
     if WinHttp.send(handle, headers.view_of(), (headers.len()-1).to_u32(), req.body, size, size, 0) == 0
         || WinHttp.receive(handle, 0) == 0 { return error_text(1, "fetch: request failed") }
-    let code = header_value(handle, 19)
+    let status = header_value(handle, 19)
+    let code = status.trim()
+    let etag = clean_etag(header_value(handle, 54))
+    if etag != "" { meta.etag = etag }
+    cache_headers(handle, mut meta)
+    if code.starts_with("2") && code != "200" { meta.no_store = true }
+    if code == "304" {
+        if offered == "" { return error_text(1, "fetch: unexpected HTTP 304") }
+        if meta.etag == "" { meta.etag = offered }
+        return JobResult { exit_code: 4 }
+    }
     if code.starts_with("3") { return JobResult { exit_code: 3, stdout: header_value(handle, 33) } }
     if !code.starts_with("2") { return error_text(1, "fetch: HTTP $code") }
     let mime = std.text.lower(header_value(handle, 1).split(";")[0].trim())
@@ -201,6 +291,7 @@ priv fn web_send(req: WebRequest, addr: WebAddress, ip: str) -> JobResult needs 
         && !mime.contains("javascript") && !mime.contains("yaml") && !mime.contains("markdown") {
         let length = header_value(handle, 5)
         let label = if length == "" { "unknown size" } else { "${length}B" }
+        meta.no_store = true
         return ok_text("[binary: $mime, $label — pass -o <path> to save]\n")
     }
     let bytes = std.bytes.Bytes.new()
