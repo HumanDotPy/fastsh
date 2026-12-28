@@ -257,7 +257,7 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
         if stages.len() > 1 && (name == "git" || (name == "fetch" && (stage.argv.contains("-o") || stage.argv.contains("--output"))) || name == "mktemp" || name == "tee" || name == "mkdir" || name == "chmod" || name == "ln" || name == "touch"
             || name == "cp" || name == "mv" || name == "rm" || name == "sleep") { return .None }
         if name == "xargs" && i+1 < stages.len() { return .None }
-        if stage.input != "" { let .Some(data) = Workspace.read(full_path(cwd, stage.input)) else { return .None }; result.stdout = move data }
+        if stage.input != "" { let .Some(data) = Workspace.read(read_path(cwd, stage.input)) else { return .None }; result.stdout = move data }
         let .Some(next) = local_command(env, stage.argv, cwd, result.stdout, ms)? else { return .None }
         if name == "mv" || name == "rm" || name == "tee" || name == "cp" || name == "mkdir" || name == "chmod" || name == "ln" || name == "touch" || name == "mktemp" { Workspace.reset() }
         result = move next

@@ -8,7 +8,7 @@ priv struct Ledger {
 priv fn read_path(cwd: str, name: str) -> str needs { Workspace } {
     if name.starts_with("@") && name.len() > 1 && name.byte(1) != 48 {
         let id = std.num.parse_u64(name[1..name.len()]) ?? 0
-        if id != 0 { return Workspace.spill_path(id) }
+        if id != 0 { return Workspace.spill_path(id, full_path(cwd, name)) }
     }
     full_path(cwd, name)
 }

@@ -403,7 +403,7 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             let invert = name == "test" && option == "!"
             let args = if invert { a.slice(1, a.len()) } else { a.clone() }
             if invert { args[0] = "test" }
-            let input = if line.input == "" || line.input == "/dev/null" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(full_path(directory, line.input))?.view_of()) }
+            let input = if line.input == "" || line.input == "/dev/null" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(read_path(directory, line.input))?.view_of()) }
             let .Some(part) = list_command(vars, args, directory, input, ms, functions) catch {
                 std.sys.IoError { .. } => .Some(error_text(1, "$name: I/O error"))
             } else {

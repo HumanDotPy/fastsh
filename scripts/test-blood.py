@@ -165,6 +165,21 @@ def check(home: Path) -> None:
     saved = Path(text.rsplit("file: ", 1)[1].split("]")[0])
     assert saved.parent.samefile(home) and saved.read_bytes().startswith((home / "sample").read_bytes())
     assert "10: line009" in output(page) and "11: line010" in output(page)
+    odd = home / "issue#12,a.txt"
+    odd.write_bytes(b"first\r\nsecond\r\nthird\r\n")
+    assert cli("run", "slice -N -C 0 issue#12,a.txt:2,1-2,8- /dev/null:1-2") == (
+        "==> issue#12,a.txt:2-2 (of 3) <==\nsecond\n\n"
+        "==> issue#12,a.txt:1-2 (of 3) <==\nfirst\nsecond\n\n"
+        "==> issue#12,a.txt:8-58 (of 3, past EOF) <==\n\n"
+        "==> /dev/null:1-2 (of 0, past EOF) <==\n")
+    assert "3: third" in cli("run", f"slice -C1 '{odd.as_posix()}:2'")
+    (home / "@1").write_text("local file\n")
+    local = rpc(calls=[("run", dict(cmd="cat sample", max_output_bytes=1024)),
+                       ("run", dict(cmd="cat @1")), ("run", dict(cmd="cat < @1")),
+                       ("run", dict(cmd="rm @1")), ("run", dict(cmd="head -n 1 < @1"))])
+    assert "@1" in output(local[0])
+    assert all(output(r).startswith("local file") for r in local[1:3]), local
+    assert output(local[4]).startswith("line000"), local
     assert len(output(batch).encode()) <= 1500
     assert "12: line011" in output(batch) and "13: line012" in output(batch)
     assert len(json.dumps(output(quoted), ensure_ascii=False).encode()) - 2 <= 9200
@@ -277,11 +292,16 @@ def check(home: Path) -> None:
     subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "work\\link", str(other)],
                    cwd=home, check=True, stdout=subprocess.PIPE)
     commands = ["cat ok", "cat ../work2/secret", "cat link/secret", "touch link/new",
-                "echo x; cat ../work2/secret", "rg outside ."]
+                "echo x; cat ../work2/secret", "rg outside .",
+                "slice ok:1-2 ../work2/secret:1-2", "slice link/secret:1-2"]
     replies = rpc("--root", str(root), calls=[("run", dict(cmd=c)) for c in commands])
     assert output(replies[0]).startswith("allowed"), replies
     assert all(r["isError"] for r in replies[1:]), replies
     assert not (other / "new").exists()
+    (root / "@1").write_text("inside")
+    ok, redirect = rpc("--root", str(root), calls=[
+        ("run", dict(cmd="slice @1:1,1-2")), ("run", dict(cmd="cat < @1"))])
+    assert output(ok).count("1: inside") == 2 and output(redirect).startswith("inside")
 
     session = runpy.run_path(str(Path(__file__).with_name("bench-windows.py")))["Session"]
     with ExitStack() as stack:

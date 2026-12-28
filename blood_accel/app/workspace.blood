@@ -69,7 +69,7 @@ priv shareable service Workspace {
     fn tree(key: str, stamp: std.sys.Stat) -> Option<JobResult>
     fn save_tree(key: str, stamp: std.sys.Stat, handle: u64, result: JobResult) -> bool
     fn register(path: str) -> u64
-    fn spill_path(id: u64) -> str
+    fn spill_path(id: u64, local: str) -> str
     fn writable(path: str, enable: bool) -> bool
     fn unlink_readonly(path: str) -> bool
     fn date_ticks(value: str) -> u64
@@ -164,7 +164,9 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Wo
             ring.serial
         }
     }
-    fn spill_path(id: u64) -> str {
+    fn spill_path(id: u64, local: str) -> str {
+        let entry: Option<std.sys.Stat> = try std.sys.Fs.lstat(local)
+        if entry.is_some() { return local.clone() }
         ledger.with { mut ring =>
             if id == 0 || id > ring.serial || ring.serial-id >= 64 { "" }
             else { ring.paths[(id-1)%64].clone() }

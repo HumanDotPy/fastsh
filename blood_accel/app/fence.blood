@@ -41,7 +41,15 @@ priv fn stage_allowed(stage: Stage, cwd: str, root: str) -> bool needs { std.sys
     match a[0] {
         "echo" | "printf" | "seq" | "true" | "false" | ":" | "exit" | "pwd" | "sleep" | "date"
         | "hostname" | "whoami" | "which" | "env" | "printenv" | "unset" | "tr" | "xargs" | "time" => { return true },
-        "chmod" | "ln" | "git" | "fetch" | "websearch" | "mktemp" | "slice" => { return false },
+        "chmod" | "ln" | "git" | "fetch" | "websearch" | "mktemp" => { return false },
+        "slice" => {
+            for i in 1..a.len() {
+                let spec = a[i]
+                let colon = slice_colon(spec)
+                if colon > 0 && !file_allowed(root, cwd, spec[0..colon]) { return false }
+            }
+            return true
+        },
         _ => {},
     }
     if !builtin_name(a[0]) { return false }

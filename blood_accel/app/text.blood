@@ -47,21 +47,7 @@ priv fn line_tools(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs
         }
         return .Some(ok_text(move out))
     }
-    if name == "slice" && a.len() == 2 {
-        let pair = opt.split(":")
-        if pair.len() != 2 { return .None }
-        let span = pair[1].split("-")
-        if span.len() != 2 { return .None }
-        let lo = std.num.parse_u64(span[0]) ?? 0
-        let hi = std.num.parse_u64(span[1]) ?? 0
-        if lo == 0 || hi < lo { return .None }
-        let .Some(s) = Workspace.read(read_path(cwd, pair[0])) else { return .None }
-        let lines = s.lines()
-        let end = std.num.min(hi, lines.len())
-        out.push("==> ${pair[0]}:$lo-$end (of ${lines.len()}) <==\n")
-        for i in lo..=end { out.push("$i: ${lines[i-1]}\n") }
-        return .Some(ok_text(move out))
-    }
+    if name == "slice" { return slice_command(a, cwd) }
     if name == "tr" && a.len() == 3 && opt == "-d" {
         let set = unescape(a[2])
         if set.len() != 1 { return .None }

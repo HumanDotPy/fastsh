@@ -55,7 +55,7 @@ priv fn parse_stages(s: str) -> Option<Vec<Stage>> {
                     if d == 32 || d == 9 || d == '|' || d == '<' || d == 39 || d == 34 { break }
                     if d <= 13 || d == ';' || d == '&' || d == '>' || d == 36 || d == 96
                         || d == 92 || d == '*' || d == '?' || d == '(' || d == ')' || d == '~'
-                        || d == '#' || d == '{' || d == '}' { return .None }
+                        || (d == '#' && i == start && word.is_empty()) || d == '{' || d == '}' { return .None }
                     i += 1
                 }
                 word.push(s[start..i])
