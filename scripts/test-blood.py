@@ -143,6 +143,12 @@ def check(home: Path) -> None:
                          max_output_bytes=128)),
         ("session", dict(action="read", id="s1", wait_for="@exit"))])
     assert payload in output(first) + output(rest)
+    escaped = '"' * 7000
+    chunks = rpc(calls=[
+        ("session", dict(action="start", cmd=f"echo '{escaped}'", wait_for="@exit")),
+        ("session", dict(action="read", id="s1", wait_for="@exit"))])
+    assert all(len(json.dumps(output(r), ensure_ascii=False).encode()) - 2 <= 9200 for r in chunks)
+    assert sum(output(r).count('"') for r in chunks) == len(escaped)
     del env["FASTSH_NATIVE_ONLY"]
     lines = [f"line{i:03} example data 012345678901234567890123456789\n" for i in range(1000)]
     (home / "sample").write_bytes("".join(lines).encode())
@@ -162,6 +168,46 @@ def check(home: Path) -> None:
     assert len(output(batch).encode()) <= 1500
     assert "12: line011" in output(batch) and "13: line012" in output(batch)
     assert len(json.dumps(output(quoted), ensure_ascii=False).encode()) - 2 <= 9200
+
+    ledger = home / "inline.jsonl"
+    env.update(FASTSH_METRICS_PATH=str(ledger), FASTSH_NO_METRICS="0")
+
+    def inline(method: str, client: str = "", title: str = "", **params: object) -> dict:
+        meta: dict[str, object] = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                   "io.modelcontextprotocol/clientCapabilities": {}}
+        if client:
+            meta["io.modelcontextprotocol/clientInfo"] = dict(name=client, title=title, version="1")
+        return dict(jsonrpc="2.0", method=method, params=dict(_meta=meta, **params))
+
+    def send(messages: list[dict]) -> list[dict]:
+        data = "".join(json.dumps(dict(m, id=i)) + "\n" for i, m in enumerate(messages))
+        return [json.loads(line)["result"] for line in cli("mcp", data=data).splitlines()]
+
+    read = dict(cmd="cat sample")
+    discovery, listing, first, small, again, mixed, session = send([
+        inline("server/discover", "desktop-app", "Codex Desktop"),
+        inline("tools/list"),
+        inline("tools/call", name="run", arguments=read),
+        inline("tools/call", "agy-cli", "Codex", name="run", arguments=read),
+        inline("tools/call", name="run_batch", arguments=dict(cmds=["cat sample"])),
+        inline("tools/call", "cursor-vscode", name="run_batch", arguments=dict(cmds=["cat sample", "echo ok"])),
+        inline("tools/call", "claude", name="session", arguments=dict(action="list")),
+    ])
+    assert "2026-07-28" in discovery["supportedVersions"] and "${X/a/b}" in discovery["instructions"]
+    assert len(listing["tools"]) == 3 and not session["isError"]
+    for reply, limit in [(first, 32768), (small, 8800), (again, 32768), (mixed, 16384)]:
+        size = len(output(reply).encode())
+        assert limit // 2 < size <= limit, (size, limit)
+    clients = [json.loads(line)["client"] for line in ledger.read_bytes().splitlines()]
+    assert clients == ["codex", "antigravity", "codex", "cursor", "claude-desktop"], clients
+    env["FASTSH_MAX_OUTPUT_BYTES"] = "950"
+    limited, unlimited = send([
+        inline("tools/call", "codex", name="run", arguments=read),
+        inline("tools/call", name="run", arguments=dict(read, max_output_bytes=0)),
+    ])
+    assert len(output(limited).encode()) <= 950 < 32768 < len(output(unlimited).encode())
+    for key in ("FASTSH_MAX_OUTPUT_BYTES", "FASTSH_METRICS_PATH", "FASTSH_NO_METRICS"):
+        del env[key]
     requests: list[str] = []
 
     class Pages(BaseHTTPRequestHandler):

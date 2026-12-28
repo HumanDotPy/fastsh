@@ -109,13 +109,15 @@ priv fn session_call(mut sessions: Vec<Session>, mut serial: u64, req: SessionRe
         if bytes.len() >= limit || elapsed >= budget || (req.wait == "" && bytes.len() > 0) { break }
     }
     let text = std.text.from_utf8_lossy(bytes.view_of())
-    let room = limit - std.num.min(limit, prefix.len())
-    if text.len() > room {
-        let end = text.floor_char_boundary(room)
-        prefix.push(text[0..end])
-        session.pending = text[end..text.len()].clone()
+    let header = prefix.len()
+    prefix.push(text)
+    let consumed: u64 = 0
+    prefix = fit_stream(prefix, limit, mut consumed)
+    let delivered = consumed-std.num.min(header, consumed)
+    if delivered < text.len() {
+        session.pending = text[delivered..text.len()].clone()
         exited = false
-    } else { prefix.push(text) }
+    }
     if exited {
         let code = std.sys.IoChild.wait(move session.process) ?? .Unknown
         let status: u8 = if code is .Code(c) { c } else { 1 }

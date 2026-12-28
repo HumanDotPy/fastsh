@@ -1,0 +1,91 @@
+namespace fastsh_blood
+
+priv const MCP_GUIDE: str = "Fast cached Windows shell MCP with native POSIX/Bash scripting (`for`/`if`/`while`/`until`/`case`, functions, heredocs `<<`/`<<'`/`<<-`, `<<<`, arrays, `$${X/a/b}`, `diff <(...)`, `set -o pipefail`; no PowerShell cmdlets; built-in `ls` omits `total`). Commands may be multi-line scripts. Start work that may pass 2 minutes with `session`, then `read` with `wait_for=\"@exit\"` and `timeout_ms` up to 170000. Use `run_batch` (`cwd` + `cmds` or `jobs` DAG) for parallel multi-command checks. Built-ins: `rg --counts`, `fd --max-results N`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:1-80` or `slice file#symbol`, `diff`, `fetch`, `@N` read-only spill handles, and `session(wait_for=...)`."
+
+priv fn discovery() -> str {
+    "{\"resultType\":\"complete\",\"supportedVersions\":[\"2024-11-05\",\"2025-03-26\",\"2025-06-18\",\"2025-11-25\",\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode(MCP_GUIDE)},\"ttlMs\":0,\"cacheScope\":\"private\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"fastsh\",\"version\":\"3.2.0\"}}}"
+}
+
+priv fn known_client(s: str) -> str {
+    if s == "cli" || s == "fastsh-cli" { return "cli" }
+    if s.contains("antigravity") || s == "agy" || s.starts_with("agy-") || s.starts_with("agy_") { return "antigravity" }
+    if s.contains("claude-code") || s.contains("claude_code") || s.contains("claude code") || s.starts_with("local-agent-mode-") { return "claude-code" }
+    if s.contains("claude") { return "claude-desktop" }
+    if s.contains("cursor") { return "cursor" }
+    if s.contains("devin") { return "devin" }
+    if s.contains("windsurf") || s.contains("codeium") { return "windsurf" }
+    if s.contains("codex") { return "codex" }
+    if s.contains("zcode") { return "zcode" }
+    if s == "dsh" || s.starts_with("dsh-") || s.starts_with("dsh_") || s.contains("deepseek harness") || s.contains("deepseek-harness") { return "dsh" }
+    if s.contains("grok") { return "grok" }
+    if s.contains("hermes") { return "hermes" }
+    if s.contains("opencode") { return "opencode" }
+    if s == "muse" || s.starts_with("muse-") || s.starts_with("muse_") || s.contains("muse code") { return "muse" }
+    if s == "omp" || s.starts_with("omp-") || s.starts_with("omp_") || s.contains("oh-my-pi") || s.contains("oh my pi") { return "oh-my-pi" }
+    if s == "pi" || s.starts_with("pi-") || s.starts_with("pi_") || s.contains("pi coding agent") { return "pi" }
+    if s.contains("openclaw") { return "openclaw" }
+    if s.contains("minimax-code") || s.contains("minimax_code") || s.contains("minimax code") || s == "mcode" || s.starts_with("mcode-") || s.starts_with("mcode_") { return "minimax-code" }
+    if s.contains("kimi-code") || s.contains("kimi_code") || s.contains("kimi code") || s == "kimi" || s.starts_with("kimi-") || s.starts_with("kimi_") { return "kimi-code" }
+    if s.contains("copilot-cli") || s.contains("copilot_cli") || s.contains("copilot cli") || s == "copilot" { return "copilot-cli" }
+    if s.contains("codebuddy") || s.contains("workbuddy") { return "codebuddy" }
+    if s.contains("qoder-cli") || s.contains("qoder_cli") || s.contains("qoder cli") || s == "qodercli" || s.contains("qoder") { return "qoder-cli" }
+    if s.contains("strata") { return "strata" }
+    if s == "atomcode" || s.contains("atomcode") { return "atomcode" }
+    if s == "crush" { return "crush" }
+    ""
+}
+
+priv fn client_slug(s: str) -> str {
+    let name: str = ""
+    let pending = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 92 || c == 47 || c == 58 || c == 64 { return "other" }
+        if decimal(c) || (c >= 97 && c <= 122) {
+            if pending { name.push("-"); pending = false }
+            name.push(s[i..i+1])
+        } else { pending = !name.is_empty() }
+    }
+    if name.is_empty() { return "other" }
+    if name.len() <= 48 { return move name }
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    let end: u64 = if name.byte(38) == 45 { 38 } else { 39 }
+    "${name[0..end]}-${metric_hex(h)[8..16]}"
+}
+
+priv fn identify_client(client: std.json.Cursor) -> (str, u64) fails { std.json.Bad } {
+    let name = std.text.lower(client.str_or("name", "")?.trim())
+    let title = std.text.lower(client.str_or("title", "")?.trim())
+    let id = known_client(name)
+    if id.is_empty() { id = known_client(title) }
+    let cap: u64 = match id {
+        "codex" | "claude-code" | "claude-desktop" | "cursor" => 16384,
+        _ => 8800,
+    }
+    if id.is_empty() {
+        id = client_slug(name)
+        if id == "other" { id = client_slug(title) }
+    }
+    (move id, cap)
+}
+
+priv fn exact_read(cmd: str) -> bool {
+    let .Some(stages) = parse_stages(cmd) else { return false }
+    if stages.is_empty() { return false }
+    let args = stages[stages.len()-1].argv
+    let i: u64 = 0
+    while i < args.len() && (args[i].contains("=") || args[i] == "env" || args[i] == "command") { i += 1 }
+    if i == args.len() { return false }
+    match args[i] {
+        "slice" | "diff" | "outline" | "fd" | "find" | "ls" | "dir" | "head" | "tail" | "nl" | "cat" => true,
+        "git" => {
+            i += 1
+            while i < args.len() && args[i].starts_with("-") {
+                i += match args[i] { "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => 2, _ => 1 }
+            }
+            match arg_at(args, i) { "diff" | "show" | "status" | "ls-files" | "blame" | "log" => true, _ => false }
+        },
+        _ => false,
+    }
+}

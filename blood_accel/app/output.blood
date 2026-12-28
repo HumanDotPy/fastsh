@@ -69,11 +69,89 @@ priv fn batch_preview(items: Vec<Request>, rows: Vec<Finished>, budget: u64) -> 
     out
 }
 
+priv fn open_marker(text: str, limit: u64) -> (u64, str) {
+    if !text.contains("```") && !text.contains("~~~") { return (0, "") }
+    let offset: u64 = 0
+    let start: u64 = 0
+    let close: str = ""
+    while offset < limit {
+        let end = std.num.min(limit, text.find_from("\n", offset) ?? limit)
+        let line = text[offset..end]
+        let pos: u64 = 0
+        while pos < line.len() && pos < 4 && line.byte(pos) == 32 { pos += 1 }
+        if pos < 4 && pos < line.len() && (line.byte(pos) == 96 || line.byte(pos) == 126) {
+            let i = pos+1
+            while i < line.len() && line.byte(i) == line.byte(pos) { i += 1 }
+            if i-pos >= 3 {
+                let rest = line[i..line.len()]
+                if close.is_empty() {
+                    if line.byte(pos) != 96 || !rest.contains("`") {
+                        close = line[pos..i].clone()
+                        start = offset
+                    }
+                } else if line.byte(pos) == close.byte(0) && i-pos >= close.len() && rest.trim().is_empty() {
+                    close = ""
+                }
+            }
+        }
+        offset = end+1
+    }
+    (start, move close)
+}
+
+priv fn fit_message(text: str, cap: u64) -> str {
+    let used: u64 = 0
+    fit_stream(text, cap, mut used)
+}
+
+priv fn fit_stream(text: str, cap: u64, mut consumed: u64) -> str {
+    consumed = text.len()
+    if cap == 0 { return text.clone() }
+    let end = text.floor_char_boundary(std.num.min(cap, text.len()))
+    let wire = cap <= 8800 && end >= 1534
+    if wire && wire_size(text[0..end]) > 9200 {
+        let used: u64 = 0
+        for i in 0..end {
+            let c = text.byte(i)
+            used += match c { 34 | 92 | 10 | 13 | 9 | 8 | 12 => 2, _ => if c < 32 { 6 } else { 1 } }
+            if used > 9200 { end = text.floor_char_boundary(i); break }
+        }
+    }
+    consumed = end
+    let (start, marker) = open_marker(text, end)
+    if marker.is_empty() { return text[0..end].clone() }
+    consumed = start
+    if marker.len()+1 >= cap { return text[0..start].clone() }
+    end = text.floor_char_boundary(std.num.min(end, cap-marker.len()-1))
+    if wire {
+        let used = wire_size(text[0..end])
+        if used+marker.len()+2 > 9200 {
+            end = text.floor_char_boundary(end-std.num.min(end, used+marker.len()+2-9200))
+        }
+    }
+    if end <= start || end-start < marker.len() { return text[0..start].clone() }
+    let (_, remaining) = open_marker(text, end)
+    if remaining != marker { return text[0..start].clone() }
+    consumed = end
+    "${text[0..end]}\n$marker"
+}
+
+test "MCP cuts keep long and nested fences balanced at UTF-8 boundaries" {
+    let sample = "a\n  ~~~~code\n```\n😀😀😀\n~~~\n"
+    for n in 1..40 {
+        let clipped = fit_message(sample, n)
+        let (_, marker) = open_marker(clipped, clipped.len())
+        assert marker.is_empty() && clipped.len() <= n
+    }
+    assert fit_message("````js\n```\n", 50) == "````js\n```\n\n````"
+    assert fit_message("    ```", 50) == "    ```"
+}
+
 priv fn bounded_output(full: str, cap: u64, items: Vec<Request>, rows: Vec<Finished>) -> str
     needs { Workspace, std.sys.Fs, std.sys.Env } {
     let wire = cap != 0 && cap <= 8800
     if cap == 0 || (full.len() <= cap && (!wire || full.len() < 1534 || wire_size(full) <= 9200)) {
-        return full.clone()
+        return fit_message(full, cap)
     }
     let kind = if items.is_empty() { "output capped:" } else { "batch output capped at ${cap}B from" }
     let note = "\n[$kind ${full.len()}B]"
@@ -84,17 +162,14 @@ priv fn bounded_output(full: str, cap: u64, items: Vec<Request>, rows: Vec<Finis
             if note.len() > cap { note = "\n[spilled ${full.len()}B${saved.split(" · ")[0]}]" }
         }
     }
-    if note.len() > cap { return preview(full, cap) }
+    if note.len() > cap { return fit_message(preview(full, cap), cap) }
     let room = cap-note.len()
     loop {
         let body = if items.is_empty() { preview(full, room) } else { batch_preview(items, rows, room) }
-        if body.contains("```") {
-            let fences: u64 = 0
-            for line in body.lines() { if line.trim().starts_with("```") { fences += 1 } }
-            if fences % 2 != 0 {
-                if body.len()+4+note.len() > cap { room -= std.num.min(room, 4); continue }
-                body.push("\n```")
-            }
+        let (_, close) = open_marker(body, body.len())
+        if !close.is_empty() {
+            if body.len()+1+close.len() > room { room -= std.num.min(room, close.len()+1); continue }
+            body.push("\n$close")
         }
         body.push(note)
         if !wire || wire_size(body) <= 9200 { return move body }

@@ -14,11 +14,13 @@ priv fn rpc_text(id: str, msg: str, error: bool, cap: u64) -> str {
     rpc(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":$error}")
 }
 
-priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap: u64, mut sessions: Vec<Session>, mut serial: u64, mut pending: Option<MetricEvent>)
+priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap: u64, env_cap: Option<u64>, mut sessions: Vec<Session>, mut serial: u64, mut pending: Option<MetricEvent>)
     -> str needs { std.sys.Net, Workspace, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad } {
     let name = params.field("name")?.as_str()?
     let args = params.field("arguments")?
-    let cap = args.u64_or("max_output_bytes", if name == "run_batch" { 8800 } else { default_cap })?
+    let custom = args.opt_field("max_output_bytes")?
+    let cap = args.u64_or("max_output_bytes", env_cap ?? default_cap)?
+    let lift = cap == 16384 && !custom.is_some() && !env_cap.is_some()
     let root = Workspace.root()
     let cwd = args.str_or("cwd", if root == "" { "." } else { "$root/" })?
     let dir = std.sys.Fs.resolve(cwd) catch { std.sys.IoError { .. } => { return rpc_text(id, "invalid cwd", true, cap) } }
@@ -27,6 +29,7 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
         let req = Request { cmd: args.field("cmd")?.as_str()?, cwd: dir, timeout: timeout }
         let row = run_one(std.sys.Env.snapshot(), req)
         let raw = render_job(row)
+        if lift && raw.len() > cap && exact_read(req.cmd) { cap *= 2 }
         let text = bounded_output(raw, cap, [], [])
         pending = record_job(client_id, req.cmd, req.cwd, row.result, row.external, text.len(), raw.len() > text.len() && text.contains("fastsh-out-"))
         return rpc_text(id, text, row.result.exit_code != 0, cap)
@@ -42,6 +45,10 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
         let rows = run_graph(plan, args.u64_or("max_concurrency", 32)?, args.bool_or("fail_fast", false)?)
         let elapsed = (std.sys.Clock.now()-start) / 1000000
         let raw = render_batch(plan.items, rows, elapsed, false)
+        if lift && raw.len() > cap && !plan.items.is_empty() {
+            let all = for item in plan.items { if !exact_read(item.cmd) { break false } } else { true }
+            if all { cap *= 2 }
+        }
         let text = bounded_output(raw, cap, plan.items, rows)
         pending = record_batch(client_id, plan.items, rows, elapsed, text.len(), raw.len() > text.len() && text.contains("fastsh-out-"))
         return rpc_text(id, text, false, cap)
@@ -51,10 +58,11 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
         let budget = if wait == "" { args.u64_or("wait_ms", 0)? } else { args.u64_or("timeout_ms", 10000)? }
         let start = std.sys.Clock.now()
         let action = args.field("action")?.as_str()?
-        let (text, failed) = session_call(mut sessions, mut serial, SessionRequest {
+        let (message, failed) = session_call(mut sessions, mut serial, SessionRequest {
             action: action.clone(), id: args.str_or("id", "")?,
             cmd: args.str_or("cmd", "")?, cwd: dir, input: args.str_or("input", "")?, wait: wait
         }, budget, if cap == 0 { std.u64.MAX } else { cap })
+        let text = fit_message(message, cap)
         if metrics_on() {
             let verb = match action { "start" | "write" | "read" | "kill" | "list" => "session:$action", _ => "session:unknown" }
             let elapsed = (std.sys.Clock.now()-start)/1000000
@@ -67,7 +75,7 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
     rpc_error(id, -32602, "unknown tool")
 }
 
-priv fn handle_rpc(data: [u8], mut client_id: str, mut default_cap: u64, mut sessions: Vec<Session>, mut serial: u64, mut pending: Option<MetricEvent>) -> str
+priv fn handle_rpc(data: [u8], mut client_id: str, mut default_cap: u64, env_cap: Option<u64>, mut sessions: Vec<Session>, mut serial: u64, mut pending: Option<MetricEvent>) -> str
     needs { std.sys.Net, Workspace, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad } {
     let stream = std.json.Cursor.new(data)
     stream.skip_value()?
@@ -78,22 +86,38 @@ priv fn handle_rpc(data: [u8], mut client_id: str, mut default_cap: u64, mut ses
     if kind != .Number && kind != .Str { return rpc_error("null", -32600, "invalid id") }
     let id = std.text.from_utf8_lossy(key.raw()?)
     let method = doc.field("method")?.as_str()?
+    let current = client_id.clone()
+    let budget = default_cap
+    if doc.opt_field("params")? is .Some(params) {
+        if params.opt_field("_meta")? is .Some(meta) {
+            if meta.opt_field("io.modelcontextprotocol/clientInfo")? is .Some(client) {
+                let (name, cap) = identify_client(client)?
+                current = move name
+                budget = cap
+            }
+        }
+    }
+    if method == "initialize" {
+        if doc.field("params")?.opt_field("clientInfo")? is .Some(client) {
+            let (name, cap) = identify_client(client)?
+            current = move name
+            budget = cap
+        }
+    }
+    if client_id.is_empty() && !current.is_empty() {
+        client_id = current.clone()
+        default_cap = budget
+    }
+    if current.is_empty() { current = "other" }
     match method {
+        "server/discover" => rpc(id, discovery()),
         "initialize" => {
             let params = doc.field("params")?
-            if params.opt_field("clientInfo")? is .Some(client) {
-                let name = std.text.lower(client.str_or("name", "")?)
-                let title = std.text.lower(client.str_or("title", "")?)
-                let label = "$name $title"
-                client_id = if label.contains("codex") { "codex" } else if label.contains("claude") { "claude-code" }
-                    else if label.contains("cursor") { "cursor" } else if label.contains("antigravity") { "antigravity" } else { "unknown" }
-                if label.contains("codex") || label.contains("claude") || label.contains("cursor") { default_cap = 16384 }
-            }
             let version = params.str_or("protocolVersion", "2025-06-18")?
-            rpc(id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fastsh\",\"version\":\"3.2.0\"}}")
+            rpc(id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode(MCP_GUIDE)},\"serverInfo\":{\"name\":\"fastsh\",\"version\":\"3.2.0\"}}")
         },
         "tools/list" => rpc(id, TOOL_LIST),
-        "tools/call" => { call_tool(id, doc.field("params")?, client_id, default_cap, mut sessions, mut serial, mut pending) catch { std.json.Bad { .. } => rpc_error(id, -32602, "invalid tool arguments") } },
+        "tools/call" => { call_tool(id, doc.field("params")?, current, budget, env_cap, mut sessions, mut serial, mut pending) catch { std.json.Bad { .. } => rpc_error(id, -32602, "invalid tool arguments") } },
         "ping" => rpc(id, "{}"),
         _ => rpc_error(id, -32601, "method not found"),
     }
@@ -104,8 +128,9 @@ priv fn serve() -> u8 needs { std.sys.Net, Workspace, std.sys.Process, std.sys.F
     let sessions = Vec.new_linear<Session>()
     defer { Vec.drain_with(move sessions) { move s => stop_session(move s) } }
     let serial: u64 = 0
-    let client_id: str = "unknown"
+    let client_id: str = ""
     let default_cap: u64 = 8800
+    let env_cap: Option<u64> = try std.num.parse_u64((std.sys.Env.var("FASTSH_MAX_OUTPUT_BYTES") ?? "").trim())
     let buf = std.bytes.Bytes.with_capacity(8192)
     let line = std.bytes.Bytes.new()
     loop {
@@ -117,7 +142,7 @@ priv fn serve() -> u8 needs { std.sys.Net, Workspace, std.sys.Process, std.sys.F
             if buf.view_of()[i] != 10 { continue }
             line.push_bytes(buf.view_of()[start..i])
             let pending: Option<MetricEvent> = .None
-            let reply = handle_rpc(line.view_of(), mut client_id, mut default_cap, mut sessions, mut serial, mut pending) catch { std.json.Bad { .. } => rpc_error("null", -32700, "parse error") }
+            let reply = handle_rpc(line.view_of(), mut client_id, mut default_cap, env_cap, mut sessions, mut serial, mut pending) catch { std.json.Bad { .. } => rpc_error("null", -32700, "parse error") }
             if reply != "" { std.sys.Stdio.write_out("$reply\n")? }
             flush_metric(pending)
             line.clear()

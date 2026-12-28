@@ -44,6 +44,10 @@ priv fn metric_id(project: str, command: str) -> str {
     h = h.wrapping_mul(1099511628211)
     let body = command.trim()
     for i in 0..body.len() { h = (h ^ body.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    metric_hex(h)
+}
+
+priv fn metric_hex(h: u64) -> str {
     let digits = "0123456789abcdef"
     let out: str = ""
     for j in 0..16 {
