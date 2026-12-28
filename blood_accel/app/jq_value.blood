@@ -1,0 +1,200 @@
+namespace fastsh_blood
+
+priv struct JqEntry { key: str, value: str }
+
+priv fn jq_type(v: str) -> str {
+    match v.byte(0) {
+        110 => "null", 116 | 102 => "boolean", 34 => "string",
+        91 => "array", 123 => "object", _ => "number",
+    }
+}
+
+priv fn jq_truth(v: str) -> bool { v != "false" && v != "null" }
+
+priv fn jq_string(v: str) -> str fails { JqError } {
+    let c = std.json.Cursor.new(v)
+    c.as_str() catch { std.json.Bad { .. } => { fail JqError { code: 5 } } }
+}
+
+priv fn jq_text(v: str) -> str fails { JqError } {
+    if v.starts_with("\"") { return jq_string(v)? }
+    v.clone()
+}
+
+priv fn jq_compact(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    let quote = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34 { quote = !quote }
+        else if quote && c == 92 { i += 1 }
+        else if !quote && c <= 32 {
+            if i > start { out.push(s[start..i]) }
+            start = i+1
+        }
+        i += 1
+    }
+    if start == 0 { return s.clone() }
+    out.push(s[start..s.len()])
+    move out
+}
+
+priv fn jq_members(v: str) -> Vec<JqEntry> fails { std.json.Bad, JqError } {
+    let items: Vec<JqEntry> = []
+    let c = std.json.Cursor.new(v)
+    if v.starts_with("{") {
+        loop {
+            let .Some(field) = c.next_field()? else { break }
+            let k = std.text.from_utf8_lossy(field.key_raw)
+            let key = if k.contains("\\") { jq_string("\"$k\"")? } else { k.clone() }
+            items.push(JqEntry { key: move key, value: std.text.from_utf8_lossy(field.value.raw()?) })
+            if items.len() > 1000000 { fail JqError { code: 6 } }
+        }
+    } else if v.starts_with("[") {
+        loop {
+            let .Some(elem) = c.next_elem()? else { break }
+            items.push(JqEntry { key: "", value: std.text.from_utf8_lossy(elem.raw()?) })
+            if items.len() > 1000000 { fail JqError { code: 6 } }
+        }
+    } else { fail JqError { code: 5 } }
+    move items
+}
+
+priv fn jq_pack(items: Vec<JqEntry>, object: bool) -> str {
+    let out: str = if object { "{" } else { "[" }
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        if object { out.push(std.json.encode(items[i].key)); out.push(":") }
+        out.push(items[i].value)
+    }
+    out.push(if object { "}" } else { "]" })
+    move out
+}
+
+priv fn jq_get(v: str, key: str) -> str fails { std.json.Bad, JqError } {
+    if v == "null" { return "null" }
+    if !v.starts_with("{") { fail JqError { code: 5 } }
+    let c = std.json.Cursor.new(v)
+    loop {
+        let .Some(field) = c.next_field()? else { break }
+        let k = std.text.from_utf8_lossy(field.key_raw)
+        if k == key && !k.contains("\\") { return std.text.from_utf8_lossy(field.value.raw()?) }
+        if k.contains("\\") && jq_string("\"$k\"")? == key { return std.text.from_utf8_lossy(field.value.raw()?) }
+    }
+    "null"
+}
+
+priv fn jq_position(raw: str, len: u64, fallback: u64, clamp: bool) -> u64 fails { JqError } {
+    if raw == "" { return fallback }
+    let n: Option<i64> = try std.num.parse_i64(raw)
+    let .Some(index) = n else { fail JqError {} }
+    if index < 0 {
+        if index < -len.to_i64() { return if clamp { 0 } else { len } }
+        return (len.to_i64()+index).to_u64()
+    }
+    std.num.min(len, index.to_u64())
+}
+
+priv fn jq_chars(s: str) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    for i in 0..s.len() {
+        if s.is_char_boundary(i) { offsets.push(i) }
+    }
+    offsets.push(s.len())
+    move offsets
+}
+
+priv fn jq_subscript(v: str, node: JqNode) -> str fails { std.json.Bad, JqError } {
+    if v == "null" { return "null" }
+    let spec = node.text
+    if node.op == "index" {
+        if !v.starts_with("[") { fail JqError { code: 5 } }
+        let items = jq_members(v)?
+        let i = jq_position(spec, items.len(), 0, false)?
+        if i == items.len() { return "null" }
+        return items[i].value.clone()
+    }
+    let sep = spec.find(":") ?? 0
+    let from_text = spec[0..sep]
+    let to_text = spec[sep+1..spec.len()]
+    if v.starts_with("\"") {
+        let s = jq_string(v)?
+        let offsets = jq_chars(s)
+        let n = offsets.len()-1
+        let a = jq_position(from_text, n, 0, true)?
+        let b = std.num.max(a, jq_position(to_text, n, n, true)?)
+        return std.json.encode(s[offsets[a]..offsets[b]])
+    }
+    if !v.starts_with("[") { fail JqError { code: 5 } }
+    let items = jq_members(v)?
+    let n = items.len()
+    let a = jq_position(from_text, n, 0, true)?
+    let b = jq_position(to_text, n, n, true)?
+    let out: str = "["
+    if b > a {
+        for i in a..b {
+            if i > a { out.push(",") }
+            out.push(items[i].value)
+        }
+    }
+    out.push("]")
+    move out
+}
+
+priv fn jq_num(s: str) -> i64 fails { JqError } {
+    let parsed: Option<i64> = try std.num.parse_i64(s)
+    let .Some(n) = parsed else { fail JqError { code: 5 } }
+    n
+}
+
+priv fn jq_binary(op: str, a: str, b: str) -> str fails { JqError, std.json.Bad } {
+    if op == "and" { return std.json.encode(jq_truth(a) && jq_truth(b)) }
+    if op == "or" { return std.json.encode(jq_truth(a) || jq_truth(b)) }
+    if op == "==" || op == "!=" {
+        let same = if a.starts_with("\"") && b.starts_with("\"") { jq_string(a)? == jq_string(b)? } else { a == b }
+        return std.json.encode(same == (op == "=="))
+    }
+    if op == "+" {
+        if a == "null" { return b.clone() }
+        if b == "null" { return a.clone() }
+        if a.starts_with("\"") && b.starts_with("\"") {
+            let x = jq_string(a)?
+            let y = jq_string(b)?
+            return std.json.encode("$x$y")
+        }
+        if a.starts_with("[") && b.starts_with("[") {
+            if a == "[]" { return b.clone() }
+            if b == "[]" { return a.clone() }
+            return "${a[0..a.len()-1]},${b[1..b.len()]}"
+        }
+        if a.starts_with("{") && b.starts_with("{") {
+            let items = jq_members(a)?
+            let indices: Map<str, u64> = Map.new()
+            for i in 0..items.len() { indices.insert(items[i].key.clone(), i) }
+            for field in jq_members(b)? {
+                if indices.lookup(field.key) is .Some(i) { items[i].value = field.value.clone() }
+                else { items.push(field.clone()) }
+            }
+            return jq_pack(items, true)
+        }
+    }
+    if a.starts_with("\"") && b.starts_with("\"") {
+        let x = jq_string(a)?
+        let y = jq_string(b)?
+        return match op {
+            "<" => std.json.encode(x < y), ">" => std.json.encode(x > y),
+            "<=" => std.json.encode(x <= y), ">=" => std.json.encode(x >= y),
+            _ => { fail JqError { code: 5 } },
+        }
+    }
+    let x = jq_num(a)?
+    let y = jq_num(b)?
+    if op == "/" && y != 0 && !(x == std.i64.MIN && y == -1) && x%y != 0 {
+        return std.json.encode(x.to_f64()/y.to_f64())
+    }
+    let result = math_op(op, x, y) catch { Unsupported { .. } => { fail JqError { code: 5 } } }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" { return std.json.encode(result != 0) }
+    std.json.encode(result)
+}

@@ -1,0 +1,143 @@
+namespace fastsh_blood
+
+priv fn awk_sub(re: regex.Matcher, s: str, repl: str, global: bool) -> (str,u64) fails { AwkError } {
+    let out: str = ""
+    let start: u64 = 0
+    let pos: u64 = 0
+    let count: u64 = 0
+    let nonempty = false
+    while pos <= s.len() {
+        let .Some(hit) = re.find_bytes_at(s,pos) else { break }
+        let empty = hit.lo == hit.hi
+        if !(empty && nonempty && hit.lo == start) {
+            out.push(s[start..hit.lo])
+            let i: u64 = 0
+            let literal: u64 = 0
+            while i < repl.len() {
+                let c = repl.byte(i)
+                if c == 38 || (c == 92 && i+1 < repl.len() && (repl.byte(i+1) == 38 || repl.byte(i+1) == 92)) {
+                    out.push(repl[literal..i])
+                    if c == 38 { out.push(s[hit.lo..hit.hi]) }
+                    else { i += 1; out.push(repl[i..i+1]) }
+                    literal = i+1
+                }
+                i += 1
+                if out.len() > 16777216 { fail AwkError {} }
+            }
+            out.push(repl[literal..repl.len()])
+            start = hit.hi
+            count += 1
+            if !global { break }
+        }
+        nonempty = !empty
+        pos = hit.hi
+        if empty {
+            pos += 1
+            while pos < s.len() && !s.is_char_boundary(pos) { pos += 1 }
+        }
+    }
+    out.push(s[start..s.len()])
+    (move out,count)
+}
+
+priv fn awk_offset(s: str, n: f64) -> u64 {
+    if n <= 0.0 { return 0 }
+    if n >= s.len().to_f64() { return s.len() }
+    let left = n.to_u64()
+    let i: u64 = 0
+    while i < s.len() && left > 0 {
+        i += 1
+        while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+        left -= 1
+    }
+    i
+}
+
+priv fn awk_args(p: AwkCode, ids: Vec<u64>, mut st: AwkState, d: u64) -> Vec<AwkValue> needs { Workspace, std.sys.Fs } fails { AwkError } {
+    let args: Vec<AwkValue> = []
+    for id in ids { args.push(awk_eval(p,id,mut st,d+1)?) }
+    move args
+}
+
+priv fn awk_call(p: AwkCode, node: AwkNode, mut st: AwkState, d: u64) -> AwkValue needs { Workspace, std.sys.Fs } fails { AwkError } {
+    let name = node.word
+    let ids = node.children
+    let n = ids.len()
+    if name == "fflush" || name == "close" {
+        if n > 1 || (name == "close" && n == 0) { fail AwkError {} }
+        let file = if n == 0 { "" } else { awk_eval(p,ids[0],mut st,d+1)?.text }
+        if name == "fflush" && file == "" { awk_flush_all(mut st)?; return awk_number(0.0) }
+        let found = st.writers.contains(file)
+        if found { awk_flush(mut st,file,name == "close")? }
+        if name == "close" && st.readers.remove(file).is_some() { return awk_number(0.0) }
+        return awk_number(if found { 0.0 } else { -1.0 })
+    }
+    if name == "length" {
+        if n == 0 { return awk_number(std.text.char_count(st.record).to_f64()) }
+        if n != 1 { fail AwkError {} }
+        let arg = p.nodes[ids[0]]
+        if arg.op == "var" && st.sizes.lookup(arg.word) is .Some(count) { return awk_number(count.to_f64()) }
+        let value = awk_eval(p,ids[0],mut st,d+1)?
+        return awk_number(std.text.char_count(value.text).to_f64())
+    }
+    if n == 0 { fail AwkError {} }
+    if name == "split" && (n == 2 || n == 3) {
+        let text = awk_eval(p,ids[0],mut st,d+1)?
+        let dest = p.nodes[ids[1]]
+        if dest.op != "var" { fail AwkError {} }
+        let fs = if n == 3 { awk_pattern(p,ids[2],mut st,d+1)? } else { awk_var(st,"FS").text }
+        let parts = awk_split(mut st,text.text,fs)?
+        awk_clear(mut st,dest.word)
+        for i in 0..parts.len() { awk_write(mut st,"${dest.word}[${i+1}",awk_input(parts[i]))? }
+        return awk_number(parts.len().to_f64())
+    }
+    if (name == "sub" || name == "gsub") && (n == 2 || n == 3) {
+        let pattern = awk_pattern(p,ids[0],mut st,d+1)?
+        let replacement = awk_eval(p,ids[1],mut st,d+1)?
+        let dest = if n == 3 { awk_target(p,ids[2],mut st,d+1)? } else { "#0" }
+        let value = awk_read(mut st,dest)?
+        let re = awk_re(mut st,pattern)?
+        let (s,count) = awk_sub(st.regexes[re],value.text,replacement.text,name == "gsub")?
+        if count > 0 { awk_write(mut st,dest,awk_string(s))? }
+        return awk_number(count.to_f64())
+    }
+    if name == "match" && n == 2 {
+        let value = awk_eval(p,ids[0],mut st,d+1)?
+        let pattern = awk_pattern(p,ids[1],mut st,d+1)?
+        let re = awk_re(mut st,pattern)?
+        let start: f64 = 0.0
+        let length: f64 = -1.0
+        if st.regexes[re].find_bytes_at(value.text,0) is .Some(hit) {
+            start = std.text.char_count(value.text[0..hit.lo]).to_f64()+1.0
+            length = std.text.char_count(value.text[hit.lo..hit.hi]).to_f64()
+        }
+        st.vars.insert("RSTART",awk_number(start))
+        st.vars.insert("RLENGTH",awk_number(length))
+        return awk_number(start)
+    }
+    let args = awk_args(p,ids,mut st,d)?
+    let s = args[0].text
+    match name {
+        "toupper" => awk_string(std.text.upper(s)),
+        "tolower" => awk_string(std.text.lower(s)),
+        "index" if n == 2 => {
+            let found: Option<u64> = try s.find(args[1].text)
+            if found is .Some(i) { return awk_number(std.text.char_count(s[0..i]).to_f64()+1.0) }
+            awk_number(0.0)
+        },
+        "substr" if n == 2 || n == 3 => {
+            let start = awk_offset(s,awk_num(args[1])-1.0)
+            let end = if n == 3 { start+awk_offset(s[start..s.len()],awk_num(args[2])) } else { s.len() }
+            awk_string(s[start..end].clone())
+        },
+        "sprintf" => awk_string(awk_format(args)?),
+        "int" => awk_number(std.f64.trunc(awk_num(args[0]))),
+        "sin" => awk_number(std.f64.sin(awk_num(args[0]))),
+        "cos" => awk_number(std.f64.cos(awk_num(args[0]))),
+        "sqrt" => awk_number(std.f64.sqrt(awk_num(args[0]))),
+        "exp" => awk_number(std.f64.exp(awk_num(args[0]))),
+        "log" => awk_number(std.f64.ln(awk_num(args[0]))),
+        "atan2" if n == 2 => awk_number(std.f64.atan2(awk_num(args[0]),awk_num(args[1]))),
+        _ => { fail AwkError {} },
+    }
+}

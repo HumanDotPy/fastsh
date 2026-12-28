@@ -1,0 +1,133 @@
+namespace fastsh_blood
+
+priv fn search_prefix(mut out: str, file: str, row: u64, number: bool, marker: str) {
+    if !file.is_empty() { out.push(file); out.push(marker) }
+    if number { out.push("$row$marker") }
+}
+
+priv fn search_row(mut out: str, file: str, row: u64, number: bool, marker: str, line: str,
+    opts: SearchOptions, terminated: bool) {
+    search_prefix(mut out, file, row, number, marker)
+    let stop = if line.ends_with("\r") { line.len()-1 } else { line.len() }
+    let content = line[0..stop]
+    if opts.max_columns is .Some(max) {
+        if max > 0 && (line.len() > max || (terminated && line.len() == max)) {
+            if opts.max_preview {
+                let cut = content.floor_char_boundary(std.num.min(content.len(),max))
+                out.push(content[0..cut])
+                out.push("[...]\n")
+            } else if marker == "-" {
+                out.push("[Omitted long context line]\n")
+            } else {
+                out.push("[Omitted long matching line]\n")
+            }
+            return
+        }
+    }
+    out.push(content)
+    out.push("\n")
+}
+
+// Walk backwards only as far as the previous emitted group. Overlapping
+// context windows never need an input-sized line index or a second copy.
+priv fn prior_context(text: str, start: u64, row: u64, floor: u64, opts: SearchOptions,
+    file: str, mut out: str) {
+    let pos = start
+    let n: u64 = 0
+    while pos > floor && n < opts.before {
+        pos -= 1
+        while pos > floor && text.byte(pos-1) != 10 { pos -= 1 }
+        n += 1
+    }
+    if !out.is_empty() && (floor == 0 || pos > floor) { out.push("--\n") }
+    while pos < start {
+        let end = text.find_from("\n", pos) ?? start
+        search_row(mut out, file, row-n, opts.number, "-", text[pos..end], opts, end < text.len())
+        n -= 1
+        pos = end+1
+    }
+}
+
+priv fn search_matches(re: regex.Matcher, line: str, opts: SearchOptions, file: str, row: u64, mut out: str) -> u64 {
+    let pos: u64 = 0
+    let n: u64 = 0
+    while pos < line.len() {
+        let .Some(hit) = re.find_bytes_at(line, pos) else { break }
+        if hit.lo == hit.hi {
+            pos = hit.hi+1
+            while pos < line.len() && !line.is_char_boundary(pos) { pos += 1 }
+            continue
+        }
+        pos = hit.hi
+        if !line.is_char_boundary(hit.lo) || !line.is_char_boundary(hit.hi) { continue }
+        n += 1
+        if !opts.count { search_row(mut out, file, row, opts.number, ":", line[hit.lo..hit.hi], opts, false) }
+    }
+    n
+}
+
+priv fn search_lines(opts: SearchOptions, matcher: Option<regex.Matcher>, text: str, path: str, file: str,
+    mut out: str) -> bool {
+    let pattern = opts.patterns[0]
+    let context = (opts.before != 0 || opts.after != 0) && !opts.count && !opts.only && !opts.list
+    let fast = !context && matcher.is_none() && !opts.invert && !pattern.is_empty() && !pattern.contains("\n")
+    let i: u64 = 0
+    let row: u64 = 1
+    let matched: u64 = 0
+    let occurrences: u64 = 0
+    let remaining: u64 = 0
+    let floor: u64 = 0
+    while i < text.len() && (matched < opts.limit || remaining > 0) {
+        let start = i
+        let end: u64 = 0
+        if fast {
+            let pos = text.find_from(pattern, i) ?? text.len()
+            if pos == text.len() { break }
+            end = text.find_from("\n", pos) ?? text.len()
+            if !opts.count && !opts.list && !opts.quiet {
+                start = pos
+                while start > i && text.byte(start-1) != 10 { start -= 1 }
+                if opts.number { for k in i..start { if text.byte(k) == 10 { row += 1 } } }
+            }
+        } else {
+            end = text.find_from("\n", i) ?? text.len()
+            let stop = if end > i && text.byte(end-1) == 13 { end-1 } else { end }
+            let line = text[i..stop]
+            let hit = if matcher is .Some(re) { re.is_match_bytes_at(line, 0) } else { line.contains(pattern) }
+            if matched == opts.limit || hit == opts.invert {
+                if remaining > 0 {
+                    search_row(mut out, file, row, opts.number, "-", text[i..end], opts, end < text.len())
+                    remaining -= 1
+                    floor = end+1
+                }
+                i = end+1
+                row += 1
+                continue
+            }
+        }
+        matched += 1
+        if opts.quiet { return true }
+        if opts.list { out.push("$path\n"); break }
+        if opts.only {
+            if !opts.invert && matcher is .Some(re) {
+                let stop = if end > start && text.byte(end-1) == 13 { end-1 } else { end }
+                occurrences += search_matches(re, text[start..stop], opts, file, row, mut out)
+            }
+        } else if !opts.count {
+            if context {
+                prior_context(text, start, row, floor, opts, file, mut out)
+                remaining = opts.after
+                floor = end+1
+            }
+            search_row(mut out, file, row, opts.number, ":", text[start..end], opts, end < text.len())
+        }
+        row += 1
+        i = end+1
+    }
+    if opts.count && !opts.list && !opts.quiet && (matched != 0 || opts.tool == "grep") {
+        let n = if opts.only && opts.tool == "rg" { occurrences } else { matched }
+        search_prefix(mut out, file, 0, false, ":")
+        out.push("$n\n")
+    }
+    matched > 0
+}

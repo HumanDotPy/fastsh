@@ -75,6 +75,44 @@ sha256sum text
 sha384sum text
 sha512sum text""".splitlines()
 
+# Keep the registry smoke set separate from option and pipeline coverage.
+FEATURES = r"""xargs -n1 -P2 -t echo item <text
+xargs -I{} echo 'item={}' <text
+xargs -0 -n1 echo <nul-list
+xargs -r echo skip <empty
+xargs -n1 printf '<%s>\n' <quoted
+find . -maxdepth 1 -type f \( -name text -o -name extra \)
+find . -type f -size +0c -name 'sample.*' -print0
+find . -type f -newermt @0 -name text -exec echo '{}' \;
+find . -type f -name 'sample.*' -exec echo '{}' +
+find . -type f -name 'sample.*' -print0 | xargs -0 -n1 echo
+fd -t f --changed-within 1d text
+stat -c '%s %h %F %n %a' text empty
+stat --printf '%n\t%s\n' extra
+stat -l text
+compact chatter
+sort -t: -k2,2n -k1,1 words
+sort -V versions
+sort -nru numbers
+sort -r text extra
+printf '+5\n3\n' | sort -n
+printf '90071992547409931\n90071992547409930\n' | sort -nu
+printf '2000K\n1M\n5\n-1K\n' | sort -h
+printf '1.10\n1.9\n1.0~rc1\n1.0\n1.0.1\n' | sort -V
+printf 'x 1.10\ny 1.9\nz 1.10\n' | sort -k2V
+printf '1.01\n1.1\n' | sort -Vu
+printf 'b\nA\na\nB\n_\n' | sort -f
+printf 'a  2\nb 1\n' | sort -b -k2,2
+printf '2 b\n1 x\n2 a\n' | sort -s -k1,1
+awk 'BEGIN {print 1/3}'
+awk '{n+=length($1)} END {print n}' text
+awk -F: '{sum[$1]+=$2} END {print sum["a"]}' words
+jq -c 'sort_by(.n) | map(.name)' array.json
+sed -n '1,2s/a/A/gp' text
+rg -M 3 alpha text
+cut -d: -f2 words
+tr a-z A-Z <text""".splitlines()
+
 
 def run(exe: Path, folder: Path, script: str) -> tuple[int, str, str]:
     folder.mkdir()
@@ -83,6 +121,14 @@ def run(exe: Path, folder: Path, script: str) -> tuple[int, str, str]:
         (folder / "extra").write_bytes(b"abc\n")
         (folder / "sample.json").write_bytes(b'{"x":42}')
         (folder / "sample.rs").write_bytes(b"pub fn demo() {}\n")
+        (folder / "empty").write_bytes(b"")
+        (folder / "quoted").write_bytes(b"'a b' c\\ d\n")
+        (folder / "nul-list").write_bytes(b"a b\0c\0")
+        (folder / "words").write_bytes(b"a:10\nb:2\na:2\n")
+        (folder / "numbers").write_bytes(b"11\n2\n2\n-1\n")
+        (folder / "versions").write_bytes(b"v10\nv2\nv1\n")
+        (folder / "chatter").write_bytes(b"\x1b[32mready\x1b[0m\n" * 5 + b"error: stop\n")
+        (folder / "array.json").write_bytes(b'[{"name":"b","n":2},{"name":"a","n":1}]')
         proc = subprocess.run(
             [exe, "run", "--json", "--no-stdin", "--cwd", folder, "--", script],
             capture_output=True,
@@ -110,12 +156,12 @@ def main() -> None:
         raise ValueError(f"Update the command examples for {sorted(mismatch)}")
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "case"
-        for script in COMMANDS:
+        for script in COMMANDS + FEATURES:
             reference = run(opts.baseline.resolve(strict=True), folder, script)
             candidate = run(opts.exe.resolve(strict=True), folder, script)
             if reference != candidate:
                 raise ValueError(f"Different CLI output for {script!r}")
-    print(f"{len(names)} registered commands matched")
+    print(f"{len(names)} registered commands and {len(FEATURES)} feature cases matched")
 
 
 if __name__ == "__main__":

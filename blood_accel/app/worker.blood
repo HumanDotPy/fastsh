@@ -69,7 +69,7 @@ priv fn stream_commands(script: str) -> u8
             env = std.sys.EnvMap.set(move env, a[a.len()-1], value.trim()) catch { std.Malformed { .. } => { return 2 } }
             continue
         }
-        let .Some(row) = local_command(env, a, cwd, "", 86400000)? else { return 2 }
+        let .Some(row) = local_leaf(env, a, cwd, "", 86400000, false)? else { return 2 }
         if !row.stdout.is_empty() { std.sys.Stdio.write_out(row.stdout)? }
         if !line.silent && !row.stderr.is_empty() { std.sys.Stdio.write_err_bytes(row.stderr)? }
         status = row.exit_code

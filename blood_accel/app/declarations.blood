@@ -1,0 +1,231 @@
+namespace fastsh_blood
+
+priv struct Declaration {
+    name: str
+    owner: str = ""
+    member: bool = false
+    level: u64 = 0
+    row: u64 = 0
+    visible: bool = true
+}
+
+priv fn source_ext(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47 || path.byte(i) == 92 { break }
+        if path.byte(i) == 46 { return std.text.lower(path[i+1..path.len()]) }
+    }
+    ""
+}
+
+priv fn markdown_source(ext: str) -> bool {
+    match ext { "md" | "mdx" | "markdown" | "mdown" | "mkd" => true, _ => false }
+}
+
+priv fn js_source(ext: str) -> bool {
+    match ext { "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => true, _ => false }
+}
+
+priv fn c_source(ext: str) -> bool {
+    match ext { "cpp" | "cc" | "cxx" | "h" | "hpp" | "c" | "hh" => true, _ => false }
+}
+
+priv fn known_source(ext: str) -> bool {
+    match ext {
+        "rs" | "blood" | "py" | "pyi" | "go" | "cs" | "java" | "kt" | "kts" |
+        "rb" | "lua" | "luau" => true,
+        _ => markdown_source(ext) || js_source(ext) || c_source(ext),
+    }
+}
+
+priv fn source_word(c: u8) -> bool { identifier(c) || decimal(c) || c == 36 || c >= 128 }
+
+priv fn decl_word(s: str, mut i: u64) -> str from {} {
+    spaces(s, mut i)
+    let start = i
+    while i < s.len() && source_word(s.byte(i)) { i += 1 }
+    s[start..i].clone()
+}
+
+priv fn skip_group(s: str, mut i: u64, left: u8, right: u8) {
+    if i >= s.len() || s.byte(i) != left { return }
+    let depth: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == left { depth += 1 }
+        if c == right { depth -= 1; if depth == 0 { break } }
+    }
+    spaces(s, mut i)
+}
+
+priv fn source_indent(line: str) -> u64 {
+    let n: u64 = 0
+    spaces(line, mut n)
+    n
+}
+
+priv fn heading(line: str, mut fence: str) -> Option<Declaration> {
+    let pos = source_indent(line)
+    if pos > 3 || pos == line.len() { return .None }
+    let marker = line.byte(pos)
+    let end = pos+1
+    while end < line.len() && line.byte(end) == marker { end += 1 }
+    let n = end-pos
+    if (marker == 96 || marker == 126) && n >= 3 {
+        let rest = line[end..line.len()].trim()
+        if fence.is_empty() {
+            if marker != 96 || !rest.contains("`") { fence = line[pos..end].clone() }
+        } else if marker == fence.byte(0) && n >= fence.len() && rest.is_empty() { fence = "" }
+        return .None
+    }
+    if !fence.is_empty() || marker != 35 || n > 6 || end == line.len() || line.byte(end) > 32 { return .None }
+    let title = line[end..line.len()].trim()
+    let last = title.len()
+    while last > 0 && title.byte(last-1) == 35 { last -= 1 }
+    if last > 0 && title.byte(last-1) > 32 { last = title.len() }
+    if last == 0 { return .None }
+    .Some(Declaration { name: title[0..last].trim().clone(), level: n })
+}
+
+priv fn impl_name(s: str, at: u64) -> str {
+    let i = at
+    skip_group(s, mut i, 60, 62)
+    let found: Option<u64> = try s.find_from(" for ", i)
+    if found is .Some(pos) { i = pos+5 }
+    while i < s.len() && (s.byte(i) == 38 || s.byte(i) == 32) { i += 1 }
+    let name = decl_word(s, mut i)
+    while i+1 < s.len() && s.byte(i) == 58 && s.byte(i+1) == 58 {
+        i += 2
+        name = decl_word(s, mut i)
+    }
+    move name
+}
+
+priv fn ruby_decl(s: str) -> Option<Declaration> {
+    let i: u64 = 0
+    let kind = decl_word(s, mut i)
+    if kind != "class" && kind != "module" && kind != "def" { return .None }
+    spaces(s, mut i)
+    let start = i
+    while i < s.len() && s.byte(i) > 32 && s.byte(i) != 40 { i += 1 }
+    if start == i { return .None }
+    .Some(Declaration { name: s[start..i].clone() })
+}
+
+// Extract the member immediately preceding a call signature or C# property body.
+// Keep prototypes available for qualified lookup without showing them as definitions.
+priv fn member_decl(ext: str, s: str, offset: u64) -> Option<Declaration> {
+    let js = js_source(ext)
+    let cpp = c_source(ext)
+    if !js && !cpp && ext != "cs" && ext != "java" && ext != "kt" && ext != "kts" { return .None }
+    let i = offset
+    let count: u64 = 0
+    let owner: str = ""
+    while i < s.len() {
+        spaces(s, mut i)
+        if i == s.len() { break }
+        let c = s.byte(i)
+        if c == 42 || c == 38 || c == 126 { i += 1; continue }
+        let name = decl_word(s, mut i)
+        match name {
+            "" | "if" | "else" | "while" | "for" | "switch" | "return" | "new" | "throw" |
+            "catch" | "using" | "lock" | "foreach" | "await" | "import" | "case" | "do" |
+            "delete" | "yield" | "typeof" | "sizeof" | "super" | "this" => { return .None },
+            _ => {},
+        }
+        count += 1
+        spaces(s, mut i)
+        skip_group(s, mut i, 60, 62)
+        while i+1 < s.len() && s.byte(i) == 91 && s.byte(i+1) == 93 { i += 2; spaces(s, mut i) }
+        if i == s.len() { return .None }
+        if s.byte(i) == 63 { i += 1; spaces(s, mut i); if i == s.len() { return .None } }
+        if i+1 < s.len() && s.byte(i) == 58 && s.byte(i+1) == 58 {
+            owner = move name
+            i += 2
+            continue
+        }
+        if s.byte(i) == 40 || (ext == "cs" && count > 1 && (s.byte(i) == 123 || s[i..s.len()].starts_with("=>"))) {
+            if count == 1 && s.ends_with(";") && !cpp { return .None }
+            if js && (s.ends_with(";") || s.contains(" = ") && !s.contains("=>")) { return .None }
+            let prototype = cpp && s.ends_with(";")
+            return .Some(Declaration { name: move name, owner: move owner,
+                member: prototype || js || (!cpp && count == 1),
+                visible: !prototype && !js && (!cpp || s.ends_with("{") || s.ends_with(")")) })
+        }
+    }
+    .None
+}
+
+priv fn code_decl(ext: str, line: str) -> Option<Declaration> {
+    let indent = source_indent(line)
+    if indent >= line.len() { return .None }
+    let s = line.trim()
+    if s.is_empty() || s.starts_with("//") || s.starts_with("#") || s.starts_with("--") { return .None }
+    if ext == "rb" { return ruby_decl(s) }
+    let i: u64 = 0
+    let exported = false
+    let kind = decl_word(s, mut i)
+    loop {
+        spaces(s, mut i)
+        match kind {
+            "pub" => { skip_group(s, mut i, 40, 41) },
+            "export" => { exported = true },
+            "const" if s[i..s.len()].starts_with("fn ") || s[i..s.len()].starts_with("unsafe fn ") => {},
+            "extern" => {
+                if i < s.len() && s.byte(i) == 34 {
+                    let end = s.find_from("\"", i+1) ?? s.len()
+                    if end == s.len() { return .None }
+                    i = end+1
+                }
+            },
+            "async" | "unsafe" => {},
+            "priv" | "public" | "protected" | "private" | "internal" | "override" | "async" |
+            "unsafe" | "default" | "abstract" | "virtual" | "sealed" | "final" | "partial" |
+            "open" | "data" | "suspend" | "inline" | "local" | "readonly" | "static" if ext != "rs" => {},
+            _ => { break },
+        }
+        kind = decl_word(s, mut i)
+    }
+    let owner: str = ""
+    let name: str = ""
+    let visible = true
+    match kind {
+        "impl" => { name = impl_name(s, i) },
+        "val" | "var" if ext == "kt" || ext == "kts" => { name = decl_word(s, mut i) },
+        "func" => {
+            if i < s.len() && s.byte(i) == 40 {
+                i += 1
+                while i < s.len() && s.byte(i) != 41 && s.byte(i) != 91 {
+                    if identifier(s.byte(i)) { owner = decl_word(s, mut i) } else { i += 1 }
+                }
+                let end = s.find_from(")", i) ?? s.len()
+                if end == s.len() { return .None }
+                i = end+1
+            }
+            name = decl_word(s, mut i)
+        },
+        "macro_rules" if i < s.len() && s.byte(i) == 33 => { i += 1; name = decl_word(s, mut i) },
+        "fn" | "def" | "struct" | "class" | "type" | "trait" | "enum" | "mod" |
+        "interface" | "namespace" | "function" | "record" | "object" | "fun" |
+        "service" | "layer" | "union" | "typealias" | "extension" | "static" | "const" => {
+            if kind == "function" && i < s.len() && s.byte(i) == 42 { i += 1 }
+            name = decl_word(s, mut i)
+            if name == "mut" || name == "class" || name == "struct" { name = decl_word(s, mut i) }
+            if kind == "const" && js_source(ext) { visible = exported || s.contains("=>") }
+            if kind == "const" && c_source(ext) { return member_decl(ext, s, 0) }
+        },
+        _ => {
+            if exported && !kind.is_empty() { return .Some(Declaration { name: move kind }) }
+            return member_decl(ext, s, 0)
+        },
+    }
+    if name.is_empty() { return .None }
+    if ext == "go" { visible = indent == 0 && (kind == "type" || kind == "func") }
+    else if c_source(ext) || !known_source(ext) { visible = indent == 0 }
+    else if ext == "rs" || ext == "py" || ext == "pyi" || js_source(ext) || ext == "lua" || ext == "luau" {
+        visible = visible && indent <= 4
+    }
+    .Some(Declaration { name: move name, owner: move owner, visible: visible })
+}

@@ -1,0 +1,189 @@
+namespace fastsh_blood
+
+priv struct XargsPlan {
+    base: Vec<str> = []
+    marker: str = ""
+    count: u64 = 4096
+    width: u64 = 1
+    trace: bool = false
+    skip_empty: bool = false
+    zero: bool = false
+    help: bool = false
+}
+
+priv fn xargs_options(a: Vec<str>, env: std.sys.EnvMap) -> Option<XargsPlan> {
+    let plan = XargsPlan {}
+    let pos: u64 = 1
+    while pos < a.len() {
+        let arg = a[pos]
+        if arg == "-" || !arg.starts_with("-") { break }
+        pos += 1
+        if arg == "--" { break }
+        let word = arg.clone()
+        if arg.starts_with("--") {
+            let end = arg.find("=") ?? arg.len()
+            word = match arg[0..end] {
+                "--null" => "-0", "--verbose" => "-t", "--no-run-if-empty" => "-r",
+                "--help" => "-h", "--max-args" => "-n", "--max-procs" => "-P",
+                "--replace" => "-I", _ => { return .None },
+            }
+            if end < arg.len() {
+                if end+1 == arg.len() || (word != "-n" && word != "-I" && word != "-P") { return .None }
+                word.push(arg[end+1..arg.len()])
+            }
+        }
+        let i: u64 = 1
+        while i < word.len() {
+            let flag = word.byte(i)
+            i += 1
+            match flag {
+                '0' => plan.zero = true,
+                'r' => plan.skip_empty = true,
+                't' => plan.trace = true,
+                'h' => plan.help = true,
+                'I' | 'P' | 'n' => {
+                    let value = if i < word.len() { word[i..word.len()].clone() }
+                        else { pos += 1; arg_at(a,pos-1) }
+                    if value.is_empty() { return .None }
+                    if flag == 'I' { plan.marker = move value }
+                    else {
+                        let n: Option<u64> = try std.num.parse_u64(value)
+                        let .Some(limit) = n else { return .None }
+                        if flag == 'P' {
+                            let cpus = std.num.parse_u64(env.get("NUMBER_OF_PROCESSORS") ?? "4") ?? 4
+                            plan.width = std.num.clamp(if limit == 0 { cpus } else { limit },1,16)
+                        } else if limit == 0 { return .None }
+                        else { plan.count = limit }
+                    }
+                    break
+                },
+                _ => { return .None },
+            }
+        }
+    }
+    if pos < a.len() { plan.base = a.slice(pos,a.len()) }
+    else {
+        plan.base.push("echo")
+        if !plan.marker.is_empty() { plan.base.push(plan.marker.clone()) }
+    }
+    .Some(move plan)
+}
+
+// Keep only the current group of invocations in memory. Quotes and
+// backslashes affect item boundaries, never invoke a second shell parser.
+priv fn xargs_next(input: str, mut pos: u64, plan: XargsPlan) -> Option<str> {
+    if plan.zero || !plan.marker.is_empty() {
+        let sep = if plan.zero { "\u{0}" } else { "\n" }
+        while pos < input.len() {
+            let start = pos
+            let end = input.find_from(sep,pos) ?? input.len()
+            pos = if end == input.len() { end } else { end+1 }
+            if !plan.zero { while end > start && input.byte(end-1) == 13 { end -= 1 } }
+            if end == start || (!plan.zero && input[start..end].trim().is_empty()) { continue }
+            let raw = input[start..end]
+            let stop = raw.find("\u{0}") ?? raw.len()
+            return .Some(raw[0..stop].clone())
+        }
+        return .None
+    }
+    let quote: u8 = 0
+    let item: str = ""
+    let escaped = false
+    while pos < input.len() {
+        let start = pos
+        let b = input.byte(pos)
+        pos += 1
+        while pos < input.len() && (input.byte(pos) & 192) == 128 { pos += 1 }
+        if escaped { escaped = false }
+        else if b == 92 && quote != 39 { escaped = true; continue }
+        else if quote != 0 {
+            if quote == b { quote = 0; continue }
+        } else if b == 39 || b == 34 { quote = b; continue }
+        else if b == 32 || (b >= 9 && b <= 13) || (b >= 128 && input[start..pos].trim().is_empty()) {
+            if item.is_empty() { continue }
+            break
+        }
+        item.push(input[start..pos])
+    }
+    if item.is_empty() { return .None }
+    let found: Option<u64> = try item.find("\u{0}")
+    if found is .Some(stop) { return .Some(item[0..stop].clone()) }
+    .Some(move item)
+}
+
+priv fn xargs_invoke(env: std.sys.EnvMap, argv: Vec<str>, cwd: str, ms: u64) -> JobResult
+    needs { Workspace, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let name = argv[0]
+    let root = Workspace.root()
+    if root != "" && !stage_allowed(Stage { argv: argv.clone() },cwd,root) {
+        return error_text(1,"xargs: denied by root fence")
+    }
+    if name == "xargs" { return error_text(1,"xargs: recursive invocation") }
+    if builtin_name(name) || name == "egrep" || name == "fgrep" {
+        let result = local_leaf(env,argv,cwd,"",ms,false) catch {
+            std.sys.IoError { .. } => { return error_text(1,"xargs: $name: file operation failed") }
+        }
+        return result ?? error_text(1,"xargs: $name: invalid arguments")
+    }
+    if root != "" || name.is_empty() { return error_text(127,"xargs: command unavailable") }
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(command_env(env))
+    cmd.stdout = .Capture
+    std.sys.in_dir(mut cmd,cwd)
+    std.sys.timeout(mut cmd,std.num.min(ms,86400000)*1000000)
+    child(cmd)
+}
+
+priv fn xargs_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, input: str, ms: u64) -> JobResult
+    needs { Workspace, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(plan) = xargs_options(a,env) else { return error_text(1,"xargs: invalid option or argument") }
+    if plan.help { return ok_text("Usage: xargs [OPTIONS] [COMMAND [INITIAL-ARGS...]]\nBuild and execute command lines from standard input.\n  -0 --null  -r --no-run-if-empty  -t --verbose  -n --max-args  -P --max-procs  -I --replace\n") }
+    let started = std.sys.Clock.now()
+    let overhead: u64 = 0
+    for i in 1..plan.base.len() { overhead += plan.base[i].len()+3 }
+    let pos: u64 = 0
+    let pending = xargs_next(input,mut pos,plan)
+    let first = !plan.skip_empty && plan.marker.is_empty()
+    let result = JobResult {}
+    while first || pending.is_some() {
+        let jobs: Vec<Vec<str>> = []
+        while jobs.len() < plan.width && (first || pending.is_some()) {
+            first = false
+            let argv: Vec<str> = []
+            if !plan.marker.is_empty() {
+                let .Some(item) = std.mem.replace(mut pending,.None) else { break }
+                for arg in plan.base { argv.push(arg.replace(plan.marker,item)) }
+                pending = xargs_next(input,mut pos,plan)
+            } else {
+                argv = plan.base.clone()
+                let size = overhead
+                while argv.len()-plan.base.len() < plan.count {
+                let .Some(item) = std.mem.replace(mut pending,.None) else { break }
+                    size += item.len()+3
+                    if argv.len() > plan.base.len() && size > 16384 { pending = .Some(move item); break }
+                    argv.push(move item)
+                    pending = xargs_next(input,mut pos,plan)
+                }
+            }
+            jobs.push(move argv)
+        }
+        let elapsed = (std.sys.Clock.now()-started)/1000000
+        if elapsed >= ms { result.timed_out = true; result.exit_code = 124; break }
+        let rows: Vec<JobResult> = if jobs.len() == 1 { [xargs_invoke(env,jobs[0],cwd,ms-elapsed)] }
+            else { std.tasks.par_map(jobs.view_of()) { argv => xargs_invoke(env,argv,cwd,ms-elapsed) } }
+        for i in 0..rows.len() {
+            let row = rows[i]
+            if plan.trace { result.stderr.push(std.text.join(jobs[i]," ")); result.stderr.push("\n") }
+            result.stdout.push(row.stdout)
+            result.stderr.push(row.stderr)
+            if row.timed_out { result.timed_out = true }
+            if row.exit_code != 0 {
+                result.exit_code = match row.exit_code { 126 | 127 => row.exit_code, 255 => 124, _ => 123 }
+            }
+        }
+        Workspace.reset()
+        if result.timed_out { result.exit_code = 124; break }
+        if plan.width == 1 && result.exit_code >= 124 { break }
+    }
+    result
+}

@@ -1,0 +1,314 @@
+namespace fastsh_blood
+
+// File metadata, mirroring src/builtins_text.rs run_stat_sync/format_stat_line.
+
+priv struct StatCliOptions {
+    printf: bool = false
+    printf_fmt: str = ""
+    format: bool = false
+    format_fmt: str = ""
+    lines: bool = false
+    help: bool = false
+    paths: Vec<str> = []
+}
+
+priv fn stat_cli_options(a: Vec<str>) -> Option<StatCliOptions> {
+    let opts = StatCliOptions {}
+    let flags = true
+    let i: u64 = 1
+    while i < a.len() {
+        let arg = a[i]
+        i += 1
+        if !flags || arg == "-" || !arg.starts_with("-") {
+            opts.paths.push(arg.clone())
+            continue
+        }
+        if arg == "--" { flags = false; continue }
+        if arg == "--help" { opts.help = true; continue }
+        if arg == "--lines" { opts.lines = true; continue }
+        if arg == "--format" {
+            if i >= a.len() { return .None }
+            opts.format = true
+            opts.format_fmt = a[i].clone()
+            i += 1
+            continue
+        }
+        if arg == "--printf" {
+            if i >= a.len() { return .None }
+            opts.printf = true
+            opts.printf_fmt = a[i].clone()
+            i += 1
+            continue
+        }
+        if arg.starts_with("--format=") {
+            opts.format = true
+            opts.format_fmt = arg[9..arg.len()].clone()
+            continue
+        }
+        if arg.starts_with("--printf=") {
+            opts.printf = true
+            opts.printf_fmt = arg[9..arg.len()].clone()
+            continue
+        }
+        if arg.starts_with("--") { return .None }
+        let pos: u64 = 1
+        while pos < arg.len() {
+            let ch = arg.byte(pos)
+            pos += 1
+            if ch == 108 { opts.lines = true; continue }
+            if ch == 104 { opts.help = true; continue }
+            if ch == 99 {
+                opts.format = true
+                if pos < arg.len() {
+                    opts.format_fmt = arg[pos..arg.len()].clone()
+                    pos = arg.len()
+                } else {
+                    if i >= a.len() { return .None }
+                    opts.format_fmt = a[i].clone()
+                    i += 1
+                }
+                continue
+            }
+            return .None
+        }
+    }
+    .Some(move opts)
+}
+
+priv fn stat_directive_ok(c: u8) -> bool {
+    c == 37 || c == 115 || c == 110 || c == 78 || c == 70 ||
+    c == 120 || c == 88 || c == 121 || c == 89 || c == 122 || c == 90 ||
+    c == 119 || c == 87 || c == 98 || c == 66 || c == 97 || c == 65 ||
+    c == 117 || c == 85 || c == 103 || c == 71 || c == 104 || c == 105 ||
+    c == 111 || c == 100 || c == 68 || c == 116 || c == 84
+}
+
+priv fn stat_bad_format(fmt: str, printf: bool) -> Option<str> {
+    let i: u64 = 0
+    while i < fmt.len() {
+        let b = fmt.byte(i)
+        if printf && b == 92 {
+            if i+1 < fmt.len() { i += 2 } else { i += 1 }
+            continue
+        }
+        if b == 37 {
+            if i+1 >= fmt.len() {
+                return .Some("stat: incomplete format directive %")
+            }
+            let d = fmt.byte(i+1)
+            if !stat_directive_ok(d) {
+                let start = i+1
+                let next = start+1
+                while next < fmt.len() && !fmt.is_char_boundary(next) { next += 1 }
+                return .Some("stat: unsupported format directive %${fmt[start..next]}")
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn stat_null_device(file: str) -> bool {
+    file == "/dev/null" || std.text.ascii_upper_str(file) == "NUL"
+}
+
+priv fn stat_timestamp_secs(ns: i64) -> i64 {
+    let secs: i64 = ns / 1000000000
+    if ns < 0 && ns % 1000000000 != 0 { secs -= 1 }
+    secs
+}
+
+priv fn stat_format_line(
+    fmt: str,
+    printf: bool,
+    has_meta: bool,
+    is_null: bool,
+    is_dir: bool,
+    is_file: bool,
+    is_symlink: bool,
+    len: u64,
+    nlink_text: str,
+    modified_ns: i64,
+    details: FileDetails,
+    name: str,
+) -> str needs { std.sys.Clock } {
+    let out: str = ""
+    let i: u64 = 0
+    while i < fmt.len() {
+        let ch = fmt.byte(i)
+        i += 1
+        if ch == 37 {
+            if i >= fmt.len() { break }
+            let d = fmt.byte(i)
+            i += 1
+            match d {
+                37 => out.push("%"),
+                115 => out.push("$len"),
+                110 => out.push(name),
+                78 => { out.push("'"); out.push(name); out.push("'") },
+                70 => {
+                    let desc = if !has_meta { "character special file" }
+                        else if is_symlink { "symbolic link" }
+                        else if is_dir { "directory" }
+                        else if is_file && len == 0 { "regular empty file" }
+                        else if is_file { "regular file" }
+                        else { "other" }
+                    out.push(desc)
+                },
+                120 | 88 | 121 | 89 | 119 | 87 | 122 | 90 => {
+                    let stamp = match d {
+                        120 | 88 => details.accessed, 121 | 89 => modified_ns,
+                        119 | 87 => details.created, _ => details.changed,
+                    }
+                    out.push(stat_timestamp(stamp,d >= 97))
+                },
+                98 => out.push("${details.blocks}"),
+                66 => out.push("1024"),
+                100 => out.push("${details.device}"),
+                68 => {
+                    let hex = metric_hex(details.device.to_u64())
+                    let j: u64 = 0
+                    while j < 15 && hex.byte(j) == 48 { j += 1 }
+                    out.push(hex[j..16])
+                },
+                105 => out.push("${details.inode}"),
+                104 => out.push(nlink_text),
+                111 => out.push("65536"),
+                116 => out.push(if is_null { "1" } else { "0" }),
+                84 => out.push(if is_null { "3" } else { "0" }),
+                117 | 103 | 85 | 71 => out.push("UNKNOWN"),
+                97 => out.push(if is_null { "666" } else if details.readonly { "444" } else if is_dir { "755" } else { "644" }),
+                65 => out.push(if is_null { "crw-rw-rw-" } else if is_symlink { "lrwxrwxrwx" }
+                    else if is_dir && details.readonly { "dr-xr-xr-x" } else if is_dir { "drwxr-xr-x" }
+                    else if details.readonly { "-r--r--r--" } else { "-rw-r--r--" }),
+                _ => {},
+            }
+        } else if printf && ch == 92 {
+            if i >= fmt.len() { out.push("\\"); continue }
+            let e = fmt.byte(i)
+            i += 1
+            match e {
+                110 => out.push("\n"),
+                116 => out.push("\t"),
+                114 => out.push("\r"),
+                92 => out.push("\\"),
+                97 => out.push("\u{7}"),
+                98 => out.push("\u{8}"),
+                102 => out.push("\u{12}"),
+                118 => out.push("\u{11}"),
+                48 => out.push("\u{0}"),
+                39 => out.push("'"),
+                34 => out.push("\""),
+                _ => {
+                    let start = i-1
+                    let next = i
+                    while next < fmt.len() && !fmt.is_char_boundary(next) { next += 1 }
+                    out.push("\\")
+                    out.push(fmt[start..next])
+                    i = next
+                },
+            }
+        } else {
+            let start = i-1
+            let next = i
+            while next < fmt.len() && !fmt.is_char_boundary(next) { next += 1 }
+            out.push(fmt[start..next])
+            i = next
+        }
+    }
+    if !printf { out.push("\n") }
+    move out
+}
+
+priv fn stat_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Workspace, std.sys.Clock, std.sys.Fs } {
+    if a.is_empty() { return .None }
+    let .Some(opts) = stat_cli_options(a) else {
+        return .Some(error_text(1, "stat: invalid option or argument"))
+    }
+    if opts.help {
+        return .Some(ok_text("Usage: stat [OPTIONS] FILE...\n\nDisplay file or directory metadata.\n\nOptions:\n  -l, --lines          also count lines for regular files\n  -c, --format FORMAT  use FORMAT instead of the default output\n      --printf FORMAT  like --format, but interpret backslash escapes\n  -h, --help           display this help\n"))
+    }
+    let has_printf = opts.printf
+    let has_format = opts.format
+    let has_custom = has_printf || has_format
+    let fmt = if has_printf { opts.printf_fmt.clone() } else { opts.format_fmt.clone() }
+    if has_custom {
+        if stat_bad_format(fmt, has_printf) is .Some(msg) {
+            return .Some(error_text(1, msg))
+        }
+    }
+    if opts.paths.is_empty() {
+        return .Some(error_text(1, "stat: missing operand"))
+    }
+    let show_lines = opts.lines
+    let root = Workspace.root()
+    let out: str = ""
+    let err: str = ""
+    let code: u8 = 0
+    for p in opts.paths {
+        if stat_null_device(p) {
+            if has_custom {
+                out.push(stat_format_line(fmt, has_printf, false, true, false, false, false, 0, "1", 0, FileDetails { inode: 65539 }, p))
+            } else if show_lines {
+                out.push("$p\tchar\t0\t0 lines\n")
+            } else {
+                out.push("$p\tchar\t0 bytes\n")
+            }
+            continue
+        }
+        if !root.is_empty() && !file_allowed(root, cwd, p) {
+            err.push("stat: $p: denied by root fence\n")
+            code = 1
+            continue
+        }
+        let path = full_path(cwd, p)
+        let info: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        let .Some(st) = info else {
+            err.push("stat: $p: cannot stat file\n")
+            code = 1
+            continue
+        }
+        let is_dir = st.kind == .Dir
+        let is_file = st.kind == .File
+        let link: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        let is_symlink = if link is .Some(entry) { entry.kind == .Symlink } else { false }
+        let len = st.len
+        if has_custom {
+            let nlink_text = "${st.nlink}"
+            let modified = st.modified.ns
+            let details = FileDetails {}
+            for key in ["%i","%d","%D","%a","%A","%b","%x","%X","%w","%W","%z","%Z"] {
+                if !fmt.contains(key) { continue }
+                let .Some(info) = Workspace.details(path) else {
+                    return .Some(error_text(1,"stat: $p: cannot read file information"))
+                }
+                details = move info
+                break
+            }
+            out.push(stat_format_line(fmt, has_printf, true, false, is_dir, is_file, is_symlink, len, nlink_text, modified, details, p))
+        } else {
+            let kind = if is_dir { "dir" } else if is_file { "file" } else { "other" }
+            if show_lines && is_file {
+                let lines: u64 = 0
+                if Workspace.read(read_path(cwd, p)) is .Some(data) {
+                    if data.len() > 0 {
+                        let newlines: u64 = 0
+                        for k in 0..data.len() {
+                            if data.byte(k) == 10 { newlines += 1 }
+                        }
+                        lines = if data.byte(data.len()-1) == 10 { newlines } else { newlines + 1 }
+                    }
+                }
+                out.push("$p\t$kind\t${len}\t${lines} lines\n")
+            } else {
+                out.push("$p\t$kind\t${len} bytes\n")
+            }
+        }
+    }
+    if code == 0 {
+        return .Some(ok_text(move out))
+    }
+    .Some(JobResult { stdout: move out, stderr: move err, exit_code: code })
+}

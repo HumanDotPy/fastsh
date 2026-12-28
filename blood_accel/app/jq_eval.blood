@@ -1,0 +1,164 @@
+namespace fastsh_blood
+
+priv struct JqProgram {
+    code: Vec<JqNode> = []
+    args: Map<str, str> = Map.new()
+    root: u64 = 0
+}
+
+// Charge intermediate streams as they grow, before a Cartesian product can
+// exhaust the process. Optional filters only suppress data errors.
+priv fn jq_emit(mut out: Vec<str>, move value: str, mut budget: u64) fails { JqError } {
+    let cost = value.len()+16
+    if cost > budget || value.len() > 67108864 { fail JqError { code: 6 } }
+    budget -= cost
+    out.push(move value)
+}
+
+priv fn jq_delete(prog: JqProgram, id: u64, v: str, depth: u64) -> str fails { JqError, std.json.Bad } {
+    if depth > 64 { fail JqError {} }
+    let node = prog.code[id]
+    if node.op == "," {
+        let partial = jq_delete(prog, node.left, v, depth+1)?
+        return jq_delete(prog, node.right, partial, depth+1)?
+    }
+    let path: Vec<u64> = []
+    let cursor = id
+    while prog.code[cursor].op != "." {
+        let op = prog.code[cursor].op
+        if path.len() >= 64 || (op != "each" && op != "field" && op != "index") { fail JqError {} }
+        path.push(cursor)
+        cursor = prog.code[cursor].left
+    }
+    if path.is_empty() { fail JqError {} }
+    jq_delete_at(prog, path, path.len(), v)?
+}
+
+priv fn jq_delete_at(prog: JqProgram, path: Vec<u64>, remaining: u64, v: str)
+    -> str fails { JqError, std.json.Bad } {
+    if v == "null" { return "null" }
+    let node = prog.code[path[remaining-1]]
+    let items = jq_members(v)?
+    let object = v.starts_with("{")
+    if (object && node.op == "index") || (!object && node.op == "field") { fail JqError { code: 5 } }
+    let index = if node.op == "index" { jq_position(node.text, items.len(), 0, false)? } else { items.len() }
+    let kept: Vec<JqEntry> = []
+    for i in 0..items.len() {
+        let selected = node.op == "each" || i == index || (object && items[i].key == node.text)
+        if selected && remaining == 1 { continue }
+        let value = if selected { jq_delete_at(prog, path, remaining-1, items[i].value)? }
+            else { items[i].value.clone() }
+        kept.push(JqEntry { key: items[i].key.clone(), value: move value })
+    }
+    jq_pack(kept, object)
+}
+
+priv fn jq_eval(prog: JqProgram, id: u64, v: str, depth: u64, mut budget: u64)
+    -> Vec<str> fails { JqError, std.json.Bad } {
+    if depth > 96 || budget < 32 { fail JqError { code: 6 } }
+    budget -= 32
+    let node = prog.code[id]
+    let out: Vec<str> = []
+    let d = depth+1
+    let op = node.op
+    if op == "." { jq_emit(mut out, v.clone(), mut budget)?; return move out }
+    if op == "literal" { jq_emit(mut out, node.text.clone(), mut budget)?; return move out }
+    if op == "var" {
+        let .Some(value) = prog.args.lookup(node.text) else { fail JqError {} }
+        jq_emit(mut out, value.clone(), mut budget)?
+        return move out
+    }
+    if op == "builtin" {
+        if node.text == "sort" || node.text == "unique" || node.text == "min" || node.text == "max" {
+            let name = if node.text == "min" || node.text == "max" { "${node.text}_plain" } else { node.text.clone() }
+            let result = jq_by(name,prog,0,v,d,mut budget)?
+            jq_emit(mut out,move result,mut budget)?
+            return move out
+        }
+        for value in jq_builtin(node.text, v)? { jq_emit(mut out, value.clone(), mut budget)? }
+        return move out
+    }
+    if op == "optional" {
+        return jq_eval(prog, node.left, v, d, mut budget) catch {
+            JqError { code: 5 } => [],
+            JqError { code } => { fail JqError { code: code } },
+            std.json.Bad { .. } => [],
+        }
+    }
+    if op == "call" {
+        let name = node.text
+        if name == "del" {
+            jq_emit(mut out, jq_delete(prog, node.left, v, d)?, mut budget)?
+        } else if name == "map" || name == "map_values" {
+            let object = name == "map_values" && v.starts_with("{")
+            let mapped: Vec<JqEntry> = []
+            for item in jq_members(v)? {
+                let values = jq_eval(prog, node.left, item.value, d, mut budget)?
+                for value in values {
+                    mapped.push(JqEntry { key: if object { item.key.clone() } else { "" }, value: value.clone() })
+                    if name == "map_values" { break }
+                }
+            }
+            jq_emit(mut out, jq_pack(mapped, object), mut budget)?
+        } else if name == "sort_by" || name == "group_by" || name == "min_by"
+            || name == "max_by" || name == "unique_by" {
+            let result = jq_by(name, prog, node.left, v, d, mut budget)?
+            jq_emit(mut out, move result, mut budget)?
+        } else {
+            for arg in jq_eval(prog, node.left, v, d, mut budget)? {
+                if name == "select" {
+                    if jq_truth(arg) { jq_emit(mut out, v.clone(), mut budget)? }
+                } else if name == "range" {
+                    let end = jq_num(arg)?
+                    if end > 1000000 { fail JqError { code: 6 } }
+                    if end > 0 {
+                        for i in 0..end.to_u64() { jq_emit(mut out, std.json.encode(i), mut budget)? }
+                    }
+                } else { jq_emit(mut out, jq_function(name, v, arg)?, mut budget)? }
+            }
+        }
+        return move out
+    }
+    let left = jq_eval(prog, node.left, v, d, mut budget)?
+    if op == "array" {
+        let data = std.text.join(left, ",")
+        jq_emit(mut out, "[$data]", mut budget)?
+        return move out
+    }
+    if op == "," || op == "//" {
+        for item in left {
+            if op == "," || jq_truth(item) { out.push(item.clone()) }
+        }
+        if op == "," || out.is_empty() {
+            for item in jq_eval(prog, node.right, v, d, mut budget)? { out.push(item.clone()) }
+        }
+        return move out
+    }
+    for item in left {
+        match op {
+            "|" => {
+                for value in jq_eval(prog, node.right, item, d, mut budget)? { out.push(value.clone()) }
+            },
+            "field" => { jq_emit(mut out, jq_get(item, node.text)?, mut budget)? },
+            "index" | "slice" => { jq_emit(mut out, jq_subscript(item, node)?, mut budget)? },
+            "each" => {
+                for field in jq_members(item)? { jq_emit(mut out, field.value.clone(), mut budget)? }
+            },
+            "neg" => { jq_emit(mut out, jq_binary("-", "0", item)?, mut budget)? },
+            "and" if !jq_truth(item) => { jq_emit(mut out, "false", mut budget)? },
+            "or" if jq_truth(item) => { jq_emit(mut out, "true", mut budget)? },
+            _ => {
+                for y in jq_eval(prog, node.right, v, d, mut budget)? {
+                    if op == "pair" {
+                        let comma = if item == "{}" { "" } else { "," }
+                        let key = std.json.encode(node.text)
+                        jq_emit(mut out, "${item[0..item.len()-1]}$comma$key:$y}", mut budget)?
+                    } else {
+                        jq_emit(mut out, jq_binary(op, item, y)?, mut budget)?
+                    }
+                }
+            },
+        }
+    }
+    move out
+}

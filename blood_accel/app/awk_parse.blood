@@ -1,0 +1,201 @@
+namespace fastsh_blood
+
+@derive(Copy)
+priv struct AwkError {}
+
+priv struct AwkNode {
+    op: str
+    word: str = ""
+    literal: f64 = 0.0
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    children: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct AwkRule {
+    phase: u8 = 1
+    start: u64 = 0
+    stop: u64 = 0
+    action: u64 = 0
+}
+
+priv struct AwkCode {
+    tokens: Vec<str> = []
+    pos: u64 = 0
+    nodes: Vec<AwkNode> = []
+    rules: Vec<AwkRule> = []
+}
+
+priv fn awk_tokens(s: str) -> Vec<str> fails { AwkError } {
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    let operand = true
+    let parens: u64 = 0
+    while i < s.len() {
+        if tokens.len() > 32768 { fail AwkError {} }
+        let start = i
+        let c = s.byte(i)
+        i += 1
+        if c == 32 || c == 9 || c == 13 { continue }
+        if c == 92 && i < s.len() && s.byte(i) == 10 { i += 1; continue }
+        if c == 35 { i = s.find_from("\n", i) ?? s.len(); continue }
+        if c == 10 {
+            if parens > 0 || tokens.is_empty() { continue }
+            let prev = tokens[tokens.len()-1]
+            if prev == "&&" || prev == "||" || prev == "," || prev == "{" || prev == ";" || prev == "\n" { continue }
+            tokens.push("\n")
+            operand = true
+            continue
+        }
+        if c == 34 || (c == 47 && operand) {
+            let class = false
+            while i < s.len() {
+                let ch = s.byte(i)
+                if ch == c && !class { break }
+                if ch == 92 { i += 2; continue }
+                if c == 47 && ch == 91 { class = true }
+                if c == 47 && ch == 93 { class = false }
+                i += 1
+            }
+            if i >= s.len() { fail AwkError {} }
+            i += 1
+        } else if identifier(c) {
+            while i < s.len() && (identifier(s.byte(i)) || decimal(s.byte(i))) { i += 1 }
+        } else if decimal(c) || c == 46 {
+            while i < s.len() && decimal(s.byte(i)) { i += 1 }
+            if c != 46 && i < s.len() && s.byte(i) == 46 {
+                i += 1
+                while i < s.len() && decimal(s.byte(i)) { i += 1 }
+            }
+            if i < s.len() && (s.byte(i) == 101 || s.byte(i) == 69) {
+                i += 1
+                if i < s.len() && (s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
+                while i < s.len() && decimal(s.byte(i)) { i += 1 }
+            }
+        } else if c >= 128 { fail AwkError {} }
+        else if i < s.len() && s.byte(i) < 128 {
+            match s[start..i+1] {
+                "++" | "--" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "==" | "!=" | "!~"
+                | ">=" | "<=" | "&&" | "||" | ">>" => i += 1,
+                _ => {},
+            }
+        }
+        let t = s[start..i].clone()
+        if t == "(" { parens += 1 }
+        if t == ")" {
+            if parens == 0 { fail AwkError {} }
+            parens -= 1
+        }
+        operand = match t {
+            "print" | "printf" | "exit" | "in" | "else" | "}" => true,
+            ")" | "]" | "++" | "--" => false,
+            _ => !(identifier(c) || decimal(c) || c == 46 || c == 34 || (c == 47 && t.len() > 1)),
+        }
+        tokens.push(move t)
+    }
+    tokens.push("")
+    move tokens
+}
+
+priv fn awk_take(mut p: AwkCode, token: str) -> bool {
+    if p.tokens[p.pos] != token && !(token == ";" && p.tokens[p.pos] == "\n") { return false }
+    p.pos += 1
+    true
+}
+
+priv fn awk_need(mut p: AwkCode, token: str) fails { AwkError } {
+    if !awk_take(mut p, token) { fail AwkError {} }
+}
+
+priv fn awk_add(mut p: AwkCode, move node: AwkNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn awk_list(mut p: AwkCode, depth: u64) -> Vec<u64> fails { AwkError } {
+    let args: Vec<u64> = []
+    loop {
+        args.push(awk_expr(mut p, 1, depth+1)?)
+        if !awk_take(mut p, ",") { break }
+    }
+    move args
+}
+
+priv fn awk_expr(mut p: AwkCode, min_prec: u64, depth: u64) -> u64 fails { AwkError } {
+    if depth > 64 { fail AwkError {} }
+    let token = p.tokens[p.pos].clone()
+    if token.is_empty() { fail AwkError {} }
+    p.pos += 1
+    let first = token.byte(0)
+    let lhs: u64 = 0
+    if token == "(" {
+        let args = awk_list(mut p, depth+1)?
+        awk_need(mut p, ")")?
+        if args.len() == 1 { lhs = args[0] }
+        else { lhs = awk_add(mut p, AwkNode { op: "tuple", children: move args }) }
+    } else if token == "+" || token == "-" || token == "!" || token == "++" || token == "--" || first == 36 {
+        let level: u64 = if first == 36 { 15 } else if token.len() == 2 { 13 } else { 11 }
+        let rhs = awk_expr(mut p, level, depth+1)?
+        lhs = awk_add(mut p, AwkNode { op: if first == 36 { "field" } else { "prefix" }, word: token.clone(), a: rhs })
+    } else if first == 34 || (first == 47 && token.len() >= 2) {
+        let body = token[1..token.len()-1].clone()
+        let value = if first == 34 { unescape(body) } else { body.replace("\\/", "/") }
+        lhs = awk_add(mut p, AwkNode { op: if first == 34 { "str" } else { "re" }, word: move value })
+    } else if decimal(first) || first == 46 {
+        let number: Option<f64> = try std.num.parse_f64(token)
+        let .Some(value) = number else { fail AwkError {} }
+        lhs = awk_add(mut p, AwkNode { op: "num", word: awk_number(value).text, literal: value })
+    } else if token == "getline" {
+        let dest: u64 = 0
+        let file: u64 = 0
+        let name = p.tokens[p.pos].clone()
+        if !name.is_empty() && (identifier(name.byte(0)) || name.byte(0) == 36) {
+            dest = awk_expr(mut p,15,depth+1)?
+        }
+        if awk_take(mut p,"<") { file = awk_expr(mut p,8,depth+1)? }
+        lhs = awk_add(mut p,AwkNode { op: "getline", a: dest, b: file })
+    } else if identifier(first) {
+        let call = awk_take(mut p, "(")
+        if call || awk_take(mut p, "[") {
+            let end = if call { ")" } else { "]" }
+            let args: Vec<u64> = []
+            if !awk_take(mut p, end) {
+                args = awk_list(mut p, depth+1)?
+                awk_need(mut p, end)?
+            }
+            lhs = awk_add(mut p, AwkNode { op: if call { "call" } else { "index" }, word: token.clone(), children: move args })
+        } else { lhs = awk_add(mut p, AwkNode { op: if token == "length" { "call" } else { "var" }, word: token.clone() }) }
+    } else { fail AwkError {} }
+    loop {
+        let op = p.tokens[p.pos].clone()
+        if op == "" || op == "else" { break }
+        let c = op.byte(0)
+        let prec: u64 = match op {
+            "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" => 1,
+            "?" => 2, "||" => 3, "&&" => 4, "in" => 5, "~" | "!~" => 6,
+            "==" | "!=" | "<" | ">" | "<=" | ">=" => 7,
+            "+" | "-" => 9, "*" | "/" | "%" => 10, "^" => 12, "++" | "--" => 14,
+            _ if c == 36 || c == 34 || c == 40 || c == 46 || identifier(c) || decimal(c) => 8,
+            _ => 0,
+        }
+        if prec < min_prec { break }
+        if prec != 8 { p.pos += 1 }
+        if prec == 14 {
+            lhs = awk_add(mut p, AwkNode { op: "postfix", word: op.clone(), a: lhs })
+        } else if prec == 2 {
+            let yes = awk_expr(mut p, 1, depth+1)?
+            awk_need(mut p, ":")?
+            let no = awk_expr(mut p, 1, depth+1)?
+            lhs = awk_add(mut p, AwkNode { op: "?", a: lhs, b: yes, c: no })
+        } else {
+            let level = if prec == 1 || prec == 12 { prec } else { prec+1 }
+            let rhs = awk_expr(mut p, level, depth+1)?
+            let kind = if prec == 1 { "assign" } else if prec == 8 { "concat" } else { op.clone() }
+            lhs = awk_add(mut p, AwkNode { op: move kind, word: op.clone(), a: lhs, b: rhs })
+        }
+    }
+    lhs
+}

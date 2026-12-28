@@ -1,0 +1,142 @@
+namespace fastsh_blood
+
+priv fn awk_tick(mut st: AwkState, depth: u64) fails { AwkError } {
+    if depth > 100 || st.fuel == 0 || st.output.len() > 67108864 { fail AwkError {} }
+    st.fuel -= 1
+}
+
+priv fn awk_index(p: AwkCode, nodes: Vec<u64>, mut st: AwkState, d: u64) -> str from {} needs { Workspace, std.sys.Fs } fails { AwkError } {
+    let key: str = ""
+    for i in 0..nodes.len() {
+        if i > 0 { key.push(awk_var(st,"SUBSEP").text) }
+        let value = awk_eval(p,nodes[i],mut st,d+1)?
+        key.push(value.text)
+    }
+    move key
+}
+
+priv fn awk_target(p: AwkCode, id: u64, mut st: AwkState, d: u64) -> str from {} needs { Workspace, std.sys.Fs } fails { AwkError } {
+    let node = p.nodes[id]
+    match node.op {
+        "var" => node.word.clone(),
+        "field" => {
+            if p.nodes[node.a].op == "num" {
+                let index = p.nodes[node.a].literal
+                if index < 0.0 || index > 1000000.0 { fail AwkError {} }
+                return "#${index.to_u64()}"
+            }
+            let n = awk_num(awk_eval(p,node.a,mut st,d+1)?)
+            if n < 0.0 || n > 1000000.0 { fail AwkError {} }
+            "#${n.to_u64()}"
+        },
+        "index" => {
+            let index = awk_index(p,node.children,mut st,d+1)?
+            "${node.word}[$index"
+        },
+        _ => { fail AwkError {} },
+    }
+}
+
+priv fn awk_pattern(p: AwkCode, id: u64, mut st: AwkState, d: u64) -> str from {} needs { Workspace, std.sys.Fs } fails { AwkError } {
+    if p.nodes[id].op == "re" { return p.nodes[id].word.clone() }
+    awk_eval(p,id,mut st,d+1)?.text
+}
+
+priv fn awk_arith(op: str, x: f64, y: f64) -> AwkValue fails { AwkError } {
+    if (op == "/" || op == "%") && y == 0.0 { fail AwkError {} }
+    let n = match op {
+        "+" => x+y, "-" => x-y, "*" => x*y, "/" => x/y,
+        "%" => x-std.f64.trunc(x/y)*y, "^" => std.f64.pow(x,y),
+        _ => { fail AwkError {} },
+    }
+    awk_number(n)
+}
+
+priv fn awk_eval(p: AwkCode, id: u64, mut st: AwkState, d: u64) -> AwkValue needs { Workspace, std.sys.Fs } fails { AwkError } {
+    awk_tick(mut st,d)?
+    let node = p.nodes[id]
+    let op = node.op
+    let word = node.word
+    let next = d+1
+    match op {
+        "getline" => {
+            let key = if node.a == 0 { "#0" } else { awk_target(p,node.a,mut st,next)? }
+            if node.b == 0 { return awk_number(awk_main_next(mut st,key)?.to_f64()) }
+            let path = awk_eval(p,node.b,mut st,next)?
+            return awk_number(awk_getline(mut st,key,path.text)?.to_f64())
+        },
+        "num" => { return AwkValue { text: word.clone(), number: node.literal } },
+        "str" => { return awk_string(word) },
+        "re" => {
+            let index = awk_re(mut st,word)?
+            return awk_bool(st.regexes[index].is_match_bytes_at(st.record,0))
+        },
+        "call" => { return awk_call(p,node,mut st,next)? },
+        "var" => { return awk_read(mut st,word)? },
+        "field" if p.nodes[node.a].op == "num" => {
+            let index = p.nodes[node.a].literal
+            if index < 0.0 || index > 1000000.0 { fail AwkError {} }
+            let n = index.to_u64()
+            if n == 0 { return awk_input(st.record) }
+            awk_fields(mut st)?
+            if n > st.fields.len() { return AwkValue {} }
+            return awk_input(st.fields[n-1])
+        },
+        "field" | "index" => {
+            let key = awk_target(p,id,mut st,next)?
+            return awk_read(mut st,key)?
+        },
+        "assign" => {
+            let key = awk_target(p,node.a,mut st,next)?
+            let rhs = awk_eval(p,node.b,mut st,next)?
+            if word != "=" {
+                let old = awk_read(mut st,key)?
+                rhs = awk_arith(word[0..1],awk_num(old),awk_num(rhs))?
+            }
+            awk_write(mut st,key,rhs)?
+            return move rhs
+        },
+        "prefix" | "postfix" if word == "++" || word == "--" => {
+            let key = awk_target(p,node.a,mut st,next)?
+            let old = awk_num(awk_read(mut st,key)?)
+            let updated = awk_number(if word == "++" { old+1.0 } else { old-1.0 })
+            awk_write(mut st,key,updated)?
+            if op == "postfix" { return awk_number(old) }
+            return move updated
+        },
+        "tuple" => { return awk_string(awk_index(p,node.children,mut st,next)?) },
+        _ => {},
+    }
+    let x = awk_eval(p,node.a,mut st,next)?
+    if op == "prefix" {
+        if word == "!" { return awk_bool(!awk_truth(x)) }
+        return awk_number(if word == "-" { -awk_num(x) } else { awk_num(x) })
+    }
+    if op == "?" { return awk_eval(p,if awk_truth(x) { node.b } else { node.c },mut st,next)? }
+    if op == "&&" && !awk_truth(x) { return awk_bool(false) }
+    if op == "||" && awk_truth(x) { return awk_bool(true) }
+    if op == "in" {
+        if p.nodes[node.b].op != "var" { fail AwkError {} }
+        return awk_bool(st.vars.contains("${p.nodes[node.b].word}[${x.text}"))
+    }
+    if op == "~" || op == "!~" {
+        let pattern = awk_pattern(p,node.b,mut st,next)?
+        let index = awk_re(mut st,pattern)?
+        return awk_bool(st.regexes[index].is_match_bytes_at(x.text,0) == (op == "~"))
+    }
+    let y = awk_eval(p,node.b,mut st,next)?
+    if op == "&&" || op == "||" { return awk_bool(awk_truth(y)) }
+    if op == "concat" {
+        if x.text.len()+y.text.len() > 16777216 { fail AwkError {} }
+        return AwkValue { text: "${x.text}${y.text}", numeric: false }
+    }
+    if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+        let numeric = x.numeric && y.numeric
+        let eq = if numeric { x.number == y.number } else { x.text == y.text }
+        let lt = if numeric { x.number < y.number } else { x.text < y.text }
+        return awk_bool(match op {
+            "==" => eq, "!=" => !eq, "<" => lt, "<=" => lt || eq, ">" => !lt && !eq, _ => !lt,
+        })
+    }
+    awk_arith(op,awk_num(x),awk_num(y))?
+}

@@ -1,0 +1,268 @@
+namespace fastsh_blood
+
+priv fn jq_row(v: str, csv: bool) -> str fails { std.json.Bad, JqError } {
+    if !v.starts_with("[") { fail JqError { code: 5 } }
+    let parts: Vec<str> = []
+    for item in jq_members(v)? {
+        let raw = item.value
+        if raw == "null" { parts.push(""); continue }
+        if raw.starts_with("[") || raw.starts_with("{") { fail JqError { code: 5 } }
+        if !raw.starts_with("\"") { parts.push(raw.clone()); continue }
+        let s = jq_string(raw)?
+        if csv {
+            let escaped = s.replace("\"", "\"\"")
+            parts.push("\"$escaped\"")
+        } else { parts.push(s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")) }
+    }
+    std.json.encode(std.text.join(parts, if csv { "," } else { "\t" }))
+}
+
+// Precompute a flat comparison key. Rank zero terminates containers, so
+// equal prefixes compare shorter arrays first. Object keys precede values.
+priv struct JqAtom {
+    rank: u8
+    text: str = ""
+    number: f64 = 0.0
+}
+
+priv struct JqKeyed {
+    keys: Vec<JqAtom>
+    index: u64
+    value: str
+}
+
+priv fn jq_flatten(v: str, depth: u64, mut keys: Vec<JqAtom>, mut budget: u64)
+    fails { std.json.Bad, JqError } {
+    if depth > 100 || budget < 64 { fail JqError { code: 6 } }
+    budget -= 64
+    match v.byte(0) {
+        110 => keys.push(JqAtom { rank: 1 }),
+        102 => keys.push(JqAtom { rank: 2 }),
+        116 => keys.push(JqAtom { rank: 3 }),
+        34 => keys.push(JqAtom { rank: 5, text: jq_string(v)? }),
+        91 | 123 => {
+            let object = v.byte(0) == 123
+            keys.push(JqAtom { rank: if object { 7 } else { 6 } })
+            let items = jq_members(v)?
+            if object {
+                items.sort_by { a, b => a.key.cmp(b.key) }
+                if items.len()+1 > budget/64 { fail JqError { code: 6 } }
+                budget -= (items.len()+1)*64
+                for item in items { keys.push(JqAtom { rank: 5, text: item.key.clone() }) }
+                keys.push(JqAtom { rank: 0 })
+            }
+            for item in items { jq_flatten(item.value,depth+1,mut keys,mut budget)? }
+            if budget < 64 { fail JqError { code: 6 } }
+            budget -= 64
+            keys.push(JqAtom { rank: 0 })
+        },
+        _ => {
+            let parsed: Option<f64> = try std.num.parse_f64(v)
+            let .Some(n) = parsed else { fail JqError { code: 5 } }
+            keys.push(JqAtom { rank: 4, number: n })
+        },
+    }
+}
+
+priv fn jq_cmp_keys(a: Vec<JqAtom>, b: Vec<JqAtom>) -> i64 {
+    for i in 0..std.num.min(a.len(),b.len()) {
+        let x = a[i]
+        let y = b[i]
+        if x.rank != y.rank { return x.rank.to_i64()-y.rank.to_i64() }
+        if x.rank == 4 {
+            if x.number < y.number { return -1 }
+            if x.number > y.number { return 1 }
+        } else if x.rank == 5 {
+            if x.text < y.text { return -1 }
+            if x.text > y.text { return 1 }
+        }
+    }
+    a.len().to_i64()-b.len().to_i64()
+}
+
+priv fn jq_by(name: str, prog: JqProgram, filter: u64, v: str, depth: u64, mut budget: u64)
+    -> str fails { std.json.Bad, JqError } {
+    if !v.starts_with("[") { fail JqError { code: 5 } }
+    let keyed: Vec<JqKeyed> = []
+    let extreme = name == "min_by" || name == "max_by" || name == "min_plain" || name == "max_plain"
+    let best: Vec<JqAtom> = []
+    let answer: str = ""
+    for item in jq_members(v)? {
+        let keys: Vec<JqAtom> = []
+        if name.ends_with("_by") {
+            let values = jq_eval(prog,filter,item.value,depth,mut budget)?
+            for part in values { jq_flatten(part,0,mut keys,mut budget)? }
+        } else { jq_flatten(item.value,0,mut keys,mut budget)? }
+        if extreme {
+            let c = jq_cmp_keys(keys,best)
+            if answer == "" || (name.starts_with("min") && c < 0) || (name.starts_with("max") && c >= 0) {
+                best = move keys
+                answer = item.value.clone()
+            }
+        } else {
+            let index = keyed.len()
+            keyed.push(JqKeyed { keys: move keys, index: index, value: item.value.clone() })
+        }
+    }
+    if extreme { return if answer == "" { "null" } else { move answer } }
+    keyed.sort_by { a, b =>
+        let c = jq_cmp_keys(a.keys,b.keys)
+        if c == 0 { a.index.cmp(b.index) } else { c.cmp(0) }
+    }
+    let out: str = "["
+    let group = name == "group_by"
+    let unique = name == "unique_by" || name == "unique"
+    for i in 0..keyed.len() {
+        let same = (group || unique) && i > 0 && jq_cmp_keys(keyed[i].keys,keyed[i-1].keys) == 0
+        if same && unique { continue }
+        if group && !same && i > 0 { out.push("]") }
+        if i > 0 { out.push(",") }
+        if group && !same { out.push("[") }
+        out.push(keyed[i].value)
+    }
+    if group && !keyed.is_empty() { out.push("]") }
+    out.push("]")
+    move out
+}
+
+priv fn jq_builtin(name: str, v: str) -> Vec<str> fails { std.json.Bad, JqError } {
+    let kind = jq_type(v)
+    match name {
+        "empty" => { return [] },
+        "type" => { return [std.json.encode(kind)] },
+        "not" => { return [std.json.encode(!jq_truth(v))] },
+        "tostring" | "@text" => { return [std.json.encode(jq_text(v)?)] },
+        "tojson" | "@json" => { return [std.json.encode(v)] },
+        "fromjson" | "tonumber" => {
+            let raw = jq_text(v)?
+            let c = std.json.Cursor.new(raw)
+            c.skip_value()?
+            if !c.at_end() { fail JqError { code: 5 } }
+            let value = jq_compact(raw)
+            if name == "tonumber" && jq_type(value) != "number" { fail JqError { code: 5 } }
+            return [move value]
+        },
+        "@csv" | "@tsv" => { return [jq_row(v, name == "@csv")?] },
+        "ascii_downcase" => { return [std.json.encode(std.text.ascii_lower_str(jq_string(v)?))] },
+        "ascii_upcase" => { return [std.json.encode(std.text.ascii_upper_str(jq_string(v)?))] },
+        "utf8bytelength" => { return [std.json.encode(jq_string(v)?.len())] },
+        "arrays" | "objects" | "strings" | "numbers" | "booleans" | "nulls" | "values" | "scalars" | "iterables" => {
+            let container = kind == "array" || kind == "object"
+            if name == "${kind}s" || (name == "values" && v != "null")
+                || (name == "scalars" && !container) || (name == "iterables" && container) { return [v.clone()] }
+            return []
+        },
+        "length" => {
+            if kind == "null" { return ["0"] }
+            if kind == "string" {
+                let s = jq_string(v)?
+                let n: u64 = 0
+                for i in 0..s.len() { if s.is_char_boundary(i) { n += 1 } }
+                return [std.json.encode(n)]
+            }
+            if kind == "number" {
+                if v.starts_with("-") { return [v[1..v.len()].clone()] }
+                return [v.clone()]
+            }
+            return [std.json.encode(jq_members(v)?.len())]
+        },
+        "keys" | "keys_unsorted" | "to_entries" => {
+            let items = jq_members(v)?
+            if name == "keys" && kind == "object" { items.sort_by { a, b => a.key.cmp(b.key) } }
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                let key = if kind == "array" { std.json.encode(i) } else { std.json.encode(items[i].key) }
+                if name == "to_entries" { out.push("{\"key\":$key,\"value\":${items[i].value}}") }
+                else { out.push(key) }
+            }
+            out.push("]")
+            return [move out]
+        },
+        "from_entries" => {
+            let result: Vec<JqEntry> = []
+            for item in jq_members(v)? {
+                let key = jq_string(jq_get(item.value, "key")?)?
+                result.push(JqEntry { key: move key, value: jq_get(item.value, "value")? })
+            }
+            return [jq_pack(result, true)]
+        },
+        "add" | "first" | "last" | "reverse" | "any" | "all" => {
+            if kind != "array" { fail JqError { code: 5 } }
+            let items = jq_members(v)?
+            if name == "add" {
+                let total: str = "null"
+                let budget: u64 = 67108864
+                for item in items {
+                    if total.len() > budget { fail JqError { code: 6 } }
+                    budget -= total.len()
+                    total = jq_binary("+", total, item.value)?
+                }
+                return [move total]
+            }
+            if name == "any" || name == "all" {
+                for item in items {
+                    if jq_truth(item.value) == (name == "any") { return [std.json.encode(name == "any")] }
+                }
+                return [std.json.encode(name == "all")]
+            }
+            if name == "first" || name == "last" {
+                if items.is_empty() { return ["null"] }
+                let i = if name == "first" { 0 } else { items.len()-1 }
+                return [items[i].value.clone()]
+            }
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                let j = if name == "reverse" { items.len()-1-i } else { i }
+                out.push(items[j].value)
+            }
+            out.push("]")
+            return [move out]
+        },
+        _ => { fail JqError {} },
+    }
+}
+
+priv fn jq_function(name: str, v: str, arg: str) -> str fails { std.json.Bad, JqError } {
+    match name {
+        "has" => {
+            if v == "null" { return "false" }
+            let items = jq_members(v)?
+            if v.starts_with("[") {
+                let i = jq_num(arg)?
+                return std.json.encode(i >= 0 && i.to_u64() < items.len())
+            }
+            let key = jq_string(arg)?
+            for field in items { if field.key == key { return "true" } }
+            "false"
+        },
+        "join" => {
+            let sep = jq_string(arg)?
+            let parts: Vec<str> = []
+            let size: u64 = 0
+            for field in jq_members(v)? {
+                size += field.value.len()+sep.len()
+                if size > 67108864 { fail JqError { code: 6 } }
+                if field.value == "null" { parts.push("") } else { parts.push(jq_text(field.value)?) }
+            }
+            std.json.encode(std.text.join(parts, sep))
+        },
+        "split" => {
+            let s = jq_string(v)?
+            let sep = jq_string(arg)?
+            let parts: Vec<str> = []
+            if sep == "" {
+                let offsets = jq_chars(s)
+                for i in 1..offsets.len() { parts.push(s[offsets[i-1]..offsets[i]].clone()) }
+            } else if !s.is_empty() {
+                for part in s.split(sep) { parts.push(part.clone()) }
+            }
+            std.json.encode(parts)
+        },
+        "startswith" => std.json.encode(jq_string(v)?.starts_with(jq_string(arg)?)),
+        "endswith" => std.json.encode(jq_string(v)?.ends_with(jq_string(arg)?)),
+        "contains" => std.json.encode(jq_string(v)?.contains(jq_string(arg)?)),
+        _ => { fail JqError {} },
+    }
+}

@@ -1,0 +1,166 @@
+namespace fastsh_blood
+
+priv struct AwkReader {
+    data: str = ""
+    pos: u64 = 0
+}
+
+priv struct AwkWriter {
+    path: str
+    append: bool
+    pending: str = ""
+    dirty: bool = false
+}
+
+priv fn awk_open_input(mut st: AwkState, file: str, primary: bool) -> Option<AwkReader> needs { Workspace, std.sys.Fs } {
+    let data: str = ""
+    if primary && file == "-" {
+        std.mem.swap(mut data,mut st.stdin)
+    } else if !record_null(file) {
+        if !st.root.is_empty() && !file_allowed(st.root,st.cwd,file) {
+            st.errors.push("awk: read blocked by --root\n")
+            return .None
+        }
+        let .Some(text) = Workspace.read(read_path(st.cwd,file)) else { return .None }
+        data = move text
+    }
+    if data.contains("\r\n") { data = data.replace("\r\n","\n") }
+    .Some(AwkReader { data: move data })
+}
+
+// Share one cursor between the main loop and unredirected getline. Each
+// named reader has its own cursor, and close removes it from the table.
+priv fn awk_next(mut reader: AwkReader, rs: str, mut st: AwkState) -> Option<str> from {} fails { AwkError } {
+    let data = reader.data
+    let start = reader.pos
+    if start >= data.len() { return .None }
+    let end = data.len()
+    reader.pos = data.len()
+    if rs.is_empty() {
+        while start < data.len() && data.byte(start) == 10 { start += 1 }
+        if start == data.len() { return .None }
+        end = data.find_from("\n\n",start) ?? data.len()
+        if end < data.len() { reader.pos = end+2 }
+        else if data.byte(end-1) == 10 { end -= 1 }
+    } else if rs.len() == 1 {
+        end = data.find_from(rs,start) ?? data.len()
+        reader.pos = end+1
+    } else {
+        let re = awk_re(mut st,rs)?
+        let cursor = start
+        while cursor < data.len() {
+            let .Some(hit) = st.regexes[re].find_bytes_at(data,cursor) else { break }
+            if hit.hi > hit.lo { end = hit.lo; reader.pos = hit.hi; break }
+            cursor = hit.hi+1
+            while cursor < data.len() && !data.is_char_boundary(cursor) { cursor += 1 }
+        }
+    }
+    .Some(data[start..end].clone())
+}
+
+priv fn awk_main_next(mut st: AwkState, key: str) -> i64 needs { Workspace, std.sys.Fs } fails { AwkError } {
+    loop {
+        if st.main_input.pos < st.main_input.data.len() {
+            let rs = awk_var(st,"RS").text
+            let reader = AwkReader {}
+            std.mem.swap(mut st.main_input,mut reader)
+            let record = awk_next(mut reader,rs,mut st)?
+            st.main_input = move reader
+            let .Some(line) = record else { continue }
+            for counter in ["NR","FNR"] {
+                let value = awk_num(awk_var(st,counter))+1.0
+                st.vars.insert(counter.clone(),awk_number(value))
+            }
+            if key == "#0" { awk_record(mut st,line) }
+            else { awk_write(mut st,key,awk_input(line))? }
+            return 1
+        }
+        let file: str = "-"
+        if st.operand == st.inputs.len() {
+            if st.opened { return 0 }
+        } else {
+            file = st.inputs[st.operand].clone()
+            st.operand += 1
+            if awk_assignment(mut st,file) { continue }
+        }
+        st.opened = true
+        st.vars.insert("FILENAME",awk_string(file))
+        st.vars.insert("FNR",awk_number(0.0))
+        let .Some(reader) = awk_open_input(mut st,file,true) else {
+            st.errors.push("awk: cannot read $file\n")
+            return -1
+        }
+        st.main_input = move reader
+    }
+}
+
+priv fn awk_getline(mut st: AwkState, key: str, file: str) -> i64 needs { Workspace, std.sys.Fs } fails { AwkError } {
+    let reader = st.readers.remove(file)
+    if reader.is_none() {
+        if st.readers.len() >= 256 { fail AwkError {} }
+        reader = awk_open_input(mut st,file,false)
+    }
+    let .Some(input) = reader else { return -1 }
+    let rs = awk_var(st,"RS").text
+    let record = awk_next(mut input,rs,mut st)?
+    st.readers.insert(file.clone(),move input)
+    let .Some(line) = record else { return 0 }
+    awk_write(mut st,key,awk_input(line))?
+    1
+}
+
+priv fn awk_flush(mut st: AwkState, name: str, close: bool) needs { Workspace, std.sys.Fs } fails { AwkError } {
+    let .Some(writer) = st.writers.remove(name) else { return }
+    if writer.dirty {
+        if !st.root.is_empty() && !file_allowed(st.root,st.cwd,name) { fail AwkError {} }
+        let prior: Option<std.sys.Stat> = try std.sys.Fs.lstat(writer.path)
+        if prior is .Some(meta) && meta.kind != .File { fail AwkError {} }
+        if writer.append {
+            let fd = std.sys.Fs.open(writer.path,.Append) catch { std.sys.IoError { .. } => { fail AwkError {} } }
+            defer { std.sys.Fs.close_quiet(move fd) }
+            Workspace.reset()
+            std.sys.Fs.write_all(fd,writer.pending) catch { std.sys.IoError { .. } => { fail AwkError {} } }
+        } else {
+            std.sys.Fs.write_atomic(writer.path,writer.pending) catch { std.sys.IoError { .. } => { fail AwkError {} } }
+        }
+        Workspace.reset()
+        st.buffered -= writer.pending.len()
+        writer.pending = ""
+        writer.dirty = false
+        writer.append = true
+    }
+    if !close { st.writers.insert(name.clone(),move writer) }
+}
+
+priv fn awk_flush_all(mut st: AwkState) needs { Workspace, std.sys.Fs } fails { AwkError } {
+    let names: Vec<str> = []
+    for name in st.writers.keys_view() { names.push(name.clone()) }
+    for name in names { awk_flush(mut st,name,false)? }
+}
+
+priv fn awk_redirect(mut st: AwkState, name: str, text: str, append: bool) needs { Workspace, std.sys.Fs } fails { AwkError } {
+    if name == "/dev/stdout" { st.output.push(text); return }
+    if name == "/dev/stderr" { st.errors.push(text); return }
+    if record_null(name) { return }
+    let existing = st.writers.remove(name)
+    let writer = AwkWriter { path: full_path(st.cwd,name), append: append }
+    if existing is .Some(w) { writer = move w }
+    else {
+        if st.writers.len() >= 256 || name == "" || name.ends_with(".") || name.ends_with(" ") ||
+            name.ends_with("/") || name.ends_with("\\") || name.contains("\u{0}") ||
+            (name.len() > 2 && name[ name.floor_char_boundary(2)..name.len()].contains(":")) { fail AwkError {} }
+        if !st.root.is_empty() && !file_allowed(st.root,st.cwd,name) {
+            st.errors.push("awk: write blocked by --root\n")
+            fail AwkError {}
+        }
+        let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(writer.path)
+        if meta is .Some(info) && info.kind != .File { fail AwkError {} }
+    }
+    writer.pending.push(text)
+    writer.dirty = true
+    st.buffered += text.len()
+    let flush = writer.pending.len() >= 65536
+    st.writers.insert(name.clone(),move writer)
+    if flush { awk_flush(mut st,name,false)? }
+    if st.buffered >= 1048576 { awk_flush_all(mut st)? }
+}

@@ -1,0 +1,56 @@
+namespace fastsh_blood
+
+priv fn seconds_to_ns(value: i64) -> Option<i64> {
+    if value < -9223372036 || value > 9223372036 { return .None }
+    .Some(value*1000000000)
+}
+
+// Resolve once per query. fd includes equality, find -newermt does not.
+priv fn changed_since(raw: str) -> Option<i64> needs { Workspace, std.sys.Clock } {
+    let s = raw.trim()
+    if s.starts_with("@") {
+        let secs: Option<i64> = try std.num.parse_i64(s[1..s.len()])
+        let .Some(v) = secs else { return .None }
+        return seconds_to_ns(v)
+    }
+    if s.len() >= 10 && s.byte(4) == 45 {
+        let date = s.replace(" ","T")
+        if date.ends_with("Z") || date.contains("+") || (date.len() > 10 && date[10..date.len()].contains("-")) {
+            let value: Option<std.time.Timestamp> = try std.time.parse_rfc3339(date)
+            let .Some(t) = value else { return .None }
+            return .Some(t.ns)
+        }
+        if date.len() != 10 && date.len() != 16 && date.len() != 19 { return .None }
+        let local = date.replace("T"," ")
+        if local.len() == 10 { local.push(" 00:00") }
+        let ticks = Workspace.date_ticks(local)
+        if ticks == 0 || ticks > 208678456368547758 || ticks < 24211015631452242 { return .None }
+        return .Some((ticks.to_i64()-116444736000000000)*100)
+    }
+    let age = std.text.ascii_lower_str(s)
+    let end = if age.ends_with("ago") { age.len()-3 } else { age.len() }
+    let i: u64 = 0
+    let total: u64 = 0
+    if end == 0 { return .None }
+    while i < end {
+        let start = i
+        while i < end && decimal(age.byte(i)) { i += 1 }
+        if start == i { return .None }
+        let count = std.num.parse_u64(age[start..i]) ?? std.u64.MAX
+        while i < end && (age.byte(i) == 32 || age.byte(i) == 9) { i += 1 }
+        let unit = i
+        while i < end && age.byte(i) >= 97 && age.byte(i) <= 122 { i += 1 }
+        let scale: u64 = match age[unit..i] {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "d" | "day" | "days" => 86400, "w" | "week" | "weeks" => 604800,
+            "month" | "months" => 2630016, "y" | "year" | "years" => 31557600,
+            _ => { return .None },
+        }
+        if count > (9223372036-total)/scale { return .None }
+        total += count*scale
+        while i < end && (age.byte(i) == 32 || age.byte(i) == 9) { i += 1 }
+    }
+    .Some(std.sys.Clock.wall().ns-total.to_i64()*1000000000)
+}

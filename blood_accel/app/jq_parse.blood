@@ -1,0 +1,191 @@
+namespace fastsh_blood
+
+@derive(Copy)
+priv struct JqError { code: u8 = 3 }
+
+// Child indices point backwards. A filter is compiled once for the entire
+// input stream, including all iterations of map and select.
+priv struct JqNode {
+    op: str
+    text: str = ""
+    left: u64 = 0
+    right: u64 = 0
+}
+
+priv struct JqParser {
+    words: Vec<str> = []
+    nodes: Vec<JqNode> = []
+    pos: u64 = 0
+}
+
+priv fn jq_tokens(s: str) -> Vec<str> fails { JqError } {
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c <= 32 { i += 1; continue }
+        if c == 35 { i = s.find_from("\n", i) ?? s.len(); continue }
+        if tokens.len() >= 4096 { fail JqError {} }
+        let start = i
+        i += 1
+        if identifier(c) || c == 36 || c == 64 {
+            while i < s.len() && (identifier(s.byte(i)) || decimal(s.byte(i))) { i += 1 }
+        } else if decimal(c) {
+            while i < s.len() && decimal(s.byte(i)) { i += 1 }
+            if i < s.len() && s.byte(i) == 46 {
+                i += 1
+                while i < s.len() && decimal(s.byte(i)) { i += 1 }
+            }
+            if i < s.len() && (s.byte(i) == 101 || s.byte(i) == 69) {
+                i += 1
+                if i < s.len() && (s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
+                while i < s.len() && decimal(s.byte(i)) { i += 1 }
+            }
+        } else if c == 34 {
+            while i < s.len() && s.byte(i) != 34 {
+                if s.byte(i) == 92 { i += 1 }
+                i += 1
+            }
+            if i >= s.len() { fail JqError {} }
+            i += 1
+        } else if c >= 128 { fail JqError {} }
+        else if i < s.len() && ((s.byte(i) == 61 && (c == 61 || c == 33 || c == 60 || c == 62))
+            || (c == 47 && s.byte(i) == 47)) { i += 1 }
+        tokens.push(s[start..i].clone())
+    }
+    tokens.push("")
+    move tokens
+}
+
+priv fn jq_accept(mut p: JqParser, word: str) -> bool {
+    if p.words[p.pos] != word { return false }
+    p.pos += 1
+    true
+}
+
+priv fn jq_require(mut p: JqParser, word: str) fails { JqError } {
+    if !jq_accept(mut p, word) { fail JqError {} }
+}
+
+priv fn jq_node(mut p: JqParser, move node: JqNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn jq_key(word: str) -> str fails { JqError } {
+    if word.starts_with("\"") {
+        let c = std.json.Cursor.new(word)
+        return c.as_str() catch { std.json.Bad { .. } => { fail JqError {} } }
+    }
+    if word.is_empty() || !identifier(word.byte(0)) { fail JqError {} }
+    word.clone()
+}
+
+priv fn jq_bound(mut p: JqParser) -> str fails { JqError } {
+    let negative = jq_accept(mut p, "-")
+    let digit = p.words[p.pos].clone()
+    if digit == "" || !decimal(digit.byte(0)) {
+        if negative { fail JqError {} }
+        return ""
+    }
+    p.pos += 1
+    if negative { "-$digit" } else { move digit }
+}
+
+priv fn jq_expr(mut p: JqParser, min_prec: u64, depth: u64) -> u64 fails { JqError } {
+    if depth > 64 { fail JqError {} }
+    let t = p.words[p.pos].clone()
+    if t == "" { fail JqError {} }
+    p.pos += 1
+    let lhs: u64 = 0
+    let initial_dot = false
+    if t == "." {
+        lhs = jq_node(mut p, JqNode { op: "." })
+        let next = p.words[p.pos].clone()
+        initial_dot = next != "" && next != "and" && next != "or"
+            && (identifier(next.byte(0)) || next.starts_with("\""))
+    } else if t == "(" {
+        lhs = jq_expr(mut p, 1, depth+1)?
+        jq_require(mut p, ")")?
+    } else if t == "[" {
+        if jq_accept(mut p, "]") { lhs = jq_node(mut p, JqNode { op: "literal", text: "[]" }) }
+        else {
+            let child = jq_expr(mut p, 1, depth+1)?
+            jq_require(mut p, "]")?
+            lhs = jq_node(mut p, JqNode { op: "array", left: child })
+        }
+    } else if t == "{" {
+        lhs = jq_node(mut p, JqNode { op: "literal", text: "{}" })
+        if !jq_accept(mut p, "}") {
+            loop {
+                let key = jq_key(p.words[p.pos])?
+                p.pos += 1
+                let child: u64 = 0
+                if jq_accept(mut p, ":") { child = jq_expr(mut p, 3, depth+1)? }
+                else {
+                    let id = jq_node(mut p, JqNode { op: "." })
+                    child = jq_node(mut p, JqNode { op: "field", text: key.clone(), left: id })
+                }
+                lhs = jq_node(mut p, JqNode { op: "pair", left: lhs, right: child, text: key.clone() })
+                if jq_accept(mut p, "}") { break }
+                jq_require(mut p, ",")?
+            }
+        }
+    } else if t == "-" {
+        let child = jq_expr(mut p, 10, depth+1)?
+        lhs = jq_node(mut p, JqNode { op: "neg", left: child })
+    } else if t == "true" || t == "false" || t == "null" || decimal(t.byte(0)) || t.starts_with("\"") {
+        let c = std.json.Cursor.new(t)
+        c.skip_value() catch { std.json.Bad { .. } => { fail JqError {} } }
+        if !c.at_end() { fail JqError {} }
+        lhs = jq_node(mut p, JqNode { op: "literal", text: t.clone() })
+    } else if t.byte(0) == 36 {
+        lhs = jq_node(mut p, JqNode { op: "var", text: t.clone() })
+    } else if identifier(t.byte(0)) || t.byte(0) == 64 {
+        if jq_accept(mut p, "(") {
+            let child = jq_expr(mut p, 1, depth+1)?
+            jq_require(mut p, ")")?
+            lhs = jq_node(mut p, JqNode { op: "call", text: t.clone(), left: child })
+        } else { lhs = jq_node(mut p, JqNode { op: "builtin", text: t.clone() }) }
+    } else { fail JqError {} }
+    loop {
+        if initial_dot || jq_accept(mut p, ".") {
+            initial_dot = false
+            let key = jq_key(p.words[p.pos])?
+            p.pos += 1
+            lhs = jq_node(mut p, JqNode { op: "field", left: lhs, text: move key })
+        } else if jq_accept(mut p, "[") {
+            if jq_accept(mut p, "]") { lhs = jq_node(mut p, JqNode { op: "each", left: lhs }); continue }
+            if p.words[p.pos].starts_with("\"") {
+                let key = jq_key(p.words[p.pos])?
+                p.pos += 1
+                lhs = jq_node(mut p, JqNode { op: "field", left: lhs, text: move key })
+            } else {
+                let lo = jq_bound(mut p)?
+                if jq_accept(mut p, ":") {
+                    let hi = jq_bound(mut p)?
+                    lhs = jq_node(mut p, JqNode { op: "slice", left: lhs, text: "$lo:$hi" })
+                } else {
+                    if lo == "" { fail JqError {} }
+                    lhs = jq_node(mut p, JqNode { op: "index", left: lhs, text: move lo })
+                }
+            }
+            jq_require(mut p, "]")?
+        } else if jq_accept(mut p, "?") {
+            lhs = jq_node(mut p, JqNode { op: "optional", left: lhs })
+        } else {
+            let op = p.words[p.pos].clone()
+            let prec: u64 = match op {
+                "|" => 1, "," => 2, "//" => 3, "or" => 4, "and" => 5,
+                "==" | "!=" | "<" | "<=" | ">" | ">=" => 6,
+                "+" | "-" => 7, "*" | "/" | "%" => 8, _ => 0,
+            }
+            if prec < min_prec { break }
+            p.pos += 1
+            let rhs = jq_expr(mut p, prec+1, depth+1)?
+            lhs = jq_node(mut p, JqNode { op: move op, left: lhs, right: rhs })
+        }
+    }
+    lhs
+}

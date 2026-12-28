@@ -3,6 +3,11 @@ namespace fastsh_blood
 // Use attributes-only handles and share reads, writes and deletes. Times
 // cross this boundary as FILETIME ticks (100 ns since 1601).
 priv shareable extern service FileApi {
+    fn identity(handle: u64, @ptr mut data: [u32]) -> i32 = "GetFileInformationByHandle"
+    fn info(handle: u64, kind: u32, @ptr mut data: [u64], size: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn decode(cp: u32, flags: u32, @ptr input: [u8], size: i32, @ptr mut wide: [u16], capacity: i32) -> i32 = "MultiByteToWideChar"
+    fn encode(cp: u32, flags: u32, @ptr wide: [u16], size: i32, @ptr mut output: [u8], capacity: i32, replacement: u64, used: u64) -> i32 = "WideCharToMultiByte"
+    fn ansi_page() -> u32 = "GetACP"
     fn attrs(@ptr name: [u16]) -> u32 = "GetFileAttributesW"
     fn set_attrs(@ptr name: [u16], bits: u32) -> i32 = "SetFileAttributesW"
     fn disposition(handle: u64, kind: u32, mut flags: u32, len: u32) -> i32 = "SetFileInformationByHandle"

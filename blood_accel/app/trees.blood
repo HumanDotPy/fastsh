@@ -50,12 +50,3 @@ priv fn copy_entry(source: str, dest: str, depth: u64, mut state: CopyState)
     if Workspace.file_transfer(source, dest, false, state.exclusive) { return true }
     state.force && target.is_some() && Workspace.unlink_readonly(dest) && Workspace.file_transfer(source, dest, false, true)
 }
-
-priv fn find_tree(path: str, label: str, depth: u64, mut out: str)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    out.push("$label\n")
-    if depth >= 128 || std.sys.Fs.stat(path)?.kind != .Dir { return }
-    for entry in std.sys.Fs.list(path)? {
-        find_tree(full_path(path, entry.name), "$label/${entry.name}", depth+1, mut out)?
-    }
-}

@@ -1,0 +1,51 @@
+namespace fastsh_blood
+
+@derive(Copy)
+priv struct FileDetails {
+    inode: u64 = 0
+    device: u32 = 0
+    blocks: u64 = 0
+    created: i64 = 0
+    accessed: i64 = 0
+    changed: i64 = 0
+    readonly: bool = false
+}
+
+priv fn unix_nanos(value: u64) -> i64 {
+    if value < 24211015631452242 || value > 208678456368547758 { return 0 }
+    (value.to_i64()-116444736000000000)*100
+}
+
+priv fn file_details(path: str) -> Option<FileDetails> needs { FileApi } {
+    let wide = scan_path(path,false)
+    if wide.is_empty() { return .None }
+    let h = FileApi.open(wide.view_of(),128,7,0,3,0x02000000,0)
+    if h == std.u64.MAX { return .None }
+    defer { let _ = FileApi.close(h) }
+    // Native layouts are 13 DWORDs (BY_HANDLE_FILE_INFORMATION),
+    // 40 bytes (FILE_BASIC_INFO), and 24 bytes (FILE_STANDARD_INFO).
+    let id: [u32; 13] = [0; 13]
+    let basic: [u64; 5] = [0; 5]
+    let allocation: [u64; 3] = [0; 3]
+    if FileApi.identity(h,mut id[0..13]) == 0 || FileApi.info(h,0,mut basic[0..5],40) == 0 ||
+        FileApi.info(h,1,mut allocation[0..3],24) == 0 { return .None }
+    let bytes = allocation[0]
+    .Some(FileDetails {
+        inode: (id[11].to_u64() << 32) | id[12].to_u64(), device: id[7],
+        readonly: (id[0] & 1) != 0, created: unix_nanos(basic[0]),
+        accessed: unix_nanos(basic[1]), changed: unix_nanos(basic[3]),
+        blocks: bytes/1024 + (if bytes%1024 == 0 { 0 } else { 1 })
+    })
+}
+
+priv fn stat_timestamp(ns: i64, human: bool) -> str needs { std.sys.Clock } {
+    let secs = stat_timestamp_secs(ns)
+    if !human { return "$secs" }
+    let t = std.time.Timestamp { ns: ns }
+    let local = std.time.local(t) ?? std.time.utc(t)
+    let clock = std.time.format_civil(local,"%Y-%m-%d %H:%M:%S")
+    let zone = std.time.format_civil(local,"%z")
+    let frac = (ns%1000000000+1000000000)%1000000000
+    let digits = "000000000$frac"
+    "$clock.${digits[digits.len()-9..digits.len()]} $zone"
+}

@@ -17,7 +17,7 @@ priv struct Finished {
     skipped: bool = false
 }
 
-priv fn run_one(env: std.sys.EnvMap, req: Request) -> Finished needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn run_one(env: std.sys.EnvMap, req: Request) -> Finished needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let external = false
     if !req.bindings.is_empty() {
         if Workspace.root() != "" { return skipped("dependencies disabled in fenced mode") }
@@ -36,10 +36,10 @@ priv fn run_one(env: std.sys.EnvMap, req: Request) -> Finished needs { Workspace
                 std.Malformed { .. } => { return skipped("invalid binding") }
             }
         }
-        let result = execute(scoped, req.cmd, req.cwd, req.timeout, "", mut external)
+        let result = execute(scoped, req.cmd, req.cwd, req.timeout, "", false, mut external)
         return Finished { result: move result, external: external }
     }
-    let r = execute(env, req.cmd, req.cwd, req.timeout, "", mut external)
+    let r = execute(env, req.cmd, req.cwd, req.timeout, "", false, mut external)
     Finished { result: move r, external: external }
 }
 

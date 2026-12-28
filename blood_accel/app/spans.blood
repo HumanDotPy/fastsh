@@ -1,0 +1,171 @@
+namespace fastsh_blood
+
+// The span reader tracks lexical state across physical lines. Only delimiters
+// outside literals and comments can change the enclosing declaration's extent.
+priv struct SpanState {
+    quote: u8 = 0
+    raw_hashes: u64 = 0
+    verbatim: bool = false
+    block: u64 = 0
+    depth: u64 = 0
+    parens: u64 = 0
+    body: bool = false
+    regex_class: bool = false
+    previous: u8 = 0
+    templates: Vec<u64> = []
+}
+
+priv fn rust_char_literal(s: str, pos: u64) -> bool {
+    if pos+1 >= s.len() { return false }
+    if s.byte(pos+1) == 92 { return true }
+    let i = pos+2
+    while i < s.len() && (s.byte(i) & 192) == 128 { i += 1 }
+    i < s.len() && s.byte(i) == 39
+}
+
+priv fn brace_line(s: str, ext: str, mut st: SpanState) -> bool {
+    let js = js_source(ext)
+    let i: u64 = 0
+    while i < s.len() {
+        let pos = i
+        let c = s.byte(i)
+        i += 1
+        let next: u8 = if i < s.len() { s.byte(i) } else { 0 }
+        if st.block > 0 {
+            if c == 42 && next == 47 { st.block -= 1; i += 1 }
+            else if ext == "rs" && c == 47 && next == 42 { st.block += 1; i += 1 }
+            continue
+        }
+        if st.quote != 0 {
+            if st.raw_hashes > 0 {
+                if c == 34 {
+                    let end = i
+                    while end < s.len() && s.byte(end) == 35 { end += 1 }
+                    if end-i >= st.raw_hashes-1 { i += st.raw_hashes-1; st.quote = 0; st.raw_hashes = 0 }
+                }
+                continue
+            }
+            if st.verbatim && c == 34 && next == 34 { i += 1; continue }
+            if !st.verbatim && c == 92 && !(ext == "go" && st.quote == 96) {
+                if i < s.len() { i += 1 }
+                continue
+            }
+            if st.quote == 47 {
+                if c == 91 { st.regex_class = true }
+                if c == 93 { st.regex_class = false }
+                if st.regex_class { continue }
+            }
+            if st.quote == 96 && js && c == 36 && next == 123 {
+                st.templates.push(st.depth)
+                st.depth += 1
+                st.quote = 0
+                i += 1
+                continue
+            }
+            if st.quote == c { st.quote = 0; st.verbatim = false; st.previous = 97 }
+            continue
+        }
+        if c <= 32 { continue }
+        if c == 47 && next == 47 { break }
+        if c == 47 && next == 42 { st.block = 1; i += 1; continue }
+        if c == 47 && js && (st.previous == 61 || st.previous == 40 || st.previous == 44 || st.previous == 58) {
+            st.quote = 47
+            continue
+        }
+        if ext == "rs" && c == 114 && (next == 35 || next == 34) {
+            let end = i
+            while end < s.len() && s.byte(end) == 35 { end += 1 }
+            if end < s.len() && s.byte(end) == 34 {
+                st.raw_hashes = end-i+1
+                st.quote = 34
+                i = end+1
+                continue
+            }
+        }
+        if c == 39 && ext == "rs" && !rust_char_literal(s, pos) { continue }
+        if c == 39 || c == 34 || c == 96 {
+            st.quote = c
+            st.verbatim = ext == "cs" && c == 34 && pos > 0 && s.byte(pos-1) == 64
+            continue
+        }
+        if c == 40 || c == 91 { st.parens += 1 }
+        if (c == 41 || c == 93) && st.parens > 0 { st.parens -= 1 }
+        if c == 123 {
+            if st.depth == 0 && (st.parens == 0 || (js && st.previous == 62)) { st.body = true }
+            st.depth += 1
+        }
+        if c == 125 {
+            if st.depth == 0 { return true }
+            st.depth -= 1
+            let n = st.templates.len()
+            if n > 0 && st.templates[n-1] == st.depth {
+                st.templates.truncate(n-1)
+                st.quote = 96
+            } else if st.body && st.depth == 0 { return true }
+        }
+        if c == 59 && st.depth == 0 && st.parens == 0 { return true }
+        st.previous = c
+    }
+    false
+}
+
+priv fn python_end(lines: Vec<str>, row: u64) -> u64 {
+    let indent = source_indent(lines[row])
+    let last = row+1
+    let started = false
+    let triple: str = ""
+    for i in row..lines.len() {
+        let s = lines[i].trim()
+        if s.is_empty() { continue }
+        if triple.is_empty() && started && source_indent(lines[i]) <= indent { break }
+        last = i+1
+        if !triple.is_empty() {
+            if s.contains(triple) { triple = "" }
+            continue
+        }
+        if !started {
+            if s.ends_with(":") { started = true }
+            else if s.contains("):") { break }
+            continue
+        }
+        if s.starts_with("\"\"\"") || s.starts_with("'''") {
+            if !s[3..s.len()].contains(s[0..3]) { triple = s[0..3].clone() }
+        }
+    }
+    last
+}
+
+priv fn symbol_end(ext: str, lines: Vec<str>, d: Declaration) -> u64 {
+    let start = d.row
+    if d.level > 0 {
+        let fence: str = ""
+        let last = start+1
+        for i in start+1..lines.len() {
+            if heading(lines[i], mut fence) is .Some(h) && h.level <= d.level { break }
+            if !lines[i].trim().is_empty() { last = i+1 }
+        }
+        return last
+    }
+    if ext == "py" || ext == "pyi" { return python_end(lines, start) }
+    if ext == "rb" || ext == "lua" || ext == "luau" {
+        let indentation = source_indent(lines[start])
+        for i in start+1..lines.len() {
+            let s = lines[i].trim()
+            if s.is_empty() || source_indent(lines[i]) > indentation { continue }
+            if s == "end" || s.starts_with("end ") { return i+1 }
+            break
+        }
+        return start+1
+    }
+    let st = SpanState {}
+    for i in start..lines.len() {
+        if i > start && !st.body && st.parens == 0 && st.depth == 0 && st.block == 0 && st.quote == 0 {
+            let t = lines[i].trim()
+            if !t.is_empty() && !t.starts_with("{") && !t.starts_with("where") &&
+                !t.starts_with(":") && !t.starts_with("->") && !t.starts_with("//") &&
+                source_indent(lines[i]) <= source_indent(lines[start]) { break }
+        }
+        if brace_line(lines[i], ext, mut st) { return i+1 }
+    }
+    start+1
+}

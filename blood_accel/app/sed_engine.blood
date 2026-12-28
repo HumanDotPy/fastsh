@@ -1,0 +1,172 @@
+namespace fastsh_blood
+
+priv fn sed_hit(p: SedPoint, line: str, row: u64, last: bool, ending: bool) -> bool {
+    if p.last { return last }
+    if p.re is .Some(re) { return re.is_match_bytes_at(line, 0) }
+    if ending { row >= p.row } else { row == p.row }
+}
+
+// State 0 waits for the start, 1 is inside a range and 2 closes a 0,/re/ range.
+priv fn sed_selected(op: SedOp, line: str, row: u64, last: bool, mut state: u8) -> bool {
+    let .Some(first) = op.first else { return true }
+    let .Some(end) = op.last else { return sed_hit(first, line, row, last, false) }
+    if first.row == 0 && !first.last && first.re.is_none() {
+        if state == 2 { return false }
+        if sed_hit(end, line, row, last, true) { state = 2 }
+        return true
+    }
+    if state == 1 {
+        if sed_hit(end, line, row, last, true) { state = 0 }
+        return true
+    }
+    if !sed_hit(first, line, row, last, false) { return false }
+    if end.re.is_some() || !sed_hit(end, line, row, last, true) { state = 1 }
+    true
+}
+
+priv fn sed_case(mut out: str, value: str, mode: u8, mut once: u8) {
+    if value.is_empty() { return }
+    let i: u64 = 0
+    if once != 0 {
+        i = 1
+        while i < value.len() && !value.is_char_boundary(i) { i += 1 }
+        if once == 117 { out.push(std.text.upper(value[0..i])) }
+        else { out.push(std.text.lower(value[0..i])) }
+        once = 0
+    }
+    if mode == 85 { out.push(std.text.upper(value[i..value.len()])) }
+    else if mode == 76 { out.push(std.text.lower(value[i..value.len()])) }
+    else { out.push(value[i..value.len()]) }
+}
+
+priv fn sed_expand(mut out: str, repl: str, line: str, caps: regex.Captures) {
+    let mode: u8 = 0
+    let once: u8 = 0
+    let i: u64 = 0
+    while i < repl.len() {
+        let start = i
+        while i < repl.len() && repl.byte(i) != 38 && repl.byte(i) != 92 { i += 1 }
+        if i > start { sed_case(mut out, repl[start..i], mode, mut once) }
+        if i == repl.len() { break }
+        let c = repl.byte(i)
+        i += 1
+        let group: u64 = 0
+        if c == 92 {
+            if i == repl.len() { out.push("\\"); break }
+            let b = repl.byte(i)
+            i += 1
+            if decimal(b) { group = (b-48).to_u64() }
+            else if b == 85 || b == 76 { mode = b; continue }
+            else if b == 117 || b == 108 { once = b; continue }
+            else if b == 69 { mode = 0; once = 0; continue }
+            else {
+                while i < repl.len() && !repl.is_char_boundary(i) { i += 1 }
+                let piece = match b {
+                    'n' => "\n", 't' => "\t", 'r' => "\r", 'a' => "\u{7}", 'f' => "\u{c}", 'v' => "\u{b}",
+                    _ => repl[start+1..i].clone(),
+                }
+                sed_case(mut out, piece, mode, mut once)
+                continue
+            }
+        }
+        if caps.get(group) is .Some(hit) {
+            if line.is_char_boundary(hit.lo) && line.is_char_boundary(hit.hi) {
+                sed_case(mut out, line[hit.lo..hit.hi], mode, mut once)
+            }
+        }
+    }
+}
+
+priv fn sed_replace(op: SedOp, line: str) -> Option<str> {
+    let .Some(re) = op.pattern else { return .None }
+    let pos: u64 = 0
+    let start: u64 = 0
+    let matches: u64 = 0
+    let previous = std.u64.MAX
+    let changed = false
+    let out: str = ""
+    while pos <= line.len() {
+        let .Some(caps) = re.captures_at(line, pos) else { break }
+        let .Some(hit) = caps.get(0) else { break }
+        if !line.is_char_boundary(hit.lo) || !line.is_char_boundary(hit.hi) { return .None }
+        pos = hit.hi
+        if hit.lo == hit.hi {
+            pos += 1
+            while pos < line.len() && !line.is_char_boundary(pos) { pos += 1 }
+            if previous == hit.lo { continue }
+        }
+        previous = hit.hi
+        matches += 1
+        if matches < op.occurrence { continue }
+        changed = true
+        out.push(line[start..hit.lo])
+        sed_expand(mut out, op.text, line, caps)
+        start = hit.hi
+        if !op.global { break }
+    }
+    if !changed { return .None }
+    out.push(line[start..line.len()])
+    .Some(move out)
+}
+
+priv struct SedStream {
+    output: str = ""
+    eol: str = "\n"
+    keep_eol: bool = false
+    pending: bool = false
+    quit: bool = false
+    row: u64 = 0
+    states: Vec<u8> = []
+}
+
+priv fn sed_emit(mut stream: SedStream, line: str, terminated: bool) {
+    if stream.pending { stream.output.push(stream.eol) }
+    stream.output.push(line)
+    if terminated { stream.output.push(stream.eol) }
+    stream.pending = !terminated
+}
+
+priv fn sed_apply(mut stream: SedStream, data: str, ops: Vec<SedOp>, quiet: bool, final_input: bool) {
+    let i: u64 = 0
+    let appended: str = ""
+    while i < data.len() && !stream.quit {
+        let end = data.find_from("\n", i) ?? data.len()
+        let terminated = end < data.len()
+        let stop = if terminated && end > i && data.byte(end-1) == 13 { end-1 } else { end }
+        if stream.keep_eol && terminated { stream.eol = if stop < end { "\r\n" } else { "\n" } }
+        let line = data[i..stop].clone()
+        i = end+1
+        stream.row += 1
+        let last = final_input && i >= data.len()
+        let deleted = false
+        for j in 0..ops.len() {
+            let op = ops[j]
+            if sed_selected(op, line, stream.row, last, mut stream.states[j]) == op.negate { continue }
+            match op.action {
+                'p' => { sed_emit(mut stream, line, terminated) },
+                'q' => { stream.quit = true; break },
+                'd' => { deleted = true; break },
+                'i' => { sed_emit(mut stream, op.text, true) },
+                'a' => { appended.push(op.text); appended.push(stream.eol) },
+                'c' => {
+                    if stream.states[j] != 1 { sed_emit(mut stream, op.text, true) }
+                    deleted = true
+                    break
+                },
+                's' => {
+                    if sed_replace(op, line) is .Some(next) {
+                        line = move next
+                        if op.print_match { sed_emit(mut stream, line, terminated) }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !deleted && !quiet { sed_emit(mut stream, line, terminated) }
+        if !appended.is_empty() {
+            if stream.pending { stream.output.push(stream.eol); stream.pending = false }
+            stream.output.push(appended)
+            appended = ""
+        }
+    }
+}

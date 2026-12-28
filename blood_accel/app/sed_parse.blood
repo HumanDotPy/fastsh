@@ -1,0 +1,187 @@
+namespace fastsh_blood
+
+priv struct SedPoint {
+    row: u64 = 0
+    last: bool = false
+    re: Option<regex.Matcher> = .None
+}
+
+priv struct SedOp {
+    first: Option<SedPoint> = .None
+    last: Option<SedPoint> = .None
+    negate: bool = false
+    action: u8 = 0
+    pattern: Option<regex.Matcher> = .None
+    text: str = ""
+    global: bool = false
+    occurrence: u64 = 1
+    print_match: bool = false
+}
+
+priv fn sed_part(s: str, mut pos: u64, delim: u8, pattern: bool) -> Option<str> {
+    let out: str = ""
+    let bracket = false
+    let start = pos
+    while pos < s.len() {
+        let c = s.byte(pos)
+        if c == delim && !bracket {
+            out.push(s[start..pos])
+            pos += 1
+            return .Some(move out)
+        }
+        if c == 92 && pos+1 < s.len() {
+            if s.byte(pos+1) == delim {
+                out.push(s[start..pos])
+                start = pos+1
+            }
+            pos += 2
+            continue
+        }
+        if pattern && c == 91 && delim != 91 { bracket = true }
+        if c == 93 { bracket = false }
+        pos += 1
+    }
+    .None
+}
+
+priv fn sed_meta(c: u8) -> bool {
+    c == 40 || c == 41 || c == 43 || c == 63 || c == 123 || c == 125 || c == 124
+}
+
+priv fn sed_regex(pattern: str, extended: bool, insensitive: bool, mut prior: str) -> Option<regex.Matcher> {
+    if !pattern.is_empty() { prior = pattern.clone() }
+    if prior.is_empty() { return .None }
+    let expr: str = if insensitive { "(?i)" } else { "" }
+    let bracket = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < prior.len() {
+        let c = prior.byte(i)
+        if c == 92 && i+1 < prior.len() {
+            let next = prior.byte(i+1)
+            if !bracket && !extended && sed_meta(next) {
+                expr.push(prior[start..i])
+                start = i+1
+            } else if !bracket && (next == 60 || next == 62) {
+                expr.push(prior[start..i])
+                expr.push("\\b")
+                start = i+2
+            }
+            i += 2
+            continue
+        }
+        if c == 91 { bracket = true }
+        if c == 93 { bracket = false }
+        if !extended && !bracket && sed_meta(c) {
+            expr.push(prior[start..i])
+            expr.push("\\")
+            start = i
+        }
+        i += 1
+    }
+    expr.push(prior[start..prior.len()])
+    try regex.Matcher.compile(expr, regex.CompileOptions { budget: .Runtime })
+}
+
+priv fn sed_point(s: str, mut i: u64, extended: bool, mut prior: str) -> Option<SedPoint> {
+    spaces(s, mut i)
+    if i == s.len() { return .None }
+    let c = s.byte(i)
+    if c == 36 { i += 1; return .Some(SedPoint { last: true }) }
+    if c == 47 {
+        i += 1
+        let .Some(p) = sed_part(s, mut i, 47, true) else { return .None }
+        let fold = i < s.len() && s.byte(i) == 73
+        if fold { i += 1 }
+        let re = sed_regex(p, extended, fold, mut prior)
+        if re.is_none() { return .None }
+        return .Some(SedPoint { re: move re })
+    }
+    let start = i
+    while i < s.len() && decimal(s.byte(i)) { i += 1 }
+    let n: Option<u64> = try std.num.parse_u64(s[start..i])
+    let .Some(row) = n else { return .None }
+    .Some(SedPoint { row: row })
+}
+
+priv fn sed_program(s: str, extended: bool) -> Option<Vec<SedOp>> {
+    let ops: Vec<SedOp> = []
+    let prior: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c == 59 { i += 1; continue }
+        if c == 35 { i = s.find_from("\n", i) ?? s.len(); continue }
+        let op = SedOp {}
+        if decimal(c) || c == 36 || c == 47 {
+            op.first = sed_point(s, mut i, extended, mut prior)
+            if op.first.is_none() { return .None }
+            spaces(s, mut i)
+            if i < s.len() && s.byte(i) == 44 {
+                i += 1
+                op.last = sed_point(s, mut i, extended, mut prior)
+                if op.last.is_none() { return .None }
+            }
+        }
+        spaces(s, mut i)
+        if i < s.len() && s.byte(i) == 33 { op.negate = true; i += 1; spaces(s, mut i) }
+        if i == s.len() { return .None }
+        op.action = s.byte(i)
+        i += 1
+        match op.action {
+            'p' | 'q' | 'd' => {},
+            's' => {
+                if i == s.len() { return .None }
+                let delim = s.byte(i)
+                if delim >= 128 || delim == 92 || delim == 10 { return .None }
+                i += 1
+                let .Some(pattern) = sed_part(s, mut i, delim, true) else { return .None }
+                let .Some(repl) = sed_part(s, mut i, delim, false) else { return .None }
+                op.text = move repl
+                let insensitive = false
+                let numbered = false
+                while i < s.len() {
+                    let flag = s.byte(i)
+                    if flag == 103 { op.global = true }
+                    else if flag == 105 || flag == 73 { insensitive = true }
+                    else if flag == 112 { op.print_match = true }
+                    else if decimal(flag) && !numbered {
+                        let start = i
+                        while i < s.len() && decimal(s.byte(i)) { i += 1 }
+                        op.occurrence = std.num.parse_u64(s[start..i]) ?? 0
+                        if op.occurrence == 0 { return .None }
+                        numbered = true
+                        continue
+                    } else { break }
+                    i += 1
+                }
+                op.pattern = sed_regex(pattern, extended, insensitive, mut prior)
+                let .Some(compiled) = op.pattern else { return .None }
+                let group_count = compiled.capture_names().len
+                let j: u64 = 0
+                while j+1 < op.text.len() {
+                    if op.text.byte(j) == 92 {
+                        let refnum = op.text.byte(j+1)
+                        if decimal(refnum) && (refnum-48).to_u64() > group_count { return .None }
+                        j += 2
+                    } else { j += 1 }
+                }
+            },
+            'a' | 'i' | 'c' => {
+                spaces(s, mut i)
+                if i < s.len() && s.byte(i) == 92 {
+                    i += 1
+                    if i < s.len() && s.byte(i) == 10 { i += 1 }
+                }
+                let end = s.find_from("\n", i) ?? s.len()
+                op.text = unescape(s[i..end])
+                i = end
+            },
+            _ => { return .None },
+        }
+        spaces(s, mut i)
+        if i < s.len() && s.byte(i) != 59 && s.byte(i) != 10 && s.byte(i) != 35 { return .None }
+        ops.push(move op)
+    }
+    .Some(move ops)
+}

@@ -1,0 +1,178 @@
+namespace fastsh_blood
+
+@derive(Copy)
+priv struct JqOptions {
+    compact: bool = false
+    raw: bool = false
+    join: bool = false
+    lines: bool = false
+    slurp: bool = false
+    null_input: bool = false
+    status: bool = false
+}
+
+priv struct JqOutput {
+    text: str = ""
+    status: u8 = 4
+    collected: str = ""
+    seen: bool = false
+}
+
+priv fn jq_run_value(prog: JqProgram, opts: JqOptions, value: str, mut out: JqOutput)
+    fails { JqError, std.json.Bad } {
+    let budget: u64 = 268435456
+    for result in jq_eval(prog, prog.root, value, 0, mut budget)? {
+        let s = if opts.raw && result.starts_with("\"") { jq_string(result)? }
+            else if opts.compact || (!result.starts_with("{") && !result.starts_with("[")) { result.clone() }
+            else { std.json.format_pretty(result) ?? result.clone() }
+        if out.text.len()+s.len()+(if opts.join { 0 } else { 1 }) > 67108864 { fail JqError { code: 6 } }
+        out.text.push(s)
+        if !opts.join { out.text.push("\n") }
+        out.status = if jq_truth(result) { 0 } else { 1 }
+    }
+}
+
+priv fn jq_input_value(prog: JqProgram, opts: JqOptions, value: str, mut out: JqOutput)
+    fails { JqError, std.json.Bad } {
+    if !opts.slurp { jq_run_value(prog, opts, value, mut out)?; return }
+    if out.collected.len()+value.len()+3 > 67108864 { fail JqError { code: 6 } }
+    if out.seen && !opts.lines { out.collected.push(",") }
+    out.collected.push(value)
+    out.seen = true
+}
+
+priv fn jq_input(prog: JqProgram, opts: JqOptions, data: str, mut out: JqOutput)
+    fails { JqError, std.json.Bad } {
+    if opts.lines {
+        if opts.slurp { jq_input_value(prog, opts, data, mut out)? }
+        else {
+            for line in data.lines() { jq_input_value(prog, opts, std.json.encode(line), mut out)? }
+        }
+        return
+    }
+    let i: u64 = if data.starts_with("\u{feff}") { 3 } else { 0 }
+    while i < data.len() {
+        let b = data.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 { i += 1; continue }
+        let c = std.json.Cursor.new(data[i..data.len()])
+        c.skip_value()?
+        let end = i+c.offset()
+        if end <= i { fail JqError { code: 4 } }
+        let value = jq_compact(data[i..end].clone())
+        jq_input_value(prog, opts, value, mut out)?
+        i = end
+    }
+}
+
+priv fn jq_read(cwd: str, file: str) -> str needs { Workspace, std.sys.Fs } fails { JqError } {
+    if file == "/dev/null" || std.text.ascii_upper_str(file) == "NUL" { return "" }
+    let root = Workspace.root()
+    if !root.is_empty() && !file_allowed(root, cwd, file) { fail JqError { code: 2 } }
+    let .Some(data) = Workspace.read(read_path(cwd, file)) else { fail JqError { code: 2 } }
+    move data
+}
+
+priv fn jq_cli(a: Vec<str>, cwd: str, stdin: str, mut out: JqOutput)
+    needs { Workspace, std.sys.Fs } fails { JqError, std.json.Bad } {
+    let opts = JqOptions {}
+    let prog = JqProgram {}
+    let filter: str = "."
+    let supplied = false
+    let options = true
+    let files: Vec<str> = []
+    let i: u64 = 1
+    while i < a.len() {
+        let arg = a[i]
+        i += 1
+        if options && arg == "--" { options = false; continue }
+        if !options || arg == "-" || !arg.starts_with("-") || (arg.len() > 1 && decimal(arg.byte(1))) {
+            if !supplied { filter = arg.clone(); supplied = true } else { files.push(arg.clone()) }
+            continue
+        }
+        if arg == "-f" || arg == "--from-file" {
+            if supplied || i == a.len() { fail JqError { code: 2 } }
+            filter = jq_read(cwd, a[i])?
+            supplied = true
+            i += 1
+            continue
+        }
+        if arg == "--arg" || arg == "--argjson" || arg == "--rawfile" || arg == "--slurpfile" {
+            if i+1 >= a.len() { fail JqError { code: 2 } }
+            let key = "\u{24}${a[i]}"
+            let value = a[i+1]
+            i += 2
+            let raw: str = ""
+            if arg == "--arg" { raw = std.json.encode(value) }
+            else if arg == "--argjson" {
+                let cursor = std.json.Cursor.new(value)
+                cursor.skip_value()?
+                if !cursor.at_end() { fail JqError { code: 2 } }
+                raw = jq_compact(value)
+            } else if arg == "--rawfile" { raw = std.json.encode(jq_read(cwd, value)?) }
+            else {
+                let temp = JqOutput {}
+                jq_input(prog, JqOptions { slurp: true }, jq_read(cwd, value)?, mut temp)?
+                raw = "[${temp.collected}]"
+            }
+            prog.args.insert(move key, move raw)
+            continue
+        }
+        let flags = match arg {
+            "--compact-output" => "c", "--raw-output" => "r", "--join-output" => "j",
+            "--raw-input" => "R", "--slurp" => "s", "--null-input" => "n",
+            "--exit-status" => "e", "--monochrome-output" => "M",
+            _ => arg[1..arg.len()].clone(),
+        }
+        for k in 0..flags.len() {
+            match flags.byte(k) {
+                99 => { opts.compact = true },
+                114 => { opts.raw = true },
+                106 => { opts.raw = true; opts.join = true },
+                82 => { opts.lines = true },
+                115 => { opts.slurp = true },
+                110 => { opts.null_input = true },
+                101 => { opts.status = true },
+                77 => {},
+                _ => { fail JqError { code: 2 } },
+            }
+        }
+    }
+    let p = JqParser { words: jq_tokens(filter)? }
+    prog.root = jq_expr(mut p, 1, 0)?
+    if p.words[p.pos] != "" { fail JqError {} }
+    prog.code = move p.nodes
+    if opts.null_input { jq_run_value(prog, opts, "null", mut out)? }
+    else {
+        if files.is_empty() { files.push("-") }
+        let consumed = false
+        for file in files {
+            if file == "-" {
+                if !consumed { jq_input(prog, opts, stdin, mut out)?; consumed = true }
+            } else { jq_input(prog, opts, jq_read(cwd, file)?, mut out)? }
+        }
+        if opts.slurp {
+            let data = if opts.lines { std.json.encode(out.collected) } else { "[${out.collected}]" }
+            jq_run_value(prog, opts, data, mut out)?
+        }
+    }
+    if !opts.status { out.status = 0 }
+}
+
+priv fn jq_command(a: Vec<str>, cwd: str, stdin: str) -> JobResult needs { Workspace, std.sys.Fs } {
+    let out = JqOutput {}
+    let err: str = ""
+    jq_cli(a, cwd, stdin, mut out) catch {
+        std.json.Bad { .. } => { out.status = 4; err = "jq: parse error: invalid JSON\n" },
+        JqError { code } => {
+            out.status = if code == 6 { 5 } else { code }
+            err = match code {
+                2 => "jq: invalid option or unreadable file\n",
+                3 => "jq: compile error: invalid or unsupported filter\n",
+                4 => "jq: parse error: invalid JSON\n",
+                6 => "jq: value or output too large\n",
+                _ => "jq: error: incompatible value for filter\n",
+            }
+        },
+    }
+    JobResult { stdout: move out.text, stderr: move err, exit_code: out.status }
+}

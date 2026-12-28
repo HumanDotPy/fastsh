@@ -1,0 +1,178 @@
+namespace fastsh_blood
+
+priv struct SearchOptions {
+    tool: str
+    patterns: Vec<str> = []
+    paths: Vec<str> = []
+    counts: bool = false
+    count: bool = false
+    list: bool = false
+    files: bool = false
+    fixed: bool = false
+    invert: bool = false
+    only: bool = false
+    whole: bool = false
+    word: bool = false
+    quiet: bool = false
+    number: bool = false
+    prefix: bool = false
+    no_file: bool = false
+    hidden: bool = false
+    unrestricted: bool = false
+    text: bool = false
+    casing: u8 = 0
+    encoding: str = "auto"
+    limit: u64 = std.u64.MAX
+    depth: u64 = std.u64.MAX
+    before: u64 = 0
+    after: u64 = 0
+    max_columns: Option<u64> = .None
+    max_preview: bool = false
+    globs: Vec<str> = []
+}
+
+priv fn search_args(a: Vec<str>) -> Option<SearchOptions> {
+    let rg = a[0] == "rg"
+    let opts = SearchOptions { tool: a[0].clone(), number: rg }
+    let context: u64 = 0
+    let before = false
+    let after = false
+    let flags = true
+    let i: u64 = 1
+    while i < a.len() {
+        let flag = a[i]
+        i += 1
+        if !flags || !flag.starts_with("-") || flag == "-" { opts.paths.push(flag.clone()); continue }
+        if flag == "--" { flags = false; continue }
+        let long = flag.starts_with("--")
+        let eq = if long { flag.find("=") ?? flag.len() } else { flag.len() }
+        let keys = match flag[0..eq] {
+            "--count" => "c", "--counts" => { opts.counts = true; continue },
+            "--files" => { opts.files = true; continue },
+            "--files-with-matches" => "l", "--fixed-strings" => "F",
+            "--ignore-case" => "i", "--case-sensitive" => "s", "--smart-case" => "S",
+            "--line-number" => "n", "--no-line-number" => "N", "--no-filename" => "h",
+            "--with-filename" => "H", "--invert-match" => "v", "--line-regexp" => "x",
+            "--word-regexp" => "w", "--quiet" | "--silent" => "q", "--only-matching" => "o",
+            "--text" => "a", "--hidden" => ".", "--no-ignore" | "--no-ignore-vcs" => "u",
+            "--regexp" => "e", "--max-count" => "m", "--max-depth" => "D",
+            "--max-columns" if rg => "M", "--max-columns-preview" if rg => { opts.max_preview = true; continue },
+            "--encoding" if rg => "E",
+            "--after-context" => "A", "--before-context" => "B", "--context" => "C", "--glob" => "g",
+            "--color" | "--no-heading" | "--recursive" | "--extended-regexp" => { continue },
+            _ if long => { return .None },
+            _ => flag[1..flag.len()].clone(),
+        }
+        let j: u64 = 0
+        while j < keys.len() {
+            let k = keys.byte(j)
+            j += 1
+            match k {
+                'c' => opts.count = true, 'l' => opts.list = true, 'F' => opts.fixed = true,
+                'i' => opts.casing = 1, 'S' => opts.casing = 2, 's' if rg => opts.casing = 0,
+                'n' => opts.number = true, 'N' => opts.number = false,
+                'v' => opts.invert = true, 'x' => opts.whole = true, 'w' => opts.word = true,
+                'q' => opts.quiet = true, 'o' => opts.only = true, 'a' => opts.text = true,
+                'I' | 'h' => { opts.no_file = true; opts.prefix = false },
+                'H' => { opts.prefix = true; opts.no_file = false },
+                '.' => opts.hidden = true, 'u' => opts.unrestricted = true,
+                's' | 'E' if !rg => {}, 'r' | 'R' => {},
+                'E' | 'A' | 'B' | 'C' | 'm' | 'D' | 'e' | 'g' | 'M' => {
+                    if k == 77 && !rg { return .None }
+                    let value: str = ""
+                    if eq < flag.len() { value = flag[eq+1..flag.len()].clone() }
+                    else if j < keys.len() { value = keys[j..keys.len()].clone() }
+                    else {
+                        if i == a.len() { return .None }
+                        value = a[i].clone()
+                        i += 1
+                    }
+                    if k == 69 { opts.encoding = std.text.ascii_lower_str(value); break }
+                    if k == 101 { opts.patterns.push(move value); break }
+                    if k == 103 { opts.globs.push(move value); break }
+                    let n: Option<u64> = try std.num.parse_u64(value)
+                    let .Some(amount) = n else { return .None }
+                    match k {
+                        'A' => { opts.after = amount; after = true },
+                        'B' => { opts.before = amount; before = true },
+                        'C' => context = amount,
+                        'D' => opts.depth = amount,
+                        'M' => opts.max_columns = .Some(amount),
+                        _ => opts.limit = amount,
+                    }
+                    break
+                },
+                _ => { return .None },
+            }
+        }
+    }
+    if !before { opts.before = context }
+    if !after { opts.after = context }
+    if !opts.files && opts.patterns.is_empty() {
+        if opts.paths.is_empty() { return .None }
+        opts.patterns.push(opts.paths[0].clone())
+        opts.paths = opts.paths.slice(1, opts.paths.len())
+    }
+    .Some(move opts)
+}
+
+priv fn quoted_regex(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        match s.byte(i) {
+            36 | 40 | 41 | 42 | 43 | 46 | 63 | 91 | 92 | 93 | 94 | 123 | 124 | 125 => {
+                out.push(s[start..i])
+                out.push("\\")
+                start = i
+            },
+            _ => {},
+        }
+    }
+    out.push(s[start..s.len()])
+    move out
+}
+
+priv fn search_fold(p: str, mode: u8) -> bool {
+    mode == 1 || (mode == 2 && std.text.lower(p) == p)
+}
+
+priv fn search_expr(p: str, opts: SearchOptions) -> str {
+    let raw = if opts.fixed { quoted_regex(p) } else { p.clone() }
+    let expr = if search_fold(p, opts.casing) { "(?i:$raw)" } else { "(?:$raw)" }
+    if opts.whole { "^$expr\u{24}" } else { move expr }
+}
+
+priv struct CountPattern {
+    literal: str
+    matcher: Option<regex.Matcher> = .None
+    total: u64 = 0
+}
+
+priv fn count_patterns(opts: SearchOptions) -> Option<Vec<CountPattern>> {
+    let plans: Vec<CountPattern> = []
+    for p in opts.patterns {
+        let plan = CountPattern { literal: p.clone() }
+        if opts.word || opts.whole || search_fold(p, opts.casing) || (!opts.fixed && !simple_pattern(p)) {
+            plan.matcher = try regex.Matcher.compile(search_expr(p, opts), regex.CompileOptions { budget: .Runtime, word: opts.word })
+            if plan.matcher.is_none() { return .None }
+        }
+        plans.push(move plan)
+    }
+    .Some(move plans)
+}
+
+priv fn add_counts(text: str, mut plans: Vec<CountPattern>) {
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let stop = if end > start && text.byte(end-1) == 13 { end-1 } else { end }
+        let line = text[start..stop]
+        for plan in mut plans {
+            let yes = if plan.matcher is .Some(re) { re.is_match_bytes_at(line, 0) }
+                else { line.contains(plan.literal) }
+            if yes { plan.total += 1 }
+        }
+        start = end+1
+    }
+}

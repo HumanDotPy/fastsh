@@ -1,0 +1,162 @@
+namespace fastsh_blood
+
+priv struct CutOptions {
+    mode: u8 = 0
+    delimiter: str = "\t"
+    ranges: Vec<LineSpan> = []
+    complement: bool = false
+    suppress: bool = false
+}
+
+priv fn cut_ranges(spec: str) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    for field in spec.split(",") {
+        if field.is_empty() || field == "-" { return [] }
+        let dash = field.find("-") ?? field.len()
+        let lo: u64 = if dash == 0 { 1 } else { std.num.parse_u64(field[0..dash]) ?? 0 }
+        let hi: u64 = if dash == field.len() { lo } else if dash+1 == field.len() { std.u64.MAX }
+            else { std.num.parse_u64(field[dash+1..field.len()]) ?? 0 }
+        if lo == 0 || hi < lo { return [] }
+        spans.push(LineSpan { lo: lo, hi: hi })
+    }
+    spans.sort_by { a, b => a.lo.cmp(b.lo) }
+    let merged: Vec<LineSpan> = []
+    for span in spans {
+        let n = merged.len()
+        if n > 0 && span.lo-1 <= merged[n-1].hi {
+            merged[n-1].hi = std.num.max(merged[n-1].hi, span.hi)
+        } else { merged.push(span) }
+    }
+    move merged
+}
+
+priv fn cut_selected(opts: CutOptions, pos: u64, mut index: u64) -> bool {
+    while index < opts.ranges.len() && opts.ranges[index].hi < pos { index += 1 }
+    (index < opts.ranges.len() && opts.ranges[index].lo <= pos) != opts.complement
+}
+
+priv fn cut_line(opts: CutOptions, line: str, mut out: std.bytes.Bytes) -> bool {
+    let index: u64 = 0
+    if opts.mode == 102 {
+        if !line.contains(opts.delimiter) {
+            if opts.suppress { return false }
+            out.push_str(line)
+            return true
+        }
+        let written = false
+        let start: u64 = 0
+        let pos: u64 = 1
+        loop {
+            let end = line.find_from(opts.delimiter, start) ?? line.len()
+            if cut_selected(opts, pos, mut index) {
+                if written { out.push_str(opts.delimiter) }
+                out.push_str(line[start..end])
+                written = true
+            }
+            if end == line.len() { break }
+            start = end+opts.delimiter.len()
+            pos += 1
+        }
+    } else if opts.mode == 98 {
+        for i in 0..line.len() {
+            if cut_selected(opts, i+1, mut index) { out.push_byte(line.byte(i)) }
+        }
+    } else {
+        let pos: u64 = 0
+        let start: u64 = 0
+        let copying = false
+        for i in 0..line.len() {
+            if line.byte(i) & 192 == 128 { continue }
+            pos += 1
+            let yes = cut_selected(opts, pos, mut index)
+            if yes != copying {
+                if copying { out.push_str(line[start..i]) }
+                copying = yes
+                start = i
+            }
+        }
+        if copying { out.push_str(line[start..line.len()]) }
+    }
+    true
+}
+
+priv fn cut_input(opts: CutOptions, data: str, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < data.len() {
+        let end = data.find_from("\n", i) ?? data.len()
+        let crlf = opts.mode != 98 && end > i && end < data.len() && data.byte(end-1) == 13
+        let stop = if crlf { end-1 } else { end }
+        if cut_line(opts, data[i..stop], mut out) {
+            if crlf { out.push_byte(13) }
+            out.push_byte(10)
+        }
+        i = end+1
+    }
+}
+
+priv fn cut_command(a: Vec<str>, cwd: str, stdin: str) -> JobResult needs { Workspace, std.sys.Fs } {
+    let opts = CutOptions {}
+    let files: Vec<str> = []
+    let i: u64 = 1
+    let flags = true
+    while i < a.len() {
+        let arg = a[i]
+        i += 1
+        if !flags || !arg.starts_with("-") || arg == "-" { files.push(arg.clone()); continue }
+        if arg == "--" { flags = false; continue }
+        if arg == "-h" || arg == "--help" {
+            return ok_text("usage: cut [OPTIONS] [FILE...]\nPrint selected parts of lines from each FILE or stdin.\n  -s, --only-delimited\n  --complement\n  -d, --delimiter <value>\n  -f, --fields <value>\n  -c, --characters <value>\n  -b, --bytes <value>\n")
+        }
+        if arg == "--complement" { opts.complement = true; continue }
+        if arg == "--only-delimited" { opts.suppress = true; continue }
+        let mode: u8 = 0
+        let value: str = ""
+        let attached = false
+        if arg.starts_with("--") {
+            let eq = arg.find("=") ?? arg.len()
+            mode = match arg[0..eq] {
+                "--fields" => 102, "--bytes" => 98, "--characters" => 99, "--delimiter" => 100,
+                _ => { return error_text(1, "cut: unknown option $arg") },
+            }
+            if eq < arg.len() { attached = true; value = arg[eq+1..arg.len()].clone() }
+        } else {
+            let pos: u64 = 1
+            while pos < arg.len() && arg.byte(pos) == 115 { opts.suppress = true; pos += 1 }
+            if pos == arg.len() { continue }
+            mode = arg.byte(pos)
+            if mode < 98 || (mode > 100 && mode != 102) { return error_text(1, "cut: unknown option $arg") }
+            if pos+1 < arg.len() { attached = true; value = arg[pos+1..arg.len()].clone() }
+        }
+        if !attached {
+            if i == a.len() { return error_text(1, "cut: missing argument for $arg") }
+            value = a[i].clone()
+            i += 1
+        }
+        if mode == 100 {
+            if value.is_empty() { opts.delimiter = "\t"; continue }
+            let end: u64 = 1
+            while end < value.len() && !value.is_char_boundary(end) { end += 1 }
+            opts.delimiter = value[0..end].clone()
+        } else {
+            opts.mode = mode
+            opts.ranges = cut_ranges(value)
+            if opts.ranges.is_empty() { return error_text(1, "cut: invalid range: $value") }
+        }
+    }
+    if opts.mode == 0 { return error_text(1, "cut: specify -f <fields>, -c <chars>, or -b <bytes>") }
+    if files.is_empty() { files.push("-") }
+    let root = Workspace.root()
+    let out = std.bytes.Bytes.new()
+    let used = false
+    for file in files {
+        if file == "-" {
+            if !used { cut_input(opts, stdin, mut out); used = true }
+            continue
+        }
+        if file == "/dev/null" || std.text.ascii_upper_str(file) == "NUL" { continue }
+        if !root.is_empty() && !file_allowed(root, cwd, file) { return error_text(1, "cut: denied by root fence") }
+        let .Some(data) = Workspace.read(read_path(cwd, file)) else { return error_text(1, "cut: $file: cannot read file") }
+        cut_input(opts, data, mut out)
+    }
+    ok_text(std.text.from_utf8_lossy(out.view_of()))
+}

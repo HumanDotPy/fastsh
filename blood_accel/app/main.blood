@@ -63,7 +63,7 @@ priv fn bash_command(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> std
     cmd
 }
 
-priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str, mut external: bool) -> JobResult needs { Workspace, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str, has_input: bool, mut external: bool) -> JobResult needs { Workspace, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let start = std.sys.Clock.now()
     if ms == 0 { return JobResult { exit_code: 124, timed_out: true } }
     let root = Workspace.root()
@@ -73,7 +73,7 @@ priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str,
             return JobResult { stdout: move text, elapsed_ms: (std.sys.Clock.now()-start)/1000000 }
         }
     }
-    let local = native_run(env, script, cwd, ms, input) catch {
+    let local = native_run(env, script, cwd, ms, input, has_input) catch {
         std.sys.IoError { .. } => .Some(error_text(1, "fastsh: file operation failed"))
     }
     external = local.is_none() || script.starts_with("git ")
@@ -125,12 +125,35 @@ priv fn cli(args: Vec<str>) -> u8 needs { Desktop, std.sys.Random, std.sys.Net, 
     }
     if i + 1 != args.len() { return 2 }
     let external = false
-    let input: str = ""
-    if use_input {
-        let data = std.sys.Stdio.read_all_bytes(67108864)?
-        input = std.text.from_utf8_lossy(data.view_of())
+    let data = if use_input { std.sys.Stdio.read_all_bytes(67108864)? } else { std.bytes.Bytes.new() }
+    // Preserve arbitrary bytes for a direct CLI conversion. MCP and JSON
+    // responses go through the text interface so their wire format stays valid.
+    if !json && ms > 0 && args[i].trim().starts_with("iconv") {
+        if parse_stages(args[i]) is .Some(stages) && stages.len() == 1 && stages[0].argv[0] == "iconv" {
+            let stage = stages[0]
+            let root = Workspace.root()
+            if !root.is_empty() && (!file_allowed(root, cwd, ".") || !stage_allowed(stage, cwd, root)) {
+                std.sys.Stdio.eprintln("fastsh: denied by root fence")
+                return 1
+            }
+            let start = std.sys.Clock.now()
+            let bytes = std.bytes.Bytes.new()
+            let converted = if !stage.input.is_empty() {
+                let file = std.sys.Fs.read(read_path(cwd,stage.input))?
+                iconv_convert(stage.argv,cwd,file.view_of(),true,mut bytes)
+            } else { iconv_convert(stage.argv,cwd,data.view_of(),true,mut bytes) }
+            converted.elapsed_ms = (std.sys.Clock.now()-start)/1000000
+            if stage.discard_errors { converted.stderr = "" }
+            std.sys.Stdio.write_out(bytes.view_of())?
+            std.sys.Stdio.write_out(converted.stdout)?
+            std.sys.Stdio.write_err_bytes(converted.stderr)?
+            let size = bytes.len()+converted.stdout.len()+converted.stderr.len()
+            flush_metric(record_job("cli", args[i], cwd, converted, false, size, false))
+            return converted.exit_code
+        }
     }
-    let r = execute(std.sys.Env.snapshot(), args[i], cwd, ms, input, mut external)
+    let input = std.text.from_utf8_lossy(data.view_of())
+    let r = execute(std.sys.Env.snapshot(), args[i], cwd, ms, input, use_input, mut external)
     let sent = r.stdout.len()+r.stderr.len()
     if json {
         let encoded = std.json.encode(r)

@@ -1,5 +1,13 @@
 namespace fastsh_blood
 
+priv fn search_decode(path: str, page: u32) -> Option<str> needs { Workspace, std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return .None } }
+    let raw = bytes.view_of()
+    let bom = bom_page(raw)
+    let start: u64 = if bom == 65001 { 3 } else if bom == 0 { 0 } else { 2 }
+    Workspace.decode(if bom == 0 { page } else { bom }, raw[start..raw.len])
+}
+
 priv fn simple_pattern(p: str) -> bool {
     if p.is_empty() { return false }
     for ch in ["\\", "(", ")", "*", "+", "[", "]", "^", "$", "|", ".", "?", "{"] {
@@ -8,188 +16,108 @@ priv fn simple_pattern(p: str) -> bool {
     true
 }
 
-priv fn collect_files(base: str, rel: str, depth: u64, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if depth >= 128 { return }
-    let entries = std.sys.Fs.list(full_path(base, rel))?
-    for e in entries {
-        if e.hidden || e.name.starts_with(".") || e.name == "target" || e.name == "node_modules" { continue }
-        let path = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
-        if e.kind == .Dir { collect_files(base, path, depth+1, mut files)? }
-        else if e.kind == .File { files.push(move path) }
-    }
-}
 
-priv fn search_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
-    let name = a[0]
-    let after: u64 = 0
-    let only = false
-    let count = false
-    let list = false
-    let fixed = false
-    let invert = false
-    let number = name == "rg"
-    let ignore_case = false
-    let whole = false
-    let word = false
-    let quiet_mode = false
-    let no_file = false
-    let limit = std.u64.MAX
-    let at: u64 = 1
-    while at < a.len() && a[at].starts_with("-") {
-        let flag = a[at]
-        at += 1
-        if flag == "--" { break }
-        if flag.starts_with("-A") || flag == "--after-context" {
-            let separate = flag == "-A" || flag == "--after-context"
-            let raw = if separate { arg_at(a, at) } else { flag[2..flag.len()].clone() }
-            after = std.num.parse_u64(raw) ?? std.u64.MAX
-            if after == std.u64.MAX { return .None }
-            if separate { at += 1 }
-            continue
-        }
-        if flag == "-m" || flag == "--max-count" {
-            let parsed: Option<u64> = try std.num.parse_u64(arg_at(a, at))
-            let .Some(max) = parsed else { return .None }
-            at += 1
-            limit = max
-            continue
-        }
-        let opts = match flag {
-            "--count" => "c", "--files-with-matches" => "l", "--fixed-strings" => "F",
-            "--ignore-case" => "i", "--line-number" => "n", "--no-line-number" => "N",
-            "--no-filename" => "I", "--invert-match" => "v", "--line-regexp" => "x",
-            "--word-regexp" => "w", "--quiet" => "q",
-            _ => flag[1..flag.len()].clone(),
-        }
-        for i in 0..opts.len() {
-            match opts.byte(i) {
-                'c' => count = true, 'l' => list = true, 'F' => fixed = true,
-                'i' => ignore_case = true, 'n' => number = true, 'N' => number = false,
-                'v' => invert = true, 'x' => whole = true, 'w' => word = true,
-                'q' => quiet_mode = true, 'I' => no_file = true,
-                'o' => only = true,
-                's' | 'E' | 'r' | 'R' if name == "grep" => {},
-                _ => { return .None },
-            }
-        }
+priv fn search_command(a: Vec<str>, cwd: str, stdin: str, has_input: bool) -> Option<JobResult> needs { Workspace, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if a[0] == "fd" { return fd_command(a, cwd)? }
+    let .Some(opts) = search_args(a) else { return .None }
+    let page = code_page(opts.encoding)
+    if page == 0 && opts.encoding != "auto" && opts.encoding != "none" {
+        return .Some(error_text(2, "rg: unsupported encoding '${opts.encoding}'"))
     }
-    let pattern = arg_at(a, at)
-    let multiple = a.len() > at + 2
-    if at >= a.len() || (multiple && name == "fd") { return .None }
     let matcher: Option<regex.Matcher> = .None
-    if !fixed && !simple_pattern(pattern) || ignore_case || word || only {
-        if fixed && !simple_pattern(pattern) { return .None }
-        let expr = if ignore_case { "(?i)$pattern" } else { pattern.clone() }
-        matcher = try regex.Matcher.compile(expr, regex.CompileOptions { budget: .Runtime, word: word })
-        if matcher.is_none() { return .Some(error_text(2, "invalid search pattern")) }
+    let plans: Vec<CountPattern> = []
+    if opts.counts {
+        let .Some(compiled) = count_patterns(opts) else { return .Some(error_text(2, "invalid search pattern")) }
+        plans = move compiled
+    } else if !opts.files {
+        let p = opts.patterns[0]
+        if opts.patterns.len() > 1 || (!opts.fixed && !simple_pattern(p)) || search_fold(p, opts.casing)
+            || opts.word || opts.whole || opts.only {
+            let parts: Vec<str> = []
+            for pattern in opts.patterns { parts.push(search_expr(pattern, opts)) }
+            matcher = try regex.Matcher.compile(std.text.join(parts, "|"), regex.CompileOptions { budget: .Runtime, word: opts.word })
+            if matcher.is_none() { return .Some(error_text(2, "invalid search pattern")) }
+        }
     }
-    let path = arg_at(a, at+1)
-    let files: Vec<str> = []
-    let dir = if path == "" { cwd.clone() } else { read_path(cwd, path) }
-    let stamp: Option<std.sys.Stat> = if name == "fd" || path != "" { .Some(std.sys.Fs.stat(dir)?) } else { .None }
-    let recursive = name == "fd" || (stamp is .Some(meta) && meta.kind == .Dir)
-    let key: str = ""
+    let root = Workspace.root()
+    let scan = SearchWalk { cwd: cwd.clone(), root: root.clone(), hidden: opts.hidden,
+        unrestricted: opts.unrestricted, depth: opts.depth }
+    for glob in opts.globs { scan.globs.push(walk.Glob.parse(glob)) }
+    if opts.paths.is_empty() {
+        opts.paths.push(if opts.files || (opts.tool == "rg" && !has_input) { "." } else { "-" })
+    }
+    let prefix = opts.prefix || opts.paths.len() > 1
     let watch: u64 = 0
+    let stamp: Option<std.sys.Stat> = .None
+    let key: str = ""
+    let errors: str = ""
     defer { if watch != 0 { Workspace.release(watch) } }
-    if multiple && recursive { return .None }
-    if recursive && stamp is .Some(info) && info.kind == .Dir {
-        key = "$cwd\u{0}${std.json.encode(a)}"
-        if Workspace.tree(key, info) is .Some(hit) { return .Some(move hit) }
-        watch = Workspace.watch(dir)
+    for path in opts.paths {
+        if path == "-" { scan.files.push("-"); continue }
+        if !root.is_empty() && !file_allowed(root, cwd, path) { return .Some(error_text(1, "search: denied by root fence")) }
+        let full = read_path(cwd, path)
+        let meta: Option<std.sys.Stat> = try std.sys.Fs.stat(full)
+        let .Some(info) = meta else { errors.push("${opts.tool}: $path: not found\n"); continue }
+        if info.kind == .Dir {
+            prefix = true
+            if opts.paths.len() == 1 && !path.contains("..") {
+                key = "$cwd\u{0}${std.json.encode(a)}"
+                if Workspace.tree(key, info) is .Some(hit) { return .Some(move hit) }
+                // Ignore files in cwd and .git/info/exclude affect child walks.
+                // One recursive watch can cover both only for roots within cwd.
+                if opts.unrestricted { watch = Workspace.watch(full) }
+                else {
+                    let resolved = std.sys.Fs.resolve(full)?
+                    if inside(canonical_path(cwd), resolved) { watch = Workspace.watch(cwd) }
+                }
+                stamp = .Some(info)
+            }
+            let first = scan.files.len()
+            search_root(mut scan, path)?
+            if first == 0 { scan.files.sort() }
+            else {
+                let subtree = scan.files.slice(first,scan.files.len())
+                subtree.sort()
+                for i in 0..subtree.len() { scan.files[first+i] = subtree[i].clone() }
+            }
+        } else { scan.files.push(path.clone()) }
     }
-    if recursive {
-        collect_files(cwd, if path == "." { "" } else { path.clone() }, 0, mut files)?
-        files.sort()
-    } else if multiple { files = a.slice(at+1, a.len()) } else { files.push(path.clone()) }
     let out: str = ""
     let found = false
-    let complete = true
-    let pipe = stdin.clone()
-    for file in files {
-        if name == "fd" {
-            let leaf = std.path.file_name(file) ?? ""
-            let yes = if matcher is .Some(re) { re.find_bytes_at(leaf, 0).is_some() } else { leaf.contains(pattern) }
-            if yes { out.push("$file\n") }
-            continue
-        }
-        let text: str = if file == "" { std.mem.take(mut pipe) } else {
-            let .Some(contents) = Workspace.read(read_path(cwd, file)) else { complete = false; continue }
-            move contents
-        }
-        let i: u64 = 0
-        let n: u64 = 0
-        let row: u64 = 1
-        let remaining: u64 = 0
-        let gap = !out.is_empty()
-        while i < text.len() && n < limit {
-            let start = i
-            let end: u64 = 0
-            if after == 0 && matcher.is_none() && !invert && !whole && pattern != "" {
-                let pos = text.find_from(pattern, i) ?? text.len()
-                if pos == text.len() { break }
-                end = text.find_from("\n", pos) ?? text.len()
-                if !count && !list && !quiet_mode {
-                    start = pos
-                    while start > i && text.byte(start-1) != 10 { start -= 1 }
-                    if number { for k in i..start { if text.byte(k) == 10 { row += 1 } } }
-                }
-            } else {
-                end = text.find_from("\n", i) ?? text.len()
-                let stop = if end > i && text.byte(end-1) == 13 { end-1 } else { end }
-                let line = text[i..stop]
-                let yes = if matcher is .Some(re) {
-                    if whole { re.matches(line) } else { re.find_bytes_at(line, 0).is_some() }
-                } else if whole { line == pattern } else { line.contains(pattern) }
-                if yes == invert {
-                    if remaining > 0 {
-                        if (multiple || recursive) && !no_file { out.push("$file-") }
-                        if number { out.push("$row-") }
-                        out.push(line)
-                        out.push("\n")
-                        remaining -= 1
-                    } else { gap = true }
-                    i = end + 1
-                    row += 1
-                    continue
-                }
+    let consumed = false
+    for file in scan.files {
+        if opts.files { out.push("$file\n"); found = true; continue }
+        let loaded: str = ""
+        if file == "-" {
+            if consumed { continue }
+            consumed = true
+        } else {
+            let path = read_path(cwd, file)
+            let data = if page == 0 { Workspace.read(path) } else { search_decode(path, page) }
+            let .Some(contents) = data else {
+                errors.push("${opts.tool}: $file: cannot read file\n")
+                continue
             }
-            n += 1
+            loaded = move contents
+        }
+        let text = if file == "-" { stdin } else { loaded }
+        if !opts.text && text[0..text.floor_char_boundary(std.num.min(text.len(), 8192))].contains("\u{0}") { continue }
+        if opts.counts { add_counts(text, mut plans); continue }
+        let label = if prefix && !opts.no_file { file.clone() } else { "" }
+        if search_lines(opts, matcher, text, file, label, mut out) {
             found = true
-            if quiet_mode { return .Some(JobResult {}) }
-            if list { out.push("$file\n"); break }
-            if only && !count {
-                if !invert && matcher is .Some(re) {
-                    let line = text[start..end]
-                    let offset: u64 = 0
-                    while offset < end-start {
-                        let .Some(hit) = re.find_bytes_at(line, offset) else { break }
-                        if hit.lo == hit.hi { offset = hit.hi+1; continue }
-                        if (multiple || recursive) && !no_file { out.push("$file:") }
-                        if number { out.push("$row:") }
-                        out.push(line[hit.lo..hit.hi])
-                        out.push("\n")
-                        offset = hit.hi
-                    }
-                }
-            } else if !count {
-                if after != 0 && gap && !out.is_empty() { out.push("--\n") }
-                gap = false
-                remaining = after
-                if (multiple || recursive) && !no_file { out.push("$file:") }
-                if number { out.push("$row:") }
-                out.push(text[start..end])
-                out.push("\n")
-            }
-            row += 1
-            i = end + 1
-        }
-        if count && !list && !quiet_mode && (n != 0 || name == "grep") {
-            if (multiple || recursive) && !no_file { out.push("$file:") }
-            out.push("$n\n")
+            if opts.quiet { return .Some(JobResult {}) }
         }
     }
-    let result = JobResult { stdout: move out, exit_code: if found || name == "fd" { 0 } else { 1 } }
-    if watch != 0 && complete && stamp is .Some(info) && Workspace.save_tree(key, info, watch, result) { watch = 0 }
+    if opts.counts {
+        for plan in plans {
+            if plan.total > 0 { found = true }
+            out.push("${plan.literal}\t${plan.total}\n")
+        }
+    }
+    let code: u8 = if !errors.is_empty() { 2 } else if found { 0 } else { 1 }
+    let result = JobResult { stdout: move out, stderr: move errors, exit_code: code }
+    if watch != 0 && code != 2 && stamp is .Some(info) && Workspace.save_tree(key, info, watch, result) { watch = 0 }
     .Some(move result)
 }
 

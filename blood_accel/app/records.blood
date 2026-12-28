@@ -1,0 +1,199 @@
+namespace fastsh_blood
+
+priv struct RecordOptions {
+    files: Vec<str> = []
+    width: u64 = 6
+    start: u64 = 1
+    sep: str = "\t"
+    style: str = "t"
+    bytes: bool = false
+    blanks: bool = false
+    count: bool = false
+    repeated: bool = false
+    unique: bool = false
+    ignore_case: bool = false
+    help: bool = false
+}
+
+priv fn record_options(a: Vec<str>) -> Option<RecordOptions> {
+    let opts = RecordOptions {}
+    let name = a[0]
+    if name == "fold" { opts.width = 80 }
+    let flags = true
+    let i: u64 = 1
+    while i < a.len() {
+        let arg = a[i]
+        i += 1
+        if !flags || arg == "-" || !arg.starts_with("-") { opts.files.push(arg.clone()); continue }
+        if arg == "--" { flags = false; continue }
+        if arg == "--help" || arg == "-h" { opts.help = true; continue }
+        let word = arg.clone()
+        let attached = false
+        if arg.starts_with("--") {
+            let end = arg.find("=") ?? arg.len()
+            attached = end < arg.len()
+            let key = arg[0..end]
+            word = match key {
+                "--bytes" if name == "fold" => "-b",
+                "--spaces" if name == "fold" => "-s",
+                "--width" if name == "fold" => "-w",
+                "--body-numbering" if name == "nl" => "-b",
+                "--number-width" if name == "nl" => "-w",
+                "--number-separator" if name == "nl" => "-s",
+                "--starting-line-number" if name == "nl" => "-v",
+                "--count" if name == "uniq" => "-c",
+                "--repeated" if name == "uniq" => "-d",
+                "--unique" if name == "uniq" => "-u",
+                "--ignore-case" if name == "uniq" => "-i",
+                _ => { return .None },
+            }
+            if attached {
+                if name == "uniq" || (name == "fold" && word != "-w") { return .None }
+                word.push(arg[end+1..arg.len()])
+            }
+        }
+        let pos: u64 = 1
+        while pos < word.len() {
+            let c = word.byte(pos)
+            pos += 1
+            if name == "uniq" {
+                match c {
+                    'c' => opts.count = true, 'd' => opts.repeated = true,
+                    'u' => opts.unique = true, 'i' => opts.ignore_case = true,
+                    _ => { return .None },
+                }
+                continue
+            }
+            if name == "fold" {
+                if c == 98 { opts.bytes = true; continue }
+                if c == 115 { opts.blanks = true; continue }
+                if c != 119 { return .None }
+            }
+            let value: str = ""
+            if attached || pos < word.len() { value = word[pos..word.len()].clone() }
+            else {
+                if i == a.len() { return .None }
+                value = a[i].clone()
+                i += 1
+            }
+            match c {
+                's' => opts.sep = move value,
+                'b' => {
+                    if value != "a" && value != "n" && value != "t" { return .None }
+                    opts.style = move value
+                },
+                'v' | 'w' => {
+                    let n: Option<u64> = try std.num.parse_u64(value)
+                    let .Some(number) = n else { return .None }
+                    if c == 118 { opts.start = number }
+                    else if number == 0 { return .None }
+                    else if name == "nl" { opts.width = std.num.min(number, 4096) }
+                    else { opts.width = number }
+                },
+                _ => { return .None },
+            }
+            break
+        }
+    }
+    .Some(move opts)
+}
+
+priv fn wrap_record(line: str, opts: RecordOptions, mut out: str) {
+    let start: u64 = 0
+    let i: u64 = 0
+    let blank: u64 = 0
+    let column: u64 = 0
+    let end = line.len()
+    while end > 0 && line.byte(end-1) == 13 { end -= 1 }
+    while i < end {
+        let ch = line.byte(i)
+        let next = i+1
+        while next < end && !line.is_char_boundary(next) { next += 1 }
+        if opts.bytes { column += next-i }
+        else if ch == 9 { column += 8-column%8 }
+        else if ch == 13 { column = 0 }
+        else if ch == 8 { column -= std.num.min(column, 1) }
+        else { column += 1 }
+        if column > opts.width && i > start {
+            let cut = if blank > start { blank } else { i }
+            out.push(line[start..cut])
+            out.push("\n")
+            start = cut
+            i = cut
+            column = 0
+            continue
+        }
+        if opts.blanks && (ch == 32 || ch == 9) { blank = next }
+        i = next
+    }
+    out.push(line[start..end])
+}
+
+priv fn format_records(data: str, opts: RecordOptions, folding: bool, mut number: u64, mut out: str) -> bool {
+    let i: u64 = 0
+    while i < data.len() {
+        let end = data.find_from("\n", i) ?? data.len()
+        let crlf = end < data.len() && end > i && data.byte(end-1) == 13
+        let stop = if crlf { end-1 } else { end }
+        let line = data[i..stop]
+        if folding {
+            wrap_record(line, opts, mut out)
+            if end < data.len() { out.push("\n") }
+        } else {
+            if opts.style == "n" || (opts.style == "t" && line.is_empty()) {
+                for j in 0..(opts.width+opts.sep.len()) { out.push(" ") }
+            } else {
+                std.text.push_u64_pad_start(mut out, number, opts.width, std.text.Char(32))
+                out.push(opts.sep)
+                if number == std.u64.MAX && end < data.len() && end+1 < data.len() { return false }
+                if number < std.u64.MAX { number += 1 }
+            }
+            out.push(line)
+            out.push(if crlf { "\r\n" } else { "\n" })
+        }
+        if out.len() > 67108864 { return false }
+        i = end+1
+    }
+    true
+}
+
+priv fn record_null(file: str) -> bool { file == "/dev/null" || std.text.ascii_upper_str(file) == "NUL" }
+
+priv fn records_command(a: Vec<str>, cwd: str, stdin: str) -> JobResult needs { Workspace, std.sys.Fs } {
+    let name = a[0]
+    let .Some(opts) = record_options(a) else {
+        return error_text(if name == "uniq" { 2 } else { 1 }, "$name: invalid option or argument")
+    }
+    if opts.help {
+        return match name {
+            "nl" => ok_text("Usage: nl [-b a|t|n] [-w WIDTH] [-v START] [-s SEP] [FILE...]\n"),
+            "fold" => ok_text("Usage: fold [-bs] [-w WIDTH] [FILE...]\n"),
+            _ => ok_text("Usage: uniq [-cdiu] [INPUT [OUTPUT]]\n"),
+        }
+    }
+    if opts.files.is_empty() { opts.files.push("-") }
+    let root = Workspace.root()
+    for file in opts.files {
+        if file != "-" && !record_null(file) && !root.is_empty() && !file_allowed(root, cwd, file) {
+            return error_text(1, "$name: denied by root fence")
+        }
+    }
+    if name == "uniq" {
+        return uniq_command(opts, cwd, stdin) catch { std.sys.IoError { .. } => error_text(2, "uniq: file I/O error") }
+    }
+    let number = opts.start
+    let out: str = ""
+    let consumed = false
+    for file in opts.files {
+        if record_null(file) { continue }
+        if file == "-" {
+            if consumed { continue }
+            consumed = true
+            if !format_records(stdin, opts, name == "fold", mut number, mut out) { return error_text(1, "$name: output limit exceeded") }
+        } else {
+            let .Some(data) = Workspace.read(read_path(cwd, file)) else { return error_text(1, "$name: $file: cannot read file") }
+            if !format_records(data, opts, name == "fold", mut number, mut out) { return error_text(1, "$name: output limit exceeded") }
+        }
+    }
+    ok_text(move out)
+}

@@ -1,0 +1,40 @@
+namespace fastsh_blood
+
+test "xargs consumes quoted and escaped items exactly once" {
+    let s = "a 'b c' d\\ e \"f g\""
+    let pos: u64 = 0
+    let plan = XargsPlan {}
+    for word in ["a","b c","d e","f g"] {
+        let .Some(item) = xargs_next(s,mut pos,plan) else { assert false; return }
+        assert item == word
+    }
+    assert xargs_next(s,mut pos,plan).is_none()
+}
+
+test "find size rounds up without integer overflow" {
+    let p = FindPlan {}
+    p.tests.push(find_size("-1M")?)
+    assert find_matches(p,0,"empty","empty","f",0,0)
+    assert !find_matches(p,0,"one","one","f",1,0)
+    assert !find_matches(p,0,"max","max","f",std.u64.MAX,0)
+}
+
+test "version suffixes do not mask version numbers" {
+    assert version_cmp_range("a.tar.gz",0,8,"a.zip",0,5) == .Less
+    assert version_cmp_range("a~",0,2,"a",0,1) == .Less
+    assert version_cmp_range("1.01",0,4,"1.1",0,3) == .Equal
+    assert version_cmp_range(".z",0,2,"a",0,1) == .Less
+}
+
+test "compact folds ANSI lines and keeps Unicode diagnostics" {
+    let folded = compact_log("\u{1b}[32mok\u{1b}[0m\nok\nok\nerror: λ\n")
+    assert folded == "ok\n... [repeated 2 more times]\nerror: λ\n"
+}
+
+test "awk distinguishes an empty body from a line break" {
+    let p = awk_compile("BEGIN { while (0); print 1 }")?
+    let q = awk_compile("BEGIN { while (0)\n print 1 }")?
+    assert p.nodes[p.rules[0].action].children.len() == 2
+    assert q.nodes[q.rules[0].action].children.len() == 1
+    assert awk_general(1.0/3.0,6) == "0.333333"
+}

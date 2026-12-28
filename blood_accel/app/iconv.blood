@@ -1,0 +1,175 @@
+namespace fastsh_blood
+
+priv struct IconvArgs {
+    source: u32 = 65001
+    target: u32 = 65001
+    files: Vec<str> = []
+    output: str = ""
+    discard: bool = false
+    translit: bool = false
+    list: bool = false
+}
+
+priv fn iconv_options(a: Vec<str>) -> Option<IconvArgs> {
+    let opts = IconvArgs {}
+    let i: u64 = 1
+    let flags = true
+    while i < a.len() {
+        let arg = a[i]
+        i += 1
+        if !flags || arg == "-" || !arg.starts_with("-") { opts.files.push(arg.clone()); continue }
+        if arg == "--" { flags = false; continue }
+        if arg == "--list" { opts.list = true; continue }
+        let eq = if arg.starts_with("--") { arg.find("=") ?? arg.len() } else { arg.len() }
+        let keys = match arg[0..eq] {
+            "--from-code" => "f", "--to-code" => "t", "--output" => "o",
+            _ => arg[1..arg.len()].clone(),
+        }
+        let j: u64 = 0
+        while j < keys.len() {
+            let k = keys.byte(j)
+            j += 1
+            if k == 99 { opts.discard = true; continue }
+            if k == 108 { opts.list = true; continue }
+            if k != 102 && k != 116 && k != 111 { return .None }
+            let value: str = ""
+            if eq < arg.len() { value = arg[eq+1..arg.len()].clone() }
+            else if j < keys.len() { value = keys[j..keys.len()].clone() }
+            else {
+                if i >= a.len() { return .None }
+                value = a[i].clone()
+                i += 1
+            }
+            if value == "" { return .None }
+            if k == 111 { opts.output = move value; break }
+            let parts = value.split("//")
+            for p in 1..parts.len() {
+                match std.text.ascii_lower_str(parts[p]) {
+                    "ignore" => opts.discard = true,
+                    "translit" => { if k == 116 { opts.translit = true } },
+                    _ => { return .None },
+                }
+            }
+            let cp = code_page(parts[0])
+            if k == 102 { opts.source = cp } else { opts.target = cp }
+            break
+        }
+    }
+    .Some(move opts)
+}
+
+priv fn iconv_writes(a: Vec<str>) -> bool {
+    if a.is_empty() || a[0] != "iconv" { return false }
+    let .Some(opts) = iconv_options(a) else { return false }
+    !opts.output.is_empty() && !opts.list
+}
+
+priv fn iconv_decode(cp: u32, raw: [u8], discard: bool) -> Option<str> needs { Workspace } {
+    let skip: u64 = if (cp == 1200 || cp == 1201) && bom_page(raw) == cp { 2 } else { 0 }
+    let result = Workspace.decode(cp, raw[skip..raw.len])
+    if result.is_some() || !discard { return move result }
+    let out: str = ""
+    let i = skip
+    let step: u64 = if cp == 1200 || cp == 1201 { 2 } else { 1 }
+    while i < raw.len {
+        let width = step
+        let found = false
+        while width <= 4 && i+width <= raw.len {
+            if Workspace.decode(cp, raw[i..i+width]) is .Some(s) {
+                out.push(s)
+                i += width
+                found = true
+                break
+            }
+            width += step
+        }
+        if !found { i += step }
+    }
+    .Some(move out)
+}
+
+priv fn iconv_append(opts: IconvArgs, raw: [u8], mut out: std.bytes.Bytes) -> bool needs { Workspace } {
+    let .Some(text) = iconv_decode(opts.source, raw, opts.discard) else { return false }
+    if opts.target == 65001 { out.push_str(text); return true }
+    if Workspace.encode(opts.target, text) is .Some(bytes) { out.push_bytes(bytes.view_of()); return true }
+    if !opts.translit && !opts.discard { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i+1
+        while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+        let ch = text[i..end].clone()
+        if Workspace.encode(opts.target, ch) is .Some(bytes) { out.push_bytes(bytes.view_of()) }
+        else if opts.translit {
+            if ch.len() == 3 && ch.byte(0) == 239 && (ch.byte(1) == 188 || ch.byte(1) == 189) {
+                let code = (ch.byte(1).to_u64()-188)*64+ch.byte(2).to_u64()-128
+                if code >= 1 && code <= 94 { out.push_byte((code+32).to_u8()); i = end; continue }
+            }
+            let ascii = match ch {
+                "“" | "”" | "„" | "″" => "\"", "’" | "‘" | "‚" | "′" => "'",
+                "‐" | "‑" | "–" | "−" => "-", "—" | "―" => "--", "…" => "...",
+                "\u{a0}" | "\u{202f}" | "\u{205f}" | "\u{3000}" => " ",
+                "•" => "*", "€" => "EUR", "©" => "(C)", "®" => "(R)", "™" => "(TM)",
+                "×" => "x", "÷" => "/", "≈" => "~=", "≠" => "!=", "≤" => "<=",
+                "≥" => ">=", "←" => "<-", "→" => "->",
+                _ if ch >= "\u{2002}" && ch <= "\u{200a}" => " ",
+                _ => if opts.discard { "" } else { "?" },
+            }
+            out.push_str(ascii)
+        }
+        i = end
+    }
+    true
+}
+
+priv fn iconv_command(a: Vec<str>, cwd: str, stdin: str) -> JobResult needs { Workspace, std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    iconv_convert(a, cwd, stdin, false, mut bytes)
+}
+
+priv fn iconv_convert(a: Vec<str>, cwd: str, stdin: [u8], binary: bool, mut result: std.bytes.Bytes)
+    -> JobResult needs { Workspace, std.sys.Fs } {
+    let .Some(opts) = iconv_options(a) else { return error_text(2, "iconv: invalid option or missing argument") }
+    if opts.list {
+        return ok_text("utf-8\nutf-16le\nutf-16be\nshift_jis (cp932, ms932, sjis)\neuc-jp\ngbk (cp936, gb2312)\ngb18030\nbig5 (cp950)\neuc-kr (cp949)\nwindows-1252 (cp1252, latin1 via WHATWG)\n")
+    }
+    if opts.source == 0 || opts.target == 0 { return error_text(1, "iconv: unsupported encoding") }
+    let root = Workspace.root()
+    let dest = opts.output
+    if dest != "" && !record_null(dest) && !root.is_empty() && !file_allowed(root, cwd, dest) {
+        return error_text(1, "iconv: denied by root fence")
+    }
+    if opts.files.is_empty() { opts.files.push("-") }
+    let out = std.bytes.Bytes.new()
+    let used = false
+    for file in opts.files {
+        if record_null(file) { continue }
+        if file == "-" {
+            if used { continue }
+            used = true
+            if !iconv_append(opts, stdin, mut out) { return error_text(1, "iconv: conversion failed on standard input") }
+        } else {
+            if !root.is_empty() && !file_allowed(root, cwd, file) { return error_text(1, "iconv: denied by root fence") }
+            let bytes = std.sys.Fs.read(read_path(cwd, file)) catch {
+                std.sys.IoError { .. } => { return error_text(1, "iconv: $file: cannot read file") }
+            }
+            if !iconv_append(opts, bytes.view_of(), mut out) { return error_text(1, "iconv: conversion failed: $file") }
+        }
+    }
+    if dest == "" {
+        if binary { result = move out; return JobResult {} }
+        let text: Option<str> = try out.to_str()
+        let .Some(s) = text else { return error_text(1, "iconv: use -o FILE for non-UTF-8 binary output") }
+        return ok_text(move s)
+    }
+    if record_null(dest) { return JobResult {} }
+    let path = full_path(cwd, dest)
+    let prior: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if dest.ends_with("/") || dest.ends_with("\\") || (prior is .Some(st) && st.kind != .File) {
+        return error_text(1, "iconv: invalid target: $dest")
+    }
+    std.sys.Fs.write_atomic(path, out.view_of()) catch {
+        std.sys.IoError { .. } => { return error_text(1, "iconv: cannot write $dest") }
+    }
+    Workspace.reset()
+    JobResult {}
+}

@@ -32,7 +32,18 @@ priv fn slice_colon(spec: str) -> u64 {
     0
 }
 
-priv fn slice_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Workspace } {
+priv fn symbol_separator(raw: str) -> u64 {
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw.byte(i) == 47 || raw.byte(i) == 92 { return 0 }
+        if raw.byte(i) == 35 { return i }
+    }
+    0
+}
+
+priv fn slice_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
+    let root = Workspace.root()
     let context: u64 = 10
     let numbers = true
     let flags = true
@@ -42,6 +53,9 @@ priv fn slice_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Worksp
         let arg = a[i]
         i += 1
         if !flags || !arg.starts_with("-") { specs.push(i-1); continue }
+        if arg == "--help" || arg == "-h" {
+            return .Some(ok_text("usage: slice [OPTIONS] <file:start-end[,start-end...] | file:line | file#symbol> [...]\nView line ranges (several comma-separated ranges per file) or symbol bodies from one or more files.\noptions:\n  -C, --context <n>\n  -N, --no-line-number\n  -h, --help\n"))
+        }
         if arg == "--" { flags = false; continue }
         if arg == "-N" || arg == "--no-line-number" { numbers = false; continue }
         let value: str = ""
@@ -70,13 +84,22 @@ priv fn slice_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Worksp
                 ranges.push(span)
             }
         }
+        let symbol: str = ""
         if ranges.is_empty() {
+            colon = symbol_separator(raw)
+            if colon > 0 { symbol = raw[colon+1..raw.len()].trim().clone() }
+        }
+        if ranges.is_empty() && symbol.is_empty() {
             result.exit_code = 1
             result.stderr.push("slice: invalid spec '$raw' (expected file:start-end, file:start-end,start-end, file:line, or file#symbol)\n")
             continue
         }
         let file = raw[0..colon].clone()
-        let data: Option<str> = if file == "/dev/null" || std.text.ascii_upper_str(file) == "NUL" { .Some("") }
+        let null_file = file == "/dev/null" || std.text.ascii_upper_str(file) == "NUL"
+        if !null_file && !root.is_empty() && !file_allowed(root, cwd, file) {
+            return .Some(error_text(1, "slice: denied by root fence"))
+        }
+        let data: Option<str> = if null_file { .Some("") }
             else { Workspace.read(read_path(cwd, file)) }
         let .Some(text) = data else {
             result.exit_code = 1
@@ -84,6 +107,7 @@ priv fn slice_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Worksp
             continue
         }
         let lines = text.lines()
+        if !symbol.is_empty() { ranges = resolve_symbol(file, symbol, lines, mut result) }
         for span in ranges {
             if !result.stdout.is_empty() { result.stdout.push("\n") }
             let lo = span.lo
@@ -92,7 +116,8 @@ priv fn slice_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Worksp
                 continue
             }
             let end = std.num.min(span.hi, lines.len())
-            result.stdout.push("==> $file:$lo-$end (of ${lines.len()}) <==\n")
+            if symbol.is_empty() { result.stdout.push("==> $file:$lo-$end (of ${lines.len()}) <==\n") }
+            else { result.stdout.push("==> $file:L$lo-L$end ($symbol) <==\n") }
             for j in lo..=end {
                 if numbers { result.stdout.push("$j: ") }
                 result.stdout.push(lines[j-1])

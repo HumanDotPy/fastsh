@@ -1,0 +1,155 @@
+namespace fastsh_blood
+
+priv struct SedArgs {
+    quiet: bool = false
+    extended: bool = false
+    edit: bool = false
+    suffix: str = ""
+    expressions: Vec<str> = []
+    files: Vec<str> = []
+}
+
+priv fn sed_args(a: Vec<str>) -> Option<SedArgs> {
+    let opts = SedArgs {}
+    let flags = true
+    let i: u64 = 1
+    while i < a.len() {
+        let arg = a[i]
+        i += 1
+        if !flags || !arg.starts_with("-") || arg == "-" { opts.files.push(arg.clone()); continue }
+        match arg {
+            "--" => { flags = false; continue },
+            "--quiet" | "--silent" => { opts.quiet = true; continue },
+            "--regexp-extended" => { opts.extended = true; continue },
+            "--in-place" => { opts.edit = true; opts.suffix = ""; continue },
+            "--expression" => {
+                if i >= a.len() { return .None }
+                opts.expressions.push(a[i].clone())
+                i += 1
+                continue
+            },
+            _ => {},
+        }
+        if arg.starts_with("--in-place=") {
+            opts.edit = true
+            opts.suffix = arg[11..arg.len()].clone()
+            continue
+        }
+        if arg.starts_with("--expression=") {
+            opts.expressions.push(arg[13..arg.len()].clone())
+            continue
+        }
+        let j: u64 = 1
+        while j < arg.len() {
+            let flag = arg.byte(j)
+            j += 1
+            match flag {
+                'n' => opts.quiet = true,
+                'E' | 'r' => opts.extended = true,
+                'i' => { opts.edit = true; opts.suffix = arg[j..arg.len()].clone(); break },
+                'e' => {
+                    if j < arg.len() { opts.expressions.push(arg[j..arg.len()].clone()) }
+                    else {
+                        if i == a.len() { return .None }
+                        opts.expressions.push(a[i].clone())
+                        i += 1
+                    }
+                    break
+                },
+                _ => { return .None },
+            }
+        }
+    }
+    let start: u64 = 0
+    if opts.edit && opts.suffix.is_empty() && !opts.files.is_empty() && opts.files[0].is_empty() { start = 1 }
+    if opts.expressions.is_empty() {
+        if start >= opts.files.len() { return .None }
+        opts.expressions.push(opts.files[start].clone())
+        start += 1
+    }
+    if start > 0 { opts.files = opts.files.slice(start, opts.files.len()) }
+    .Some(move opts)
+}
+
+priv fn sed_mutates(a: Vec<str>) -> bool {
+    if a.is_empty() || a[0] != "sed" { return false }
+    let .Some(opts) = sed_args(a) else { return true }
+    opts.edit
+}
+
+priv fn sed_file(path: str, opts: SedArgs, ops: Vec<SedOp>) -> JobResult
+    needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(st) = meta else { return error_text(2, "sed: cannot open $path") }
+    if st.kind != .File { return error_text(2, "sed: not a regular file: $path") }
+    let bytes = std.sys.Fs.read(path)?
+    let .Some(doc) = edit_decode(bytes.view_of()) else { return error_text(2, "sed: cannot losslessly decode $path") }
+    let stream = SedStream { states: Vec.zeroed_u8(ops.len()) }
+    stream.keep_eol = true
+    sed_apply(mut stream, doc.text, ops, opts.quiet, true)
+    if !opts.suffix.is_empty() {
+        let backup = "$path${opts.suffix}"
+        let prior: Option<std.sys.Stat> = try std.sys.Fs.lstat(backup)
+        if prior is .Some(old) && old.kind != .File { return error_text(2, "sed: unsafe backup target: $backup") }
+        if Workspace.encode(doc.cp, stream.output).is_none() { return error_text(2, "sed: unrepresentable replacement: $path") }
+        let current = std.sys.Fs.read(path)?
+        if std.sys.Fs.lstat(path)? != st || !same_bytes(bytes.view_of(), current.view_of()) {
+            return error_text(2, "sed: file changed during edit: $path")
+        }
+        std.sys.Fs.write_atomic(backup, bytes.view_of())?
+        Workspace.reset()
+    }
+    if !edit_write(path, st, bytes.view_of(), doc, stream.output)? {
+        return error_text(2, "sed: cannot safely rewrite $path")
+    }
+    JobResult {}
+}
+
+priv fn sed_command(a: Vec<str>, cwd: str, stdin: str) -> JobResult needs { Workspace, std.sys.Fs } {
+    let .Some(opts) = sed_args(a) else { return error_text(2, "sed: invalid options or missing script") }
+    let .Some(ops) = sed_program(std.text.join(opts.expressions, "\n"), opts.extended) else {
+        return error_text(2, "sed: invalid or unsupported expression")
+    }
+    if opts.edit && opts.files.is_empty() { return error_text(2, "sed: -i requires at least one file") }
+    let suffix = opts.suffix.clone()
+    if suffix.contains("/") || suffix.contains("\\") || suffix.contains(":") || suffix.contains("\u{0}") ||
+        suffix.ends_with(".") || suffix.ends_with(" ") { return error_text(2, "sed: invalid backup suffix") }
+    let root = Workspace.root()
+    if opts.files.is_empty() { opts.files.push("-") }
+    for file in opts.files {
+        if file == "-" || file == "/dev/null" || std.text.ascii_upper_str(file) == "NUL" {
+            if opts.edit { return error_text(2, "sed: not a regular file: $file") }
+            continue
+        }
+        if !root.is_empty() && (!file_allowed(root, cwd, file) ||
+            (!suffix.is_empty() && !file_allowed(root, cwd, "$file$suffix"))) {
+            return error_text(1, "sed: denied by root fence")
+        }
+        if opts.edit && (file.is_empty() || file.contains("\u{0}") || file.ends_with("/") || file.ends_with("\\")
+            || file.ends_with(" ") || file.ends_with(".") || (file.len() > 2 && file[file.floor_char_boundary(2)..file.len()].contains(":"))) {
+            return error_text(2, "sed: invalid edit path")
+        }
+    }
+    let stream = SedStream { states: Vec.zeroed_u8(ops.len()) }
+    let used = false
+    for i in 0..opts.files.len() {
+        let file = opts.files[i]
+        if opts.edit {
+            let res = sed_file(full_path(cwd, file), opts, ops) catch {
+                std.sys.IoError { .. } => { return error_text(2, "sed: cannot edit $file") }
+            }
+            if res.exit_code != 0 { return move res }
+            continue
+        }
+        if file == "/dev/null" || std.text.ascii_upper_str(file) == "NUL" { continue }
+        let last = i+1 == opts.files.len()
+        if file == "-" {
+            if !used { sed_apply(mut stream, stdin, ops, opts.quiet, last); used = true }
+        } else {
+            let .Some(data) = Workspace.read(read_path(cwd, file)) else { return error_text(2, "sed: cannot read $file") }
+            sed_apply(mut stream, data, ops, opts.quiet, last)
+        }
+        if stream.quit { break }
+    }
+    ok_text(move stream.output)
+}

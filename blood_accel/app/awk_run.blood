@@ -1,0 +1,195 @@
+namespace fastsh_blood
+
+priv fn awk_exec(p: AwkCode, id: u64, mut st: AwkState, depth: u64) needs { Workspace, std.sys.Fs } fails { AwkError } {
+    awk_tick(mut st,depth)?
+    let node = p.nodes[id]
+    let d = depth+1
+    match node.op {
+        "noop" => {},
+        "block" => {
+            for child in node.children {
+                awk_exec(p,child,mut st,d)?
+                if !st.flow.is_empty() { break }
+            }
+        },
+        "eval" => { let _ = awk_eval(p,node.a,mut st,d)? },
+        "print" | "printf" => {
+            let line: str = ""
+            if node.op == "print" && node.children.is_empty() { line.push(st.record) }
+            else {
+                let args = awk_args(p,node.children,mut st,d)?
+                if node.op == "printf" { line = awk_format(args)? }
+                else {
+                    let sep = awk_var(st,"OFS").text
+                    for i in 0..args.len() {
+                        if i != 0 { line.push(sep) }
+                        line.push(args[i].text)
+                        if line.len() > 67108864 { fail AwkError {} }
+                    }
+                }
+            }
+            if node.op == "print" { line.push(awk_var(st,"ORS").text) }
+            if node.a == 0 { st.output.push(line) }
+            else {
+                let dest = awk_eval(p,node.a,mut st,d)?
+                awk_redirect(mut st,dest.text,line,node.word == ":>>")?
+            }
+        },
+        "next" | "nextfile" | "continue" | "break" => st.flow = node.op.clone(),
+        "exit" => {
+            if !node.children.is_empty() {
+                let status = awk_num(awk_eval(p,node.children[0],mut st,d)?)
+                if status < -2147483648.0 || status > 2147483647.0 { fail AwkError {} }
+                st.status = (status.to_i64() & 255).to_u8()
+            }
+            st.flow = "exit"
+        },
+        "delete" => {
+            if node.children.len() != 1 { fail AwkError {} }
+            let target = node.children[0]
+            let name = p.nodes[target].word
+            if p.nodes[target].op == "var" { awk_clear(mut st,name) }
+            else if p.nodes[target].op == "index" {
+                let key = awk_target(p,target,mut st,d)?
+                if st.vars.remove(key).is_some() {
+                    let n = st.sizes.lookup(name) ?? 1
+                    if n > 0 { st.sizes.insert(name.clone(),n-1) }
+                }
+            } else { fail AwkError {} }
+        },
+        "if" => {
+            let cond = awk_eval(p,node.a,mut st,d)?
+            awk_exec(p,if awk_truth(cond) { node.b } else { node.c },mut st,d)?
+        },
+        "loop" => {
+            if node.a != 0 { let _ = awk_eval(p,node.a,mut st,d)? }
+            loop {
+                if node.b != 0 && !awk_truth(awk_eval(p,node.b,mut st,d)?) { break }
+                awk_exec(p,node.children[0],mut st,d)?
+                if st.flow == "break" { st.flow = ""; break }
+                if st.flow == "continue" { st.flow = "" }
+                if st.flow != "" { break }
+                if node.c != 0 { let _ = awk_eval(p,node.c,mut st,d)? }
+            }
+        },
+        "foreach" => {
+            let expr = p.nodes[node.a]
+            let key = awk_target(p,expr.a,mut st,d)?
+            let keys = awk_keys(st,p.nodes[expr.b].word)
+            for index in keys {
+                awk_write(mut st,key,awk_input(index))?
+                awk_exec(p,node.b,mut st,d)?
+                if st.flow == "break" { st.flow = ""; break }
+                if st.flow == "continue" { st.flow = "" }
+                if st.flow != "" { break }
+            }
+        },
+        _ => { fail AwkError {} },
+    }
+}
+
+priv fn awk_phase(p: AwkCode, phase: u8, mut st: AwkState) needs { Workspace, std.sys.Fs } fails { AwkError } {
+    for i in 0..p.rules.len() {
+        let rule = p.rules[i]
+        if rule.phase != phase { continue }
+        if rule.start != 0 && st.ranges[i] == 0 && !awk_truth(awk_eval(p,rule.start,mut st,0)?) { continue }
+        if rule.stop != 0 {
+            let end = awk_eval(p,rule.stop,mut st,0)?
+            st.ranges[i] = if awk_truth(end) { 0 } else { 1 }
+        }
+        awk_exec(p,rule.action,mut st,0)?
+        if st.flow == "break" || st.flow == "continue" || (phase != 1 && (st.flow == "next" || st.flow == "nextfile")) {
+            fail AwkError {}
+        }
+        if st.flow != "" { break }
+    }
+}
+
+priv fn awk_execute(p: AwkCode, mut st: AwkState) needs { Workspace, std.sys.Fs } fails { AwkError } {
+    awk_phase(p,0,mut st)?
+    let input = false
+    for rule in p.rules { if rule.phase != 0 { input = true } }
+    while input && st.flow != "exit" {
+        let read = awk_main_next(mut st,"#0")?
+        if read < 0 { fail AwkError {} }
+        if read == 0 { break }
+        awk_phase(p,1,mut st)?
+        if st.flow == "nextfile" { st.main_input = AwkReader {} }
+        if st.flow != "exit" { st.flow = "" }
+    }
+    st.flow = ""
+    awk_phase(p,2,mut st)?
+}
+
+priv fn awk_assignment(mut st: AwkState, arg: str) -> bool {
+    let found: Option<u64> = try arg.find("=")
+    let .Some(eq) = found else { return false }
+    if eq == 0 || !var_name(arg[0..eq]) { return false }
+    let s = unescape(arg[eq+1..arg.len()])
+    st.vars.insert(arg[0..eq].clone(),awk_input(s))
+    true
+}
+
+priv fn awk_command(a: Vec<str>, cwd: str, stdin: str) -> JobResult needs { Workspace, std.sys.Fs } {
+    let st = AwkState {}
+    st.vars.insert("FS",awk_string(" "))
+    st.vars.insert("OFS",awk_string(" "))
+    st.vars.insert("RS",awk_string("\n"))
+    st.vars.insert("ORS",awk_string("\n"))
+    st.vars.insert("SUBSEP",awk_string("\u{1c}"))
+    for key in ["NR","FNR","RSTART","RLENGTH"] { st.vars.insert(key.clone(),awk_number(0.0)) }
+    let source: str = ""
+    let script_file = false
+    let i: u64 = 1
+    let root = Workspace.root()
+    while i < a.len() {
+        let arg = a[i]
+        if arg == "--" { i += 1; break }
+        if !arg.starts_with("-") || arg == "-" { break }
+        i += 1
+        if arg == "--help" { return ok_text("Usage: awk [-F separator] [-v name=value] [-f script | program] [file ...]\n") }
+        if !arg.is_char_boundary(2) { return error_text(2,"awk: invalid option") }
+        let opt = arg.byte(1)
+        let value: str = ""
+        if arg.len() > 2 { value = arg[2..arg.len()].clone() }
+        else if i < a.len() { value = a[i].clone(); i += 1 }
+        else { return error_text(2,"awk: missing option argument") }
+        if opt == 70 { st.vars.insert("FS",awk_string(unescape(value))) }
+        else if opt == 118 {
+            if !awk_assignment(mut st,value) { return error_text(2,"awk: invalid variable assignment") }
+        } else if opt == 102 {
+            if !root.is_empty() && !file_allowed(root,cwd,value) { return error_text(2,"awk: denied by root fence") }
+            let .Some(text) = Workspace.read(read_path(cwd,value)) else { return error_text(2,"awk: cannot open program file") }
+            source.push(text)
+            source.push("\n")
+            script_file = true
+        } else { return error_text(2,"awk: unsupported option $arg") }
+    }
+    if !script_file {
+        if i == a.len() { return error_text(2,"awk: missing program") }
+        source = a[i].clone()
+        i += 1
+    }
+    let p = awk_compile(source) catch { AwkError { .. } => { return error_text(2,"awk: invalid or unsupported program") } }
+    st.ranges = Vec.zeroed_u8(p.rules.len())
+    st.vars.insert("ARGC",awk_number((a.len()-i+1).to_f64()))
+    st.vars.insert("ARGV[0",awk_string("awk"))
+    st.cwd = cwd.clone()
+    st.root = root.clone()
+    st.stdin = stdin.clone()
+    for j in i..a.len() {
+        st.vars.insert("ARGV[${j-i+1}",awk_string(a[j]))
+        st.inputs.push(a[j].clone())
+    }
+    st.sizes.insert("ARGV",a.len()-i+1)
+    awk_execute(p,mut st) catch {
+        AwkError { .. } => {
+            st.status = 2
+            st.errors.push("awk: evaluation failed\n")
+        }
+    }
+    awk_flush_all(mut st) catch {
+        AwkError { .. } => { st.status = 2; st.errors.push("awk: output write failed\n") }
+    }
+    JobResult { stdout: move st.output, stderr: move st.errors, exit_code: st.status }
+}

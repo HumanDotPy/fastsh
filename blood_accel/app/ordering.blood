@@ -1,97 +1,709 @@
 namespace fastsh_blood
 
-// Byte offsets need not be UTF-8 boundaries. Keep the input line intact
-// so a sort key can start or end in the middle of a scalar.
+// A sort key is a byte span. The end can cut a UTF-8 scalar on purpose,
+// matching `sort`'s byte-oriented column handling.
+@derive(Copy)
+priv struct SortKeySpec {
+    start_col: u64
+    start_char: u64
+    end_col: u64
+    end_char: u64
+    numeric: bool
+    reverse: bool
+    human: bool
+    version: bool
+    ignore_case: bool
+    skip_start_blanks: bool
+    skip_end_blanks: bool
+}
+
+@derive(Copy)
+priv struct KeySpan {
+    start: u64
+    end: u64
+}
+
+priv struct KeyEndpoint {
+    col: u64
+    ch: u64
+    mods: str
+    ok: bool
+}
+
+priv struct ParsedNumber {
+    text: str
+    after: u64
+}
+
+priv struct SortKeyVal {
+    start: u64
+    end: u64
+    num_text: str
+    unit: i64
+    mode: u64
+    reverse: bool
+}
+
 priv struct SortRow {
     text: str
-    lo: u64
-    hi: u64
+    eol: str
+    keys: Vec<SortKeyVal>
     index: u64
-    reverse: bool
     stable: bool
+    tie_reverse: bool
 }
 
-priv fn key_order(a: SortRow, b: SortRow) -> std.Ordering {
-    let na = a.hi-a.lo
-    let nb = b.hi-b.lo
-    for k in 0..std.num.min(na, nb) {
-        let x = a.text.byte(a.lo+k)
-        let y = b.text.byte(b.lo+k)
-        if x != y { return if (x < y) != a.reverse { .Less } else { .Greater } }
+priv fn is_digit_byte(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn is_blank_byte(b: u8) -> bool { b == 32 || b == 9 }
+
+priv fn is_number_blank(b: u8) -> bool { b == 32 || b == 9 || b == 11 || b == 12 || b == 13 }
+
+priv fn reverse_ordering(o: std.Ordering) -> std.Ordering {
+    if o == .Less { .Greater }
+    else if o == .Greater { .Less }
+    else { .Equal }
+}
+
+priv fn after_blanks(line: str, at: u64) -> u64 {
+    let i = at
+    while i < line.len() && is_blank_byte(line.byte(i)) { i += 1 }
+    i
+}
+
+priv fn find_blank_from(line: str, at: u64) -> u64 {
+    let i = at
+    while i < line.len() && !is_blank_byte(line.byte(i)) { i += 1 }
+    i
+}
+
+priv fn next_field(line: str, at: u64, has_sep: bool, sep: str) -> u64 {
+    if has_sep {
+        let p = line.find_from(sep, at) ?? line.len()
+        if p >= line.len() { line.len() } else { p + sep.len() }
+    } else {
+        let word = after_blanks(line, at)
+        find_blank_from(line, word)
     }
-    if na == nb { .Equal } else if (na < nb) != a.reverse { .Less } else { .Greater }
 }
 
-priv fn sort_bound(line: str, spec: str, end: bool) -> Option<u64> {
-    if spec == "" { return .Some(if end { line.len() } else { 0 }) }
-    let fields = spec.split(".")
-    let field = std.num.parse_u64(fields[0]) ?? 0
-    if field == 0 || fields.len() > 2 { return .None }
+priv fn field_start(line: str, field: u64, has_sep: bool, sep: str) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 1
+    while n < field {
+        if at == line.len() { break }
+        at = next_field(line, at, has_sep, sep)
+        n += 1
+    }
+    at
+}
+
+priv fn sort_key_span(line: str, spec: SortKeySpec, has_sep: bool, sep: str) -> KeySpan {
+    if spec.start_col == 0 {
+        let start = if spec.skip_start_blanks { after_blanks(line, 0) } else { 0 }
+        return KeySpan { start: start, end: line.len() }
+    }
+    let start0 = field_start(line, spec.start_col, has_sep, sep)
+    let start1 = if spec.skip_start_blanks { after_blanks(line, start0) } else { start0 }
+    let start_off = if spec.start_char > 0 { spec.start_char - 1 } else { 0 }
+    let start = if start_off > line.len() - start1 { line.len() } else { start1 + start_off }
+    let finish: u64 = if spec.end_col == 0 {
+        line.len()
+    } else if spec.end_char == 0 {
+        let at = field_start(line, spec.end_col, has_sep, sep)
+        if has_sep {
+            line.find_from(sep, at) ?? line.len()
+        } else {
+            next_field(line, at, has_sep, sep)
+        }
+    } else {
+        let at0 = field_start(line, spec.end_col, has_sep, sep)
+        let at1 = if spec.skip_end_blanks { after_blanks(line, at0) } else { at0 }
+        if spec.end_char > line.len() - at1 { line.len() } else { at1 + spec.end_char }
+    }
+    let end = if finish < start { start } else { finish }
+    KeySpan { start: start, end: end }
+}
+
+priv fn parse_key_endpoint(part: str) -> KeyEndpoint {
     let i: u64 = 0
-    let start: u64 = 0
-    let j: u64 = 0
-    while j < field {
-        start = i
-        if i == line.len() { break }
-        while i < line.len() && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
-        while i < line.len() && line.byte(i) != 32 && line.byte(i) != 9 { i += 1 }
-        j += 1
+    while i < part.len() && is_digit_byte(part.byte(i)) { i += 1 }
+    if i == 0 { return KeyEndpoint { col: 0, ch: 0, mods: "", ok: false } }
+    let col_opt: Option<u64> = try std.num.parse_u64(part[0..i])
+    let .Some(col) = col_opt else { return KeyEndpoint { col: 0, ch: 0, mods: "", ok: false } }
+    if col == 0 { return KeyEndpoint { col: 0, ch: 0, mods: "", ok: false } }
+    let ch: u64 = 0
+    if i < part.len() && part.byte(i) == 46 {
+        i += 1
+        let ds = i
+        while i < part.len() && is_digit_byte(part.byte(i)) { i += 1 }
+        if i == ds { return KeyEndpoint { col: 0, ch: 0, mods: "", ok: false } }
+        let ch_opt: Option<u64> = try std.num.parse_u64(part[ds..i])
+        let .Some(cp) = ch_opt else { return KeyEndpoint { col: 0, ch: 0, mods: "", ok: false } }
+        ch = cp
     }
-    if fields.len() == 1 { return .Some(if end { i } else { start }) }
-    let col = std.num.parse_u64(fields[1]) ?? std.u64.MAX
-    if col == std.u64.MAX || (col == 0 && !end) { return .None }
-    if col == 0 { return .Some(i) }
-    .Some(start+std.num.min(line.len()-start, if end { col } else { col-1 }))
+    KeyEndpoint { col: col, ch: ch, mods: part[i..part.len()].clone(), ok: true }
 }
 
-priv fn sorted_text(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace } {
-    let pos: u64 = 1
+priv fn has_mod(mods: str, c: u8) -> bool {
+    let i: u64 = 0
+    while i < mods.len() {
+        if mods.byte(i) == c { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn parse_sort_key_spec(spec: str, globals: SortKeySpec) -> Option<SortKeySpec> {
+    let parts = spec.split(",")
+    if parts.len() > 2 || parts.len() == 0 { return .None }
+    let start_ep = parse_key_endpoint(parts[0])
+    if !start_ep.ok { return .None }
+    let end_ep = KeyEndpoint { col: 0, ch: 0, mods: "", ok: true }
+    if parts.len() == 2 {
+        let parsed = parse_key_endpoint(parts[1])
+        if !parsed.ok { return .None }
+        end_ep = parsed
+    }
+    let inherits = start_ep.mods.is_empty() && end_ep.mods.is_empty()
+    let skip_start = has_mod(start_ep.mods, 98) || (inherits && globals.skip_start_blanks)
+    let skip_end = has_mod(end_ep.mods, 98) || (inherits && globals.skip_end_blanks)
+    let numeric = false
+    let reverse = false
+    let human = false
+    let version = false
+    let ignore_case = false
+    let any_mod = false
+    let mi: u64 = 0
+    while mi < start_ep.mods.len() + end_ep.mods.len() {
+        let ch = if mi < start_ep.mods.len() {
+            start_ep.mods.byte(mi)
+        } else {
+            end_ep.mods.byte(mi - start_ep.mods.len())
+        }
+        any_mod = true
+        match ch {
+            110 => numeric = true,
+            114 => reverse = true,
+            104 => human = true,
+            86 => version = true,
+            102 => ignore_case = true,
+            98 => any_mod = true,
+            _ => { return .None },
+        }
+        mi += 1
+    }
+    if !any_mod {
+        numeric = globals.numeric
+        reverse = globals.reverse
+        human = globals.human
+        version = globals.version
+        ignore_case = globals.ignore_case
+    }
+    .Some(SortKeySpec {
+        start_col: start_ep.col,
+        start_char: start_ep.ch,
+        end_col: end_ep.col,
+        end_char: end_ep.ch,
+        numeric: numeric,
+        reverse: reverse,
+        human: human,
+        version: version,
+        ignore_case: ignore_case,
+        skip_start_blanks: skip_start,
+        skip_end_blanks: skip_end,
+    })
+}
+
+priv fn parse_decimal(line: str, start: u64, end: u64) -> ParsedNumber {
+    let i = start
+    while i < end && is_number_blank(line.byte(i)) { i += 1 }
+    let neg = false
+    if i < end {
+        let b = line.byte(i)
+        if b == 45 { neg = true; i += 1 }
+    }
+    let int_part: str = ""
+    let frac_part: str = ""
+    let seen_dot = false
+    let seen_digit = false
+    while i < end {
+        let b = line.byte(i)
+        if is_digit_byte(b) {
+            if !seen_dot {
+                if !(b == 48 && int_part.is_empty()) {
+                    int_part.push(line[i..i+1])
+                }
+            } else {
+                frac_part.push(line[i..i+1])
+            }
+            seen_digit = true
+            i += 1
+            continue
+        }
+        if b == 46 && !seen_dot { seen_dot = true; i += 1; continue }
+        break
+    }
+    let after = i
+    if !seen_digit { return ParsedNumber { text: "0", after: after } }
+    let q = frac_part.len()
+    while q > 0 && frac_part.byte(q-1) == 48 { q -= 1 }
+    let int_text = if int_part.is_empty() { "0" } else { int_part }
+    let frac_text = frac_part[0..q].clone()
+    let out: str = ""
+    if neg && (int_text != "0" || !frac_text.is_empty()) { out.push("-") }
+    out.push(int_text)
+    if !frac_text.is_empty() {
+        out.push(".")
+        out.push(frac_text)
+    }
+    ParsedNumber { text: move out, after: after }
+}
+
+priv fn human_unit(num_text: str, line: str, after: u64, end: u64) -> i64 {
+    let i = after
+    while i < end && is_number_blank(line.byte(i)) { i += 1 }
+    if i >= end { return 0 }
+    let base: i64 = match line.byte(i) {
+        75 | 107 => 1,
+        77 | 109 => 2,
+        71 | 103 => 3,
+        84 | 116 => 4,
+        80 | 112 => 5,
+        69 | 101 => 6,
+        90 | 122 => 7,
+        89 | 121 => 8,
+        _ => 0,
+    }
+    if base == 0 { return 0 }
+    let negative = num_text.byte(0) == 45 && num_text.len() > 1
+    if negative { return -base }
+    base
+}
+
+priv fn compare_decimal_str(a: str, b: str) -> std.Ordering {
+    let an = a.byte(0) == 45 && a.len() > 1
+    let bn = b.byte(0) == 45 && b.len() > 1
+    if an != bn { return if an { .Less } else { .Greater } }
+    let ao: u64 = if an { 1 } else { 0 }
+    let bo: u64 = if bn { 1 } else { 0 }
+    let ad = a.find_from(".", ao) ?? a.len()
+    let bd = b.find_from(".", bo) ?? b.len()
+    let ai = ad - ao
+    let bi = bd - bo
+    let ord: std.Ordering = .Equal
+    if ai != bi {
+        if ai < bi { ord = .Less } else { ord = .Greater }
+    } else {
+        let k: u64 = 0
+        while k < ai {
+            let x = a.byte(ao+k)
+            let y = b.byte(bo+k)
+            if x != y {
+                if x < y { ord = .Less } else { ord = .Greater }
+                break
+            }
+            k += 1
+        }
+    }
+    if ord != .Equal {
+        if an { return reverse_ordering(ord) }
+        return ord
+    }
+    let af = if ad < a.len() { ad + 1 } else { ad }
+    let bf = if bd < b.len() { bd + 1 } else { bd }
+    let f_ord: std.Ordering = .Equal
+    let fi: u64 = 0
+    while fi < (a.len() - af) || fi < (b.len() - bf) {
+        if fi >= a.len() - af {
+            f_ord = .Less
+            break
+        }
+        if fi >= b.len() - bf {
+            f_ord = .Greater
+            break
+        }
+        let x = a.byte(af+fi)
+        let y = b.byte(bf+fi)
+        if x != y {
+            if x < y { f_ord = .Less } else { f_ord = .Greater }
+            break
+        }
+        fi += 1
+    }
+    if an { reverse_ordering(f_ord) } else { f_ord }
+}
+
+priv fn compare_ranges(
+    la: str, sa: u64, ea: u64,
+    lb: str, sb: u64, eb: u64,
+    fold: bool,
+) -> std.Ordering {
+    let na = ea - sa
+    let nb = eb - sb
+    let n = std.num.min(na, nb)
+    let k: u64 = 0
+    while k < n {
+        let x0 = la.byte(sa+k)
+        let y0 = lb.byte(sb+k)
+        let x = if fold && x0 >= 97 && x0 <= 122 { x0 - 32 } else { x0 }
+        let y = if fold && y0 >= 97 && y0 <= 122 { y0 - 32 } else { y0 }
+        if x != y { return if x < y { .Less } else { .Greater } }
+        k += 1
+    }
+    if na == nb { .Equal } else if na < nb { .Less } else { .Greater }
+}
+
+priv fn version_weight(s: str, i: u64, end: u64) -> i64 {
+    if i == end { return -1 }
+    let c = s.byte(i)
+    if c == 126 { -2 } else if is_digit_byte(c) { 0 }
+    else if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { c.to_i64() }
+    else { c.to_i64()+256 }
+}
+
+priv fn version_prefix(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    let prefix = start
+    while i < end {
+        i += 1
+        prefix = i
+        while i+1 < end && s.byte(i) == 46 && version_weight(s,i+1,end) < 256 && !is_digit_byte(s.byte(i+1)) {
+            i += 2
+            while i < end && version_weight(s,i,end) < 256 { i += 1 }
+        }
+    }
+    prefix
+}
+
+priv fn version_rank(s: str, start: u64, end: u64) -> u8 {
+    if start == end { 0 } else if s.byte(start) != 46 { 4 }
+    else if end == start+1 { 1 } else if end == start+2 && s.byte(start+1) == 46 { 2 }
+    else { 3 }
+}
+
+priv fn version_compare(a: str, sa: u64, ea: u64, b: str, sb: u64, eb: u64) -> std.Ordering {
+    let i = sa
+    let j = sb
+    while i < ea || j < eb {
+        while (i < ea && !is_digit_byte(a.byte(i))) || (j < eb && !is_digit_byte(b.byte(j))) {
+            let x = version_weight(a,i,ea)
+            let y = version_weight(b,j,eb)
+            if x != y { return if x < y { .Less } else { .Greater } }
+            i += 1
+            j += 1
+        }
+        while i < ea && a.byte(i) == 48 { i += 1 }
+        while j < eb && b.byte(j) == 48 { j += 1 }
+        let order: std.Ordering = .Equal
+        while i < ea && j < eb && is_digit_byte(a.byte(i)) && is_digit_byte(b.byte(j)) {
+            if order == .Equal && a.byte(i) != b.byte(j) { order = if a.byte(i) < b.byte(j) { .Less } else { .Greater } }
+            i += 1
+            j += 1
+        }
+        if i < ea && is_digit_byte(a.byte(i)) { return .Greater }
+        if j < eb && is_digit_byte(b.byte(j)) { return .Less }
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+priv fn version_cmp_range(a: str, sa: u64, ea: u64, b: str, sb: u64, eb: u64) -> std.Ordering {
+    let x = version_rank(a,sa,ea)
+    let y = version_rank(b,sb,eb)
+    if x != y { return if x < y { .Less } else { .Greater } }
+    let pa = version_prefix(a,sa,ea)
+    let pb = version_prefix(b,sb,eb)
+    let order = version_compare(a,sa,pa,b,sb,pb)
+    if order != .Equal || (pa == ea && pb == eb) { return order }
+    version_compare(a,sa,ea,b,sb,eb)
+}
+
+priv fn make_key_val(line: str, span: KeySpan, spec: SortKeySpec) -> SortKeyVal {
+    let mode: u64 = if spec.numeric { 1 }
+        else if spec.human { 2 }
+        else if spec.version { 3 }
+        else if spec.ignore_case { 4 }
+        else { 0 }
+    let num_text: str = "0"
+    let unit: i64 = 0
+    if spec.numeric || spec.human {
+        let parsed = parse_decimal(line, span.start, span.end)
+        num_text = parsed.text
+        if spec.human {
+            unit = human_unit(num_text, line, parsed.after, span.end)
+        }
+    }
+    SortKeyVal {
+        start: span.start,
+        end: span.end,
+        num_text: move num_text,
+        unit: unit,
+        mode: mode,
+        reverse: spec.reverse,
+    }
+}
+
+priv fn compare_key_val(
+    a_line: str, b_line: str,
+    ka: SortKeyVal, kb: SortKeyVal,
+) -> std.Ordering {
+    let ord: std.Ordering = if ka.mode == 1 || ka.mode == 2 {
+        if ka.unit != kb.unit {
+            if ka.unit < kb.unit { .Less } else { .Greater }
+        } else {
+            compare_decimal_str(ka.num_text, kb.num_text)
+        }
+    } else if ka.mode == 3 {
+        version_cmp_range(a_line, ka.start, ka.end, b_line, kb.start, kb.end)
+    } else if ka.mode == 4 {
+        compare_ranges(a_line, ka.start, ka.end, b_line, kb.start, kb.end, true)
+    } else {
+        compare_ranges(a_line, ka.start, ka.end, b_line, kb.start, kb.end, false)
+    }
+    if ka.reverse { reverse_ordering(ord) } else { ord }
+}
+
+priv fn keys_equal(a: SortRow, b: SortRow) -> bool {
+    let k: u64 = 0
+    while k < a.keys.len() {
+        if compare_key_val(a.text, b.text, a.keys[k], b.keys[k]) != .Equal { return false }
+        k += 1
+    }
+    true
+}
+
+priv fn dominant_eol(text: str) -> str {
+    let crlf: u64 = 0
+    let lf: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 10 {
+            if i > 0 && text.byte(i-1) == 13 { crlf += 1 } else { lf += 1 }
+        }
+        i += 1
+    }
+    if crlf > lf { "\r\n" } else { "\n" }
+}
+
+priv fn sorted_text(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
+    let ai: u64 = 1
     let unique = false
     let stable = false
     let reverse = false
-    let spec: str = ""
-    while pos < a.len() && a[pos].starts_with("-") {
-        let opt = a[pos]
-        pos += 1
-        if opt == "--" { break }
-        if opt.starts_with("-k") {
-            if !spec.is_empty() { return .None }
-            if opt == "-k" {
-                spec = arg_at(a, pos)
-                pos += 1
-            } else { spec = opt[2..opt.len()].clone() }
-            if spec.is_empty() { return .None }
+    let numeric = false
+    let human = false
+    let version = false
+    let ignore_case = false
+    let ignore_blanks = false
+    let has_sep = false
+    let sep: str = ""
+    let key_args: Vec<str> = []
+    let files: Vec<str> = []
+    let stop = false
+    while ai < a.len() {
+        let arg = a[ai]
+        if !stop && arg == "--" { ai += 1; stop = true; continue }
+        if stop || arg == "-" || !arg.starts_with("-") { files.push(arg.clone()); ai += 1; continue }
+        ai += 1
+        if arg.starts_with("--") {
+            let eq = arg.find("=") ?? arg.len()
+            let key = arg[0..eq]
+            let attached = eq < arg.len()
+            let value: str = if attached { arg[eq+1..arg.len()].clone() } else { "" }
+            if key == "--key" || key == "--field-separator" {
+                let val: str = ""
+                if attached {
+                    val = move value
+                } else {
+                    if ai == a.len() { return .None }
+                    val = a[ai].clone()
+                    ai += 1
+                }
+                if key == "--key" {
+                    if val.is_empty() { return .None }
+                    key_args.push(val)
+                } else if val.is_empty() {
+                    has_sep = false
+                } else {
+                    let e: u64 = 1
+                    while e < val.len() && (val.byte(e) & 192) == 128 { e += 1 }
+                    sep = val[0..e].clone()
+                    has_sep = true
+                }
+                continue
+            }
+            match key {
+                "--numeric-sort" => { if attached { return .None }; numeric = true },
+                "--reverse" => { if attached { return .None }; reverse = true },
+                "--human-numeric-sort" => { if attached { return .None }; human = true },
+                "--version-sort" => { if attached { return .None }; version = true },
+                "--ignore-case" => { if attached { return .None }; ignore_case = true },
+                "--ignore-leading-blanks" => { if attached { return .None }; ignore_blanks = true },
+                "--unique" => { if attached { return .None }; unique = true },
+                "--stable" => { if attached { return .None }; stable = true },
+                _ => { return .None },
+            }
             continue
         }
-        for i in 1..opt.len() {
-            match opt.byte(i) {
-                'u' => unique = true, 's' => stable = true, 'r' => reverse = true,
+        let bi: u64 = 1
+        while bi < arg.len() {
+            let c = arg.byte(bi)
+            bi += 1
+            if c == 107 {
+                let val: str = ""
+                if bi < arg.len() {
+                    val = arg[bi..arg.len()].clone()
+                    bi = arg.len()
+                } else {
+                    if ai == a.len() { return .None }
+                    val = a[ai].clone()
+                    ai += 1
+                }
+                if val.is_empty() { return .None }
+                key_args.push(val)
+                continue
+            }
+            if c == 116 {
+                let val: str = ""
+                if bi < arg.len() {
+                    val = arg[bi..arg.len()].clone()
+                    bi = arg.len()
+                } else {
+                    if ai == a.len() { return .None }
+                    val = a[ai].clone()
+                    ai += 1
+                }
+                if val.is_empty() {
+                    has_sep = false
+                } else {
+                    let e: u64 = 1
+                    while e < val.len() && (val.byte(e) & 192) == 128 { e += 1 }
+                    sep = val[0..e].clone()
+                    has_sep = true
+                }
+                continue
+            }
+            match c {
+                117 => unique = true,
+                115 => stable = true,
+                114 => reverse = true,
+                110 => numeric = true,
+                104 => human = true,
+                86 => version = true,
+                102 => ignore_case = true,
+                98 => ignore_blanks = true,
                 _ => { return .None },
             }
         }
     }
-    let .Some(text) = text_input(a, pos, cwd, stdin) else { return .None }
-    let parts = spec.split(",")
-    if parts.len() > 2 { return .None }
+    let globals = SortKeySpec {
+        start_col: 0,
+        start_char: 0,
+        end_col: 0,
+        end_char: 0,
+        numeric: numeric,
+        reverse: reverse,
+        human: human,
+        version: version,
+        ignore_case: ignore_case,
+        skip_start_blanks: ignore_blanks,
+        skip_end_blanks: ignore_blanks,
+    }
+    let key_specs: Vec<SortKeySpec> = []
+    let ki: u64 = 0
+    while ki < key_args.len() {
+        let .Some(sp) = parse_sort_key_spec(key_args[ki], globals) else {
+            return .Some(error_text(2,"sort: invalid key specification or unsupported key modifier '${key_args[ki]}'"))
+        }
+        key_specs.push(sp)
+        ki += 1
+    }
+    if key_specs.is_empty() { key_specs.push(globals) }
+    let vi: u64 = 0
+    while vi < key_specs.len() {
+        let sp = key_specs[vi]
+        let kinds: str = ""
+        if sp.human { kinds.push("h") }
+        if sp.numeric { kinds.push("n") }
+        if sp.version { kinds.push("V") }
+        if kinds.len() > 1 { return .Some(error_text(2,"sort: options '-$kinds' are incompatible")) }
+        vi += 1
+    }
     let rows: Vec<SortRow> = []
-    for line in text.lines() {
-        let .Some(lo) = sort_bound(line, arg_at(parts, 0), false) else { return .None }
-        let .Some(hi) = sort_bound(line, arg_at(parts, 1), true) else { return .None }
-        let index = rows.len()
-        rows.push(SortRow { text: line.clone(), lo: lo, hi: std.num.max(lo, hi), index: index, stable: stable || unique, reverse: reverse })
+    let consumed = false
+    if files.is_empty() { files.push("-") }
+    for file in files {
+        let data: str = ""
+        if file == "-" {
+            if consumed { continue }
+            consumed = true
+        } else {
+            let root = Workspace.root()
+            if !root.is_empty() && !file_allowed(root,cwd,file) { return .Some(error_text(2,"sort: denied by root fence")) }
+            let .Some(contents) = Workspace.read(read_path(cwd,file)) else { return .Some(error_text(2,"sort: $file: cannot read file")) }
+            data = move contents
+        }
+        let text = if file == "-" { stdin } else { data }
+        let eol_default = dominant_eol(text)
+        let i: u64 = 0
+        while i < text.len() {
+            let at = text.find_from("\n", i) ?? text.len()
+            let terminated = at < text.len()
+            let has_cr = terminated && at > i && text.byte(at-1) == 13
+            let stop_at = if has_cr { at - 1 } else { at }
+            let line = text[i..stop_at].clone()
+            let eol: str = if !terminated { eol_default.clone() } else if has_cr { "\r\n" } else { "\n" }
+            let keys: Vec<SortKeyVal> = Vec.with_capacity(key_specs.len())
+            let si: u64 = 0
+            while si < key_specs.len() {
+                let spec = key_specs[si]
+                let span = sort_key_span(line, spec, has_sep, sep)
+                keys.push(make_key_val(line, span, spec))
+                si += 1
+            }
+            let idx = rows.len()
+            rows.push(SortRow {
+                text: move line,
+                eol: move eol,
+                keys: move keys,
+                index: idx,
+                stable: stable || unique,
+                tie_reverse: reverse,
+            })
+            if !terminated { i = text.len() } else { i = at + 1 }
+        }
     }
     rows.sort_by(|x: SortRow, y: SortRow| -> std.Ordering {
-        let order = key_order(x, y)
-        if order != .Equal { order }
-        else if !x.stable && x.text != y.text {
-            if (x.text < y.text) != x.reverse { .Less } else { .Greater }
-        } else if x.index < y.index { .Less } else if x.index > y.index { .Greater } else { .Equal }
+        let k: u64 = 0
+        while k < x.keys.len() {
+            let ord = compare_key_val(x.text, y.text, x.keys[k], y.keys[k])
+            if ord != .Equal { return ord }
+            k += 1
+        }
+        if !x.stable {
+            let tie = compare_ranges(x.text, 0, x.text.len(), y.text, 0, y.text.len(), false)
+            if tie != .Equal {
+                if x.tie_reverse { return reverse_ordering(tie) }
+                return tie
+            }
+        }
+        if x.index < y.index { .Less } else if x.index > y.index { .Greater } else { .Equal }
     })
     let out: str = ""
-    for i in 0..rows.len() {
-        if unique && i > 0 && key_order(rows[i-1], rows[i]) == .Equal { continue }
-        out.push(rows[i].text)
-        out.push("\n")
+    let last: u64 = 0
+    let has_last = false
+    let oi: u64 = 0
+    while oi < rows.len() {
+        if unique && has_last && keys_equal(rows[last], rows[oi]) {
+            oi += 1
+            continue
+        }
+        out.push(rows[oi].text)
+        out.push(rows[oi].eol)
+        last = oi
+        has_last = true
+        oi += 1
     }
     .Some(ok_text(move out))
 }

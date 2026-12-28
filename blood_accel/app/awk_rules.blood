@@ -1,0 +1,112 @@
+namespace fastsh_blood
+
+priv fn awk_statement(mut p: AwkCode, depth: u64) -> u64 fails { AwkError } {
+    if depth > 64 { fail AwkError {} }
+    while awk_take(mut p, "\n") {}
+    if awk_take(mut p, ";") { return 0 }
+    if awk_take(mut p, "{") {
+        let parts: Vec<u64> = []
+        loop {
+            while awk_take(mut p, ";") {}
+            if awk_take(mut p, "}") { break }
+            parts.push(awk_statement(mut p, depth+1)?)
+        }
+        return awk_add(mut p, AwkNode { op: "block", children: move parts })
+    }
+    let word = p.tokens[p.pos].clone()
+    if word == "" { fail AwkError {} }
+    if word == "if" || word == "while" || word == "for" {
+        p.pos += 1
+        awk_need(mut p, "(")?
+        let initial: u64 = 0
+        let test_id: u64 = 0
+        let step: u64 = 0
+        if word == "for" {
+            if !awk_take(mut p, ";") {
+                initial = awk_expr(mut p, 1, depth+1)?
+                if p.nodes[initial].op == "in" && awk_take(mut p, ")") {
+                    let body = awk_statement(mut p, depth+1)?
+                    return awk_add(mut p, AwkNode { op: "foreach", a: initial, b: body })
+                }
+                awk_need(mut p, ";")?
+            }
+            if !awk_take(mut p, ";") {
+                test_id = awk_expr(mut p, 1, depth+1)?
+                awk_need(mut p, ";")?
+            }
+            if p.tokens[p.pos] != ")" { step = awk_expr(mut p, 1, depth+1)? }
+        } else { test_id = awk_expr(mut p, 1, depth+1)? }
+        awk_need(mut p, ")")?
+        let body = awk_statement(mut p, depth+1)?
+        if word == "if" {
+            while awk_take(mut p, ";") {}
+            let other: u64 = 0
+            if awk_take(mut p, "else") { other = awk_statement(mut p, depth+1)? }
+            return awk_add(mut p, AwkNode { op: "if", a: test_id, b: body, c: other })
+        }
+        return awk_add(mut p, AwkNode { op: "loop", a: initial, b: test_id, c: step, children: [body] })
+    }
+    if word == "next" || word == "nextfile" || word == "break" || word == "continue" {
+        p.pos += 1
+        return awk_add(mut p, AwkNode { op: word.clone() })
+    }
+    if word == "print" || word == "printf" || word == "exit" || word == "delete" {
+        p.pos += 1
+        // Only unparenthesized > and >> redirect a print statement.
+        if word == "print" || word == "printf" {
+            let nesting: u64 = 0
+            for j in p.pos..p.tokens.len() {
+                let t = p.tokens[j].clone()
+                if t == "\n" || t == ";" || t == "}" || t == "" || t == "else" { break }
+                if t == "(" || t == "[" { nesting += 1 }
+                if t == ")" || t == "]" {
+                    if nesting == 0 { fail AwkError {} }
+                    nesting -= 1
+                }
+                if nesting == 0 && (t == ">" || t == ">>") {
+                    p.tokens[j] = if t == ">" { ":>" } else { ":>>" }
+                }
+            }
+        }
+        let args: Vec<u64> = []
+        let next = p.tokens[p.pos].clone()
+        if next != "\n" && next != ";" && next != "}" && next != "" && next != "else" && next != ":>" && next != ":>>" {
+            args = awk_list(mut p, depth+1)?
+        }
+        if args.len() == 1 && p.nodes[args[0]].op == "tuple" { args = p.nodes[args[0]].children.clone() }
+        let mode = p.tokens[p.pos].clone()
+        let redirect: u64 = 0
+        if mode == ":>" || mode == ":>>" {
+            p.pos += 1
+            redirect = awk_expr(mut p,1,depth+1)?
+            if p.tokens[p.pos] == ":>" || p.tokens[p.pos] == ":>>" { fail AwkError {} }
+        }
+        return awk_add(mut p, AwkNode { op: word.clone(), word: move mode, a: redirect, children: move args })
+    }
+    let id = awk_expr(mut p, 1, depth+1)?
+    awk_add(mut p, AwkNode { op: "eval", a: id })
+}
+
+priv fn awk_compile(source: str) -> AwkCode fails { AwkError } {
+    let p = AwkCode { tokens: awk_tokens(source)? }
+    p.nodes.push(AwkNode { op: "noop" })
+    loop {
+        while awk_take(mut p, ";") {}
+        if p.tokens[p.pos] == "" { break }
+        let rule = AwkRule {}
+        if awk_take(mut p, "BEGIN") { rule.phase = 0 }
+        else if awk_take(mut p, "END") { rule.phase = 2 }
+        else if p.tokens[p.pos] != "{" {
+            rule.start = awk_expr(mut p, 1, 0)?
+            if awk_take(mut p, ",") { rule.stop = awk_expr(mut p, 1, 0)? }
+        }
+        if p.tokens[p.pos] == "{" { rule.action = awk_statement(mut p, 0)? }
+        else {
+            if rule.phase != 1 || (p.tokens[p.pos] != "" && p.tokens[p.pos] != ";" && p.tokens[p.pos] != "\n") { fail AwkError {} }
+            rule.action = awk_add(mut p, AwkNode { op: "print" })
+        }
+        p.rules.push(move rule)
+    }
+    p.tokens = []
+    move p
+}

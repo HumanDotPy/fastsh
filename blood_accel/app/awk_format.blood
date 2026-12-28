@@ -1,0 +1,122 @@
+namespace fastsh_blood
+
+priv fn awk_trim_fraction(s: str) -> str from {} {
+    if !s.contains(".") { return s.clone() }
+    let end = s.len()
+    while end > 0 && s.byte(end-1) == 48 { end -= 1 }
+    if end > 0 && s.byte(end-1) == 46 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn awk_general(value: f64, digits: u64) -> str {
+    let precision = std.num.max(digits,1)
+    let scientific = std.text.fmt_f64_sci(value,precision-1)
+    let split = scientific.find("e") ?? scientific.len()
+    if split == scientific.len() { return scientific }
+    let start = split+1
+    if start < scientific.len() && scientific.byte(start) == 43 { start += 1 }
+    let exponent = std.num.parse_i64(scientific[start..scientific.len()]) ?? 0
+    if exponent >= -4 && exponent < precision.to_i64() {
+        return awk_trim_fraction(std.text.fmt_f64_fixed_ties_even(value,(precision.to_i64()-1-exponent).to_u64()))
+    }
+    let mantissa = awk_trim_fraction(scientific[0..split].clone())
+    let sign = if exponent < 0 { "-" } else { "+" }
+    let magnitude = if exponent < 0 { -exponent } else { exponent }
+    let pad = if magnitude < 10 { "0" } else { "" }
+    "${mantissa}e$sign$pad$magnitude"
+}
+
+priv fn awk_width(fmt: str, mut pos: u64, values: Vec<AwkValue>, mut index: u64) -> i64 fails { AwkError } {
+    if pos < fmt.len() && fmt.byte(pos) == 42 {
+        pos += 1
+        if index >= values.len() { fail AwkError {} }
+        let n = awk_num(values[index])
+        index += 1
+        if n < -1048576.0 || n > 1048576.0 { fail AwkError {} }
+        return n.to_i64()
+    }
+    let width: i64 = 0
+    while pos < fmt.len() && decimal(fmt.byte(pos)) {
+        width = width*10+fmt.byte(pos).to_i64()-48
+        if width > 1048576 { fail AwkError {} }
+        pos += 1
+    }
+    width
+}
+
+priv fn awk_format(values: Vec<AwkValue>) -> str fails { AwkError } {
+    if values.is_empty() { fail AwkError {} }
+    let fmt = values[0].text
+    let index: u64 = 1
+    let i: u64 = 0
+    let out: str = ""
+    while i < fmt.len() {
+        let stop = fmt.find_from("%",i) ?? fmt.len()
+        out.push(fmt[i..stop])
+        if stop == fmt.len() { break }
+        i = stop+1
+        if i < fmt.len() && fmt.byte(i) == 37 { i += 1; out.push("%"); continue }
+        let left = false
+        let zero = false
+        let plus: str = ""
+        while i < fmt.len() {
+            let c = fmt.byte(i)
+            if c == 45 { left = true }
+            else if c == 48 { zero = true }
+            else if c == 43 { plus = "+" }
+            else if c == 32 { if plus == "" { plus = " " } }
+            else { break }
+            i += 1
+        }
+        let width = awk_width(fmt,mut i,values,mut index)?
+        if width < 0 { left = true; width = -width }
+        let precision: i64 = -1
+        if i < fmt.len() && fmt.byte(i) == 46 {
+            i += 1
+            precision = awk_width(fmt,mut i,values,mut index)?
+        }
+        if i >= fmt.len() || index >= values.len() { fail AwkError {} }
+        let v = values[index]
+        index += 1
+        let kind = fmt.byte(i)
+        i += 1
+        let decimals: u64 = if precision < 0 { 6 } else { std.num.min(precision.to_u64(),18) }
+        let number = awk_num(v)
+        let val = match kind {
+            's' => if precision < 0 { v.text.clone() } else { v.text[0..awk_offset(v.text,precision.to_f64())].clone() },
+            'c' => {
+                if !v.numeric { v.text[0..awk_offset(v.text,1.0)].clone() }
+                else {
+                    if number < 0.0 || number > 1114111.0 || (number >= 55296.0 && number < 57344.0) { fail AwkError {} }
+                    let ch: str = ""
+                    std.text.push_char(mut ch,std.text.Char(number.to_u32()))
+                    move ch
+                }
+            },
+            'i' | 'd' | 'u' => std.text.fmt_f64_fixed(std.f64.trunc(number),0),
+            'f' | 'F' => std.text.fmt_f64_fixed_ties_even(number,decimals),
+            'e' => std.text.fmt_f64_sci(number,decimals),
+            'E' => std.text.ascii_upper_str(std.text.fmt_f64_sci(number,decimals)),
+            'g' => awk_general(number,decimals),
+            'G' => std.text.ascii_upper_str(awk_general(number,decimals)),
+            'x' | 'X' => {
+                if number < 0.0 || number > 9007199254740991.0 { fail AwkError {} }
+                if kind == 120 { std.text.fmt_hex_u64(number.to_u64(),1) }
+                else { std.text.fmt_hex_u64_upper(number.to_u64(),1) }
+            },
+            _ => { fail AwkError {} },
+        }
+        let numeric = kind != 115 && kind != 99
+        let sign = if !numeric { "" } else if val.starts_with("-") { "-" } else { plus.clone() }
+        let raw = if numeric && val.starts_with("-") { val[1..val.len()].clone() } else { val.clone() }
+        let used = std.text.char_count(raw)+sign.len()
+        let pad = width.to_u64()-std.num.min(used,width.to_u64())
+        if !left && (!zero || !numeric) { out.push(" ".repeat(pad)) }
+        out.push(sign)
+        if !left && zero && numeric { out.push("0".repeat(pad)) }
+        out.push(raw)
+        if left { out.push(" ".repeat(pad)) }
+        if out.len() > 16777216 { fail AwkError {} }
+    }
+    move out
+}

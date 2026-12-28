@@ -71,8 +71,12 @@ priv shareable service Workspace {
     fn register(path: str) -> u64
     fn spill_path(id: u64, local: str) -> str
     fn writable(path: str, enable: bool) -> bool
+    fn decode(cp: u32, data: [u8]) -> Option<str>
+    fn encode(cp: u32, data: str) -> Option<std.bytes.Bytes>
+    fn ansi_page() -> u32
     fn unlink_readonly(path: str) -> bool
     fn date_ticks(value: str) -> u64
+    fn details(path: str) -> Option<FileDetails>
     fn set_time(path: str, ticks: u64) -> bool
     fn file_transfer(source: str, dest: str, link: bool, exclusive: bool) -> bool
     fn root() -> str
@@ -173,6 +177,9 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Wo
         }
     }
 
+    fn decode(cp: u32, data: [u8]) -> Option<str> { decode_page(cp, data) }
+    fn encode(cp: u32, data: str) -> Option<std.bytes.Bytes> { encode_page(cp, data) }
+    fn ansi_page() -> u32 { FileApi.ansi_page() }
     fn writable(path: str, enable: bool) -> bool {
         let wide = scan_path(path, false)
         if wide.is_empty() { return false }
@@ -193,6 +200,7 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Wo
         FileApi.disposition(h, 21, mut flags, 4) != 0
     }
     fn date_ticks(value: str) -> u64 { local_ticks(value) }
+    fn details(path: str) -> Option<FileDetails> { file_details(path) }
     fn set_time(path: str, ticks: u64) -> bool { write_time(path, ticks) }
     fn file_transfer(source: str, dest: str, link: bool, exclusive: bool) -> bool {
         let src = scan_path(source, false)

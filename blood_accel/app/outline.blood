@@ -1,0 +1,170 @@
+namespace fastsh_blood
+
+priv struct OutlineFile {
+    path: str
+    label: str
+    ext: str
+    explicit: bool
+}
+
+priv struct OutlineSet {
+    files: Vec<OutlineFile> = []
+    skipped: u64 = 0
+    code: bool = false
+}
+
+priv fn outline_add(mut set: OutlineSet, path: str, cwd: str, explicit: bool) {
+    let label = canonical_path(path)
+    if label.starts_with("$cwd/") { label = label[cwd.len()+1..label.len()].clone() }
+    let ext = source_ext(label)
+    if !explicit && known_source(ext) && !markdown_source(ext) { set.code = true }
+    set.files.push(OutlineFile { path: path.clone(), label: move label, ext: move ext, explicit: explicit })
+}
+
+priv fn outline_dir(cwd: str, dir: str, rel: str, depth: u64, root: str, mut ig: walk.Ignore, mut set: OutlineSet)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth >= 128 { return }
+    let mark = ig.mark()
+    defer ig.rewind(mark)
+    search_ignores(dir, rel, false, mut ig)
+    for e in std.sys.Fs.list(dir)? {
+        if e.hidden || e.name.starts_with(".") || (e.kind != .File && e.kind != .Dir) {
+            set.skipped += 1
+            continue
+        }
+        let sub = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        let kind = if e.kind == .Dir { walk.EntryKind.Dir } else { walk.EntryKind.File }
+        if ig.ignored_bytes(sub, kind) { set.skipped += 1; continue }
+        let path = full_path(dir, e.name)
+        if !root.is_empty() && !file_allowed(root, cwd, path) { set.skipped += 1; continue }
+        if e.kind == .Dir { outline_dir(cwd, path, sub, depth+1, root, mut ig, mut set)? }
+        else { outline_add(mut set, path, cwd, false) }
+    }
+}
+
+priv struct OutlineOutput {
+    job: JobResult = JobResult {}
+    emitted: u64 = 0
+    truncated: bool = false
+    walk_hit: bool = false
+    unknown: Vec<str> = []
+    warned: Vec<str> = []
+}
+
+priv fn outline_scan(file: OutlineFile, matcher: Option<regex.Matcher>, limit: u64, mut out: OutlineOutput)
+    needs { std.sys.Fs, Workspace } {
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.stat(file.path)
+    let .Some(info) = meta else { return }
+    if info.kind != .File || info.len > 2097152 { return }
+    let .Some(text) = Workspace.read(file.path) else { return }
+    if text.len() > 2097152 || text[0..text.floor_char_boundary(std.num.min(text.len(), 8192))].contains("\u{0}") { return }
+    let offset: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let fence: str = ""
+    let row: u64 = 0
+    let hit = false
+    while offset < text.len() {
+        row += 1
+        let end = text.find_from("\n", offset) ?? text.len()
+        let line = text[offset..end].trim_end()
+        offset = end+1
+        if line.is_empty() { continue }
+        let .Some(d) = source_decl(file.ext, line, mut fence) else { continue }
+        if !d.visible { continue }
+        hit = true
+        if !file.explicit { out.walk_hit = true }
+        if out.truncated { break }
+        let cut = line.len()
+        while cut > 0 && line.byte(cut-1) == 123 { cut -= 1 }
+        let sig = line[0..cut].trim_end()
+        if matcher is .Some(re) && re.find_bytes_at(sig, 0).is_none() { continue }
+        if limit != 0 && out.emitted >= limit { out.truncated = true; break }
+        out.job.stdout.push("${file.label}:$row: $sig\n")
+        out.emitted += 1
+    }
+    if hit || known_source(file.ext) { return }
+    let label = if file.ext.is_empty() { "'${file.label}'" } else { ".${file.ext}" }
+    if file.explicit && !out.warned.contains(label) {
+        out.job.stderr.push("outline: no outline rules for $label\n")
+        out.warned.push(move label)
+    } else if !file.explicit && !file.ext.is_empty() && !out.walk_hit && !out.unknown.contains(label) {
+        out.unknown.push(move label)
+    }
+}
+
+priv fn outline_command(args: Vec<str>, cwd: str) -> JobResult needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
+    let limit: u64 = 200
+    let matcher: Option<regex.Matcher> = .None
+    let targets: Vec<str> = []
+    let flags = true
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !flags || !arg.starts_with("-") { targets.push(arg.clone()); continue }
+        if arg == "--" { flags = false; continue }
+        if arg == "--help" || arg == "-h" {
+            return ok_text("usage: outline [OPTIONS] [PATH...]\nPrint structural code outlines for source files or directories. With --match REGEX, only matching declaration lines count toward --max-lines.\noptions:\n  -n, --max-lines <n>\n  --match <value>\n  -h, --help\n")
+        }
+        let value: str = ""
+        if arg == "--match" || arg == "-n" || arg == "--max-lines" {
+            if i == args.len() { return error_text(1, "outline: missing argument for $arg") }
+            value = args[i].clone()
+            i += 1
+        } else if arg.starts_with("--match=") { value = arg[8..arg.len()].clone() }
+        else if arg.starts_with("--max-lines=") { value = arg[12..arg.len()].clone() }
+        else if arg.starts_with("-n") { value = arg[2..arg.len()].clone() }
+        else { return error_text(1, "outline: unknown option $arg") }
+        if arg == "--match" || arg.starts_with("--match=") {
+            matcher = try regex.Matcher.compile(value, regex.CompileOptions { budget: .Runtime })
+            if matcher.is_none() { return error_text(1, "outline: invalid --match regex: $value") }
+        } else {
+            let n: Option<u64> = try std.num.parse_u64(value)
+            let .Some(count) = n else { return error_text(1, "outline: invalid --max-lines: $value") }
+            limit = count
+        }
+    }
+    if targets.is_empty() { targets.push(".") }
+    let root = Workspace.root()
+    let base = canonical_path(cwd)
+    let set = OutlineSet {}
+    for target in targets {
+        if target == "/dev/null" || std.text.ascii_upper_str(target) == "NUL" { continue }
+        if !root.is_empty() && !file_allowed(root, cwd, target) { return error_text(1, "outline: denied by root fence") }
+        let path = read_path(cwd, target)
+        let meta: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        let .Some(info) = meta else { return error_text(1, "outline: $target: not found") }
+        let resolved = std.sys.Fs.resolve(path)?
+        if info.kind == .File { outline_add(mut set, resolved, base, true) }
+        else if info.kind == .Dir {
+            let ig = walk.Ignore.empty()
+            if root.is_empty() { load_exclude(full_path(cwd, ".git"), mut ig) }
+            let rel = canonical_path(resolved)
+            if rel == base { rel = "" }
+            else if rel.starts_with("$base/") {
+                rel = rel[base.len()+1..rel.len()].clone()
+                load_gitignore(cwd, "", mut ig)
+            } else { rel = "" }
+            outline_dir(base, resolved, rel, 0, root, mut ig, mut set)?
+        } else { return error_text(1, "outline: $target: not found") }
+    }
+    set.files.sort_by { a, b => a.path.cmp(b.path) }
+    let out = OutlineOutput {}
+    for file in set.files {
+        if !file.explicit && set.code && markdown_source(file.ext) { continue }
+        if out.truncated && ((!file.explicit && out.walk_hit) || (file.explicit && known_source(file.ext))) { continue }
+        outline_scan(file, matcher, limit, mut out)
+    }
+    if out.truncated { out.job.stdout.push("... [truncated at $limit outline lines — pass --max-lines 0 for all]\n") }
+    if !out.walk_hit && !out.unknown.is_empty() {
+        out.unknown.sort()
+        let labels: Vec<str> = []
+        for label in out.unknown {
+            if out.warned.contains(label) { continue }
+            if labels.len() == 8 { labels.push("..."); break }
+            labels.push(label.clone())
+        }
+        if !labels.is_empty() { out.job.stderr.push("outline: no outline rules for ${std.text.join(labels, ", ")}\n") }
+    }
+    if set.skipped > 0 { out.job.hint = .Some("${set.skipped} hidden/ignored skipped") }
+    move out.job
+}

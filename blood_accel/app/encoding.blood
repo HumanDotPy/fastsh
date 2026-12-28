@@ -1,0 +1,138 @@
+namespace fastsh_blood
+
+priv fn code_page(label: str) -> u32 {
+    let key = std.text.ascii_lower_str(label.trim()).replace("-", "").replace("_", "")
+    match key {
+        "utf8" | "cp65001" => 65001, "utf16" | "utf16le" => 1200, "utf16be" => 1201,
+        "cp932" | "ms932" | "windows31j" | "sjis" | "shiftjis" => 932,
+        "cp936" | "ms936" | "gbk" | "gb2312" => 936,
+        "cp949" | "ms949" | "euckr" => 949,
+        "cp950" | "ms950" | "big5" => 950,
+        "eucjp" => 51932, "gb18030" => 54936,
+        "latin1" | "iso88591" | "ascii" | "usascii" => 1252,
+        _ => {
+            let start: u64 = if key.starts_with("cp") { 2 } else if key.starts_with("windows") { 7 } else { return 0 }
+            let n = std.num.parse_u64(key[start..key.len()]) ?? 0
+            if n >= 1250 && n <= 1258 { n.to_u32() } else { 0 }
+        },
+    }
+}
+
+priv fn bom_page(data: [u8]) -> u32 {
+    if data.len >= 2 {
+        if data[0] == 255 && data[1] == 254 { return 1200 }
+        if data[0] == 254 && data[1] == 255 { return 1201 }
+        if data.len >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { return 65001 }
+    }
+    0
+}
+
+priv fn decode_page(cp: u32, data: [u8]) -> Option<str> needs { FileApi } {
+    if data.len == 0 { return .Some("") }
+    if data.len > 2147483647 || cp == 0 { return .None }
+    if cp == 65001 {
+        let buf = std.bytes.Bytes.with_capacity(data.len)
+        buf.push_bytes(data)
+        return try buf.to_str()
+    }
+    let wide: Vec<u16> = []
+    if cp == 1200 || cp == 1201 {
+        if data.len%2 != 0 { return .None }
+        let i: u64 = 0
+        while i < data.len {
+            let a = data[i].to_u16()
+            let b = data[i+1].to_u16()
+            wide.push(if cp == 1200 { a | (b << 8) } else { (a << 8) | b })
+            i += 2
+        }
+        return try std.sys.utf16_slice_to_utf8(wide.view_of())
+    }
+    let probe = [0u16; 1]
+    let size = FileApi.decode(cp, 8, data, data.len.to_i32(), mut probe[0..1], 0)
+    if size <= 0 { return .None }
+    for i in 0..size.to_u64() { wide.push(0) }
+    let n = FileApi.decode(cp, 8, data, data.len.to_i32(), mut wide[0..size.to_u64()], size)
+    if n != size { return .None }
+    try std.sys.utf16_slice_to_utf8(wide.view_of())
+}
+
+// Windows may silently choose a best-fit character. Reject such an encoding
+// before exposing bytes to the atomic writer.
+priv fn encode_page(cp: u32, data: str) -> Option<std.bytes.Bytes> needs { FileApi } {
+    let out = std.bytes.Bytes.new()
+    if data.is_empty() { return .Some(move out) }
+    if cp == 65001 { out.push_str(data); return .Some(move out) }
+    if cp == 0 || data.len() > 2147483647 { return .None }
+    let wide = std.sys.utf8_to_utf16_nul(data)
+    if wide.is_empty() { return .None }
+    let n = wide.len()-1
+    if cp == 1200 || cp == 1201 {
+        for i in 0..n {
+            let lo = (wide[i] & 255).to_u8()
+            let hi = (wide[i] >> 8).to_u8()
+            if cp == 1200 { out.push_byte(lo); out.push_byte(hi) }
+            else { out.push_byte(hi); out.push_byte(lo) }
+        }
+        return .Some(move out)
+    }
+    let probe = [0u8; 1]
+    let size = FileApi.encode(cp, 0, wide.view_of(), n.to_i32(), mut probe[0..1], 0, 0, 0)
+    if size <= 0 { return .None }
+    let bytes = Vec.zeroed_u8(size.to_u64())
+    let written = FileApi.encode(cp, 0, wide.view_of(), n.to_i32(), mut bytes[0..size.to_u64()], size, 0, 0)
+    if written != size { return .None }
+    let .Some(check) = decode_page(cp, bytes.view_of()) else { return .None }
+    if check != data { return .None }
+    out.push_bytes(bytes.view_of())
+    .Some(move out)
+}
+
+priv struct EditDocument {
+    text: str
+    cp: u32
+    bom: bool
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn edit_decode(raw: [u8]) -> Option<EditDocument> needs { Workspace } {
+    let bom = bom_page(raw)
+    let skip: u64 = if bom == 65001 { 3 } else if bom == 0 { 0 } else { 2 }
+    let body = raw[skip..raw.len]
+    let cp: u32 = if bom == 0 { 65001 } else { bom }
+    let decoded = Workspace.decode(cp, body)
+    if decoded.is_none() && bom == 0 {
+        cp = Workspace.ansi_page()
+        if cp == 65001 { return .None }
+        decoded = Workspace.decode(cp, body)
+    }
+    let .Some(text) = decoded else { return .None }
+    if text.contains("\u{0}") { return .None }
+    if cp != 65001 {
+        let .Some(check) = Workspace.encode(cp, text) else { return .None }
+        if !same_bytes(body, check.view_of()) { return .None }
+    }
+    .Some(EditDocument { text: move text, cp: cp, bom: bom != 0 })
+}
+
+priv fn edit_write(path: str, before: std.sys.Stat, raw: [u8], doc: EditDocument, text: str) -> bool
+    needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
+    if before.kind != .File { return false }
+    let .Some(body) = Workspace.encode(doc.cp, text) else { return false }
+    let now = std.sys.Fs.read(path)?
+    if std.sys.Fs.lstat(path)? != before || !same_bytes(raw, now.view_of()) { return false }
+    if doc.text == text { return true }
+    if doc.bom {
+        let output = std.bytes.Bytes.with_capacity(body.len()+3)
+        let size: u64 = if doc.cp == 65001 { 3 } else { 2 }
+        output.push_bytes(raw[0..size])
+        output.push_bytes(body.view_of())
+        std.sys.Fs.write_atomic(path, output.view_of())?
+    } else { std.sys.Fs.write_atomic(path, body.view_of())? }
+    Workspace.reset()
+    true
+}

@@ -1,0 +1,198 @@
+namespace fastsh_blood
+
+priv struct AwkValue {
+    text: str = ""
+    numeric: bool = true
+    number: f64 = 0.0
+}
+
+priv struct AwkState {
+    cwd: str = ""
+    root: str = ""
+    stdin: str = ""
+    inputs: Vec<str> = []
+    operand: u64 = 0
+    opened: bool = false
+    main_input: AwkReader = AwkReader {}
+    readers: Map<str, AwkReader> = Map.new()
+    writers: Map<str, AwkWriter> = Map.new()
+    errors: str = ""
+    buffered: u64 = 0
+    vars: Map<str, AwkValue> = Map.new()
+    sizes: Map<str, u64> = Map.new()
+    patterns: Map<str, u64> = Map.new()
+    regexes: Vec<regex.Matcher> = []
+    record: str = ""
+    fields: Vec<str> = []
+    separator: str = " "
+    ready: bool = false
+    ranges: Vec<u8> = []
+    flow: str = ""
+    status: u8 = 0
+    output: str = ""
+    fuel: u64 = 50000000
+}
+
+priv fn awk_string(s: str) -> AwkValue { AwkValue { numeric: false, text: s.clone() } }
+
+priv fn awk_input(s: str) -> AwkValue {
+    let n: Option<f64> = try std.num.parse_f64(s.trim())
+    if n is .Some(x) { return AwkValue { text: s.clone(), number: x } }
+    awk_string(s)
+}
+
+priv fn awk_number(n: f64) -> AwkValue {
+    if n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n {
+        return AwkValue { text: "${n.to_i64()}", number: n }
+    }
+    AwkValue { text: awk_general(n,6), number: n }
+}
+
+priv fn awk_bool(b: bool) -> AwkValue {
+    if b { AwkValue { text: "1", number: 1.0 } } else { AwkValue { text: "0" } }
+}
+
+priv fn awk_truth(v: AwkValue) -> bool { if v.numeric { v.number != 0.0 } else { !v.text.is_empty() } }
+
+priv fn awk_num(v: AwkValue) -> f64 {
+    if v.numeric { return v.number }
+    let s = v.text.trim()
+    let i: u64 = 0
+    if s.starts_with("-") || s.starts_with("+") { i += 1 }
+    while i < s.len() && decimal(s.byte(i)) { i += 1 }
+    if i < s.len() && s.byte(i) == 46 {
+        i += 1
+        while i < s.len() && decimal(s.byte(i)) { i += 1 }
+    }
+    if i < s.len() && (s.byte(i) == 101 || s.byte(i) == 69) {
+        let j = i+1
+        if j < s.len() && (s.byte(j) == 43 || s.byte(j) == 45) { j += 1 }
+        if j < s.len() && decimal(s.byte(j)) {
+            while j < s.len() && decimal(s.byte(j)) { j += 1 }
+            i = j
+        }
+    }
+    std.num.parse_f64(s[0..i]) ?? 0.0
+}
+
+priv fn awk_var(st: AwkState, key: str) -> AwkValue { st.vars.lookup(key) ?? AwkValue {} }
+
+priv fn awk_re(mut st: AwkState, pattern: str) -> u64 fails { AwkError } {
+    if st.patterns.lookup(pattern) is .Some(id) { return id }
+    if st.regexes.len() >= 1024 { fail AwkError {} }
+    let re: Option<regex.Matcher> = try regex.Matcher.compile("(?s)$pattern", regex.CompileOptions { budget: .Runtime })
+    let .Some(compiled) = re else { fail AwkError {} }
+    let id = st.regexes.len()
+    st.regexes.push(move compiled)
+    st.patterns.insert(pattern.clone(), id)
+    id
+}
+
+priv fn awk_split(mut st: AwkState, s: str, fs: str) -> Vec<str> fails { AwkError } {
+    let fields: Vec<str> = []
+    if s.is_empty() { return [] }
+    if fs == " " {
+        for part in std.text.split_whitespace(s) { fields.push(part.clone()) }
+    } else if fs == "" {
+        let start: u64 = 0
+        for i in 1..=s.len() {
+            if s.is_char_boundary(i) { fields.push(s[start..i].clone()); start = i }
+        }
+    } else if fs.len() == 1 {
+        for part in s.split(fs) { fields.push(part.clone()) }
+    } else {
+        let id = awk_re(mut st, fs)?
+        let pos: u64 = 0
+        let start: u64 = 0
+        while pos < s.len() {
+            let .Some(hit) = st.regexes[id].find_bytes_at(s, pos) else { break }
+            if hit.lo == hit.hi {
+                pos = hit.hi+1
+                while pos < s.len() && !s.is_char_boundary(pos) { pos += 1 }
+                continue
+            }
+            fields.push(s[start..hit.lo].clone())
+            pos = hit.hi
+            start = pos
+        }
+        fields.push(s[start..s.len()].clone())
+    }
+    move fields
+}
+
+priv fn awk_record(mut st: AwkState, s: str) {
+    st.record = s.clone()
+    st.separator = awk_var(st, "FS").text
+    st.ready = false
+}
+
+priv fn awk_fields(mut st: AwkState) fails { AwkError } {
+    if st.ready { return }
+    let record = st.record.clone()
+    let fs = st.separator.clone()
+    let fields = awk_split(mut st, record, fs)?
+    st.fields = move fields
+    st.ready = true
+}
+
+priv fn awk_read(mut st: AwkState, key: str) -> AwkValue fails { AwkError } {
+    if key == "#0" { return awk_input(st.record) }
+    if key == "NF" || key.starts_with("#") {
+        awk_fields(mut st)?
+        if key == "NF" { return awk_number(st.fields.len().to_f64()) }
+        let n = std.num.parse_u64(key[1..key.len()]) ?? 0
+        if n == 0 || n > st.fields.len() { return AwkValue {} }
+        return awk_input(st.fields[n-1])
+    }
+    if key.contains("[") && !st.vars.contains(key) { awk_write(mut st, key, AwkValue {})? }
+    awk_var(st, key)
+}
+
+priv fn awk_write(mut st: AwkState, key: str, value: AwkValue) fails { AwkError } {
+    if key == "#0" { awk_record(mut st, value.text); return }
+    if key == "NF" || key.starts_with("#") {
+        awk_fields(mut st)?
+        let n: u64 = 0
+        if key == "NF" {
+            let count = awk_num(value)
+            if count < 0.0 || count > 1000000.0 { fail AwkError {} }
+            n = count.to_u64()
+            if n < st.fields.len() { st.fields.truncate(n) }
+        } else {
+            n = std.num.parse_u64(key[1..key.len()]) ?? 0
+            if n == 0 || n > 1000000 { fail AwkError {} }
+        }
+        if n > st.fields.len() {
+            st.fields.reserve(n-st.fields.len())
+            while st.fields.len() < n { st.fields.push("") }
+        }
+        if key != "NF" { st.fields[n-1] = value.text.clone() }
+        let sep = awk_var(st, "OFS").text
+        if sep.len()*st.fields.len() > 67108864 { fail AwkError {} }
+        st.record = std.text.join(st.fields, sep)
+        return
+    }
+    let bracket: Option<u64> = try key.find("[")
+    if !st.vars.contains(key) && bracket is .Some(at) {
+        let arr = key[0..at]
+        let size = st.sizes.lookup(arr) ?? 0
+        st.sizes.insert(arr.clone(), size+1)
+    }
+    if st.vars.len() > 1000000 { fail AwkError {} }
+    st.vars.insert(key.clone(), value.clone())
+}
+
+priv fn awk_keys(st: AwkState, name: str) -> Vec<str> {
+    let prefix = "$name["
+    let keys: Vec<str> = []
+    for key in st.vars.keys_view() {
+        if key.starts_with(prefix) { keys.push(key[prefix.len()..key.len()].clone()) }
+    }
+    move keys
+}
+
+priv fn awk_clear(mut st: AwkState, name: str) {
+    let keys = awk_keys(st, name)
+    for key in keys { st.vars.remove("$name[$key") }
+    st.sizes.insert(name.clone(), 0)
+}

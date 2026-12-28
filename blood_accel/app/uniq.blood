@@ -1,0 +1,88 @@
+namespace fastsh_blood
+
+priv fn uniq_writes(a: Vec<str>) -> bool {
+    if a.is_empty() || a[0] != "uniq" { return false }
+    let .Some(opts) = record_options(a) else { return false }
+    opts.files.len() == 2 && opts.files[1] != "-" && !record_null(opts.files[1])
+}
+
+priv fn uniq_group(opts: RecordOptions, line: str, eol: str, count: u64, mut out: str) {
+    if count == 0 || (opts.repeated && count == 1) || (opts.unique && count > 1) { return }
+    if opts.count {
+        std.text.push_u64_pad_start(mut out, count, 7, std.text.Char(32))
+        out.push(" ")
+    }
+    out.push(line)
+    out.push(eol)
+}
+
+// Only the current group's offsets and comparison key survive the next row.
+priv fn uniq_text(data: str, opts: RecordOptions) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    let stop: u64 = 0
+    let after: u64 = 0
+    let count: u64 = 0
+    let key: str = ""
+    let i: u64 = 0
+    while i < data.len() {
+        let lf = data.find_from("\n", i) ?? data.len()
+        let end = if lf < data.len() && lf > i && data.byte(lf-1) == 13 { lf-1 } else { lf }
+        let next = if lf < data.len() { lf+1 } else { lf }
+        let same = false
+        if opts.ignore_case {
+            let folded = std.text.ascii_lower_str(data[i..end].clone())
+            same = count > 0 && folded == key
+            if !same { key = move folded }
+        } else { same = count > 0 && data[i..end] == data[start..stop] }
+        if !same {
+            uniq_group(opts, data[start..stop], data[stop..after], count, mut out)
+            start = i
+            stop = end
+            after = next
+            count = 0
+        }
+        count += 1
+        i = next
+    }
+    uniq_group(opts, data[start..stop], data[stop..after], count, mut out)
+    move out
+}
+
+priv fn uniq_command(opts: RecordOptions, cwd: str, stdin: str) -> JobResult
+    needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
+    if opts.files.len() > 2 { return error_text(2, "uniq: extra operand '${opts.files[2]}'") }
+    let src = opts.files[0]
+    let dest = if opts.files.len() == 2 { opts.files[1].clone() } else { "-" }
+    let path = full_path(cwd, dest)
+    let input = read_path(cwd, src)
+    let writing = dest != "-" && !record_null(dest)
+    let same = false
+    if writing {
+        if dest.is_empty() || dest.ends_with("/") || dest.ends_with("\\") { return error_text(2, "uniq: invalid target") }
+        let prior: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        if prior is .Some(meta) {
+            if meta.kind != .File { return error_text(2, "uniq: unsafe target: $dest") }
+            if src != "-" && !record_null(src) {
+                same = std.text.ascii_lower_str(std.sys.Fs.resolve(input)?) == std.text.ascii_lower_str(std.sys.Fs.resolve(path)?)
+            }
+        }
+    }
+    if same {
+        let before = std.sys.Fs.lstat(path)?
+        let bytes = std.sys.Fs.read(path)?
+        let .Some(doc) = edit_decode(bytes.view_of()) else { return error_text(2, "uniq: refusing lossy edit: $src") }
+        let out = uniq_text(doc.text, opts)
+        if !edit_write(path, before, bytes.view_of(), doc, out)? { return error_text(2, "uniq: cannot safely rewrite $dest") }
+        return JobResult {}
+    }
+    let out: str = ""
+    if src == "-" { out = uniq_text(stdin, opts) }
+    else if !record_null(src) {
+        let .Some(data) = Workspace.read(input) else { return error_text(1, "uniq: $src: cannot read file") }
+        out = uniq_text(data, opts)
+    }
+    if dest == "-" { return ok_text(move out) }
+    if writing { std.sys.Fs.write_atomic(path, out)?; Workspace.reset() }
+    JobResult {}
+}

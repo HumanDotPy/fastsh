@@ -1,0 +1,168 @@
+namespace fastsh_blood
+
+priv struct SearchWalk {
+    cwd: str
+    root: str
+    hidden: bool
+    unrestricted: bool
+    depth: u64
+    globs: Vec<walk.Glob> = []
+    files: Vec<str> = []
+    dirs: Vec<str> = []
+    directories: bool = false
+    regular: bool = true
+    finder: bool = false
+}
+
+priv fn search_ignores(dir: str, rel: str, finder: bool, mut ig: walk.Ignore) needs { std.sys.Fs } {
+    load_gitignore(dir, rel, mut ig)
+    for file in [".ignore", if finder { ".fdignore" } else { ".rgignore" }] {
+        let rules: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(full_path(dir, file), MAX_IGNORE_FILE_BYTES)
+        if rules is .Some(data) {
+            let tier = if file == ".ignore" { walk.Tier.Ignore } else if finder { walk.Tier.FdIgnore } else { walk.Tier.Rgignore }
+            ig.add_bytes_tiered(rel, walk.BaseKind.UnderRoot, data.view_of(), tier)
+        }
+    }
+}
+
+priv fn search_walk(mut scan: SearchWalk, rel: str, depth: u64, mut ig: walk.Ignore)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth >= scan.depth || depth >= 128 { return }
+    let dir = if rel.is_empty() { scan.cwd.clone() } else { full_path(scan.cwd, rel) }
+    let mark = ig.mark()
+    defer ig.rewind(mark)
+    if !scan.unrestricted { search_ignores(dir, rel, scan.finder, mut ig) }
+    for e in std.sys.Fs.list(dir)? {
+        if e.kind != .Dir && e.kind != .File { continue }
+        if !scan.hidden && (e.hidden || e.name.starts_with(".")) { continue }
+        let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        let kind = if e.kind == .Dir { walk.EntryKind.Dir } else { walk.EntryKind.File }
+        if !scan.unrestricted && ig.ignored_bytes(path, kind) { continue }
+        if !scan.root.is_empty() && !file_allowed(scan.root, scan.cwd, path) { continue }
+        if e.kind == .Dir {
+            if walk.excluded(scan.globs, path, kind) { continue }
+            if scan.directories && walk.allowed(scan.globs, path, kind) { scan.dirs.push(path.clone()) }
+            search_walk(mut scan, path, depth+1, mut ig)?
+        } else if scan.regular && walk.allowed(scan.globs, path, kind) { scan.files.push(move path) }
+    }
+}
+
+priv fn search_root(mut scan: SearchWalk, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ig = walk.Ignore.empty()
+    let rel = if target == "." { "" } else { target.replace("\\", "/") }
+    while rel.len() > 1 && rel.ends_with("/") && !rel.ends_with(":/") { rel = rel[0..rel.len()-1].clone() }
+    if !scan.unrestricted {
+        if scan.root.is_empty() { load_exclude(full_path(scan.cwd, ".git"), mut ig) }
+        if !rel.is_empty() { search_ignores(scan.cwd, "", scan.finder, mut ig) }
+    }
+    search_walk(mut scan, rel, 0, mut ig)?
+}
+
+priv fn fd_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.Fs, Workspace, std.sys.Clock } fails { std.sys.IoError } {
+    let scan = SearchWalk { cwd: cwd.clone(), root: Workspace.root(), hidden: false, unrestricted: false,
+        depth: std.u64.MAX, directories: true, finder: true }
+    let limit = std.u64.MAX
+    let cutoff: Option<i64> = .None
+    let full = false
+    let absolute = false
+    let fixed = false
+    let glob = false
+    let casing: u8 = 2
+    let flags = true
+    let kind_set = false
+    let terms: Vec<str> = []
+    let i: u64 = 1
+    while i < a.len() {
+        let flag = a[i]
+        i += 1
+        if !flags || !flag.starts_with("-") || flag == "-" { terms.push(flag.clone()); continue }
+        if flag == "--" { flags = false; continue }
+        let eq = flag.find("=") ?? flag.len()
+        if flag[0..eq] == "--changed-within" || flag[0..eq] == "--change-newer-than" {
+            let value = if eq < flag.len() { flag[eq+1..flag.len()].clone() }
+                else { i += 1; arg_at(a,i-1) }
+            cutoff = changed_since(value)
+            if cutoff.is_none() { return .Some(error_text(1,"fd: invalid time specification")) }
+            continue
+        }
+        let keys = match flag[0..eq] {
+            "--hidden" => "H", "--no-ignore" | "--no-ignore-vcs" => "I", "--unrestricted" => "u",
+            "--absolute-path" => "a", "--full-path" => "p", "--fixed-strings" => "F", "--glob" => "g",
+            "--case-sensitive" => "s", "--ignore-case" => "i", "--type" => "t", "--extension" => "e",
+            "--exclude" => "E", "--max-depth" => "d", "--max-results" => "M",
+            _ if flag.starts_with("--") => { return .None },
+            _ => flag[1..flag.len()].clone(),
+        }
+        let j: u64 = 0
+        while j < keys.len() {
+            let k = keys.byte(j)
+            j += 1
+            match k {
+                'H' => scan.hidden = true, 'I' => scan.unrestricted = true,
+                'u' => { scan.hidden = true; scan.unrestricted = true },
+                'a' => absolute = true, 'p' => full = true, 'F' => fixed = true, 'g' => glob = true,
+                's' => casing = 0, 'i' => casing = 1, '1' => limit = 1,
+                'd' | 'M' | 't' | 'e' | 'E' => {
+                    let value: str = ""
+                    if eq < flag.len() { value = flag[eq+1..flag.len()].clone() }
+                    else if j < keys.len() { value = keys[j..keys.len()].clone() }
+                    else {
+                        if i == a.len() { return .None }
+                        value = a[i].clone()
+                        i += 1
+                    }
+                    if k == 116 {
+                        if !kind_set { scan.regular = false; scan.directories = false; kind_set = true }
+                        match value {
+                            "f" | "file" => scan.regular = true, "d" | "directory" => scan.directories = true,
+                            _ => { return .None },
+                        }
+                    } else if k == 101 { scan.globs.push(walk.Glob.parse_case_insensitive("*.$value")) }
+                    else if k == 69 { scan.globs.push(walk.Glob.parse("!$value")) }
+                    else {
+                        let amount: Option<u64> = try std.num.parse_u64(value)
+                        let .Some(n) = amount else { return .None }
+                        if k == 100 { scan.depth = n } else { limit = n }
+                    }
+                    break
+                },
+                _ => { return .None },
+            }
+        }
+    }
+    let pattern = arg_at(terms, 0)
+    let insensitive = search_fold(pattern, casing)
+    let matcher: Option<regex.Matcher> = .None
+    if glob {
+        if insensitive { scan.globs.push(walk.Glob.parse_case_insensitive(pattern)) }
+        else { scan.globs.push(walk.Glob.parse(pattern)) }
+    } else if !pattern.is_empty() {
+        let raw = if fixed { quoted_regex(pattern) } else { pattern.clone() }
+        let expr = if insensitive { "(?i)$raw" } else { raw.clone() }
+        matcher = try regex.Matcher.compile(expr, regex.CompileOptions { budget: .Runtime })
+        if matcher.is_none() { return .Some(error_text(2, "fd: invalid search pattern")) }
+    }
+    if terms.len() < 2 { search_root(mut scan, ".")? }
+    for j in 1..terms.len() {
+        if !scan.root.is_empty() && !file_allowed(scan.root, cwd, terms[j]) { return .Some(error_text(1, "fd: denied by root fence")) }
+        search_root(mut scan, terms[j])?
+    }
+    for dir in scan.dirs { scan.files.push(dir.clone()) }
+    scan.files.sort()
+    let out: str = ""
+    let n: u64 = 0
+    for path in scan.files {
+        if n >= limit { break }
+        let target = if full { path.clone() } else { std.path.file_name(path) ?? "" }
+        if matcher is .Some(re) && !re.is_match_bytes_at(target, 0) { continue }
+        if cutoff is .Some(since) {
+            let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(full_path(cwd,path))
+            let .Some(st) = info else { continue }
+            if st.modified.ns < since { continue }
+        }
+        if absolute { out.push(canonical_path(full_path(cwd, path))) } else { out.push(path) }
+        out.push("\n")
+        n += 1
+    }
+    .Some(ok_text(move out))
+}

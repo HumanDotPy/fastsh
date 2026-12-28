@@ -28,6 +28,7 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
     if name == "run" {
         let req = Request { cmd: args.field("cmd")?.as_str()?, cwd: dir, timeout: timeout }
         let row = run_one(std.sys.Env.snapshot(), req)
+        clean_job(mut row.result,args.bool_or("compact",false)?,exact_read(req.cmd))
         let raw = render_job(row)
         if lift && raw.len() > cap && exact_read(req.cmd) { cap *= 2 }
         let text = bounded_output(raw, cap, [], [])
@@ -44,6 +45,10 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
         if plan.error != "" { return rpc_text(id, plan.error, true, cap) }
         let rows = run_graph(plan, args.u64_or("max_concurrency", 32)?, args.bool_or("fail_fast", false)?)
         let elapsed = (std.sys.Clock.now()-start) / 1000000
+        let compact = args.bool_or("compact",false)?
+        for i in 0..rows.len() {
+            clean_job(mut rows[i].result,compact,exact_read(plan.items[i].cmd))
+        }
         let raw = render_batch(plan.items, rows, elapsed, false)
         if lift && raw.len() > cap && !plan.items.is_empty() {
             let all = for item in plan.items { if !exact_read(item.cmd) { break false } } else { true }

@@ -1,10 +1,11 @@
 #Requires -Version 7.2
 # Build directly from the Blood compiler's LLVM output. No Cargo, Rust host
 # executable or accelerator DLL participates in the link.
+param([string]$OutputDirectory = 'target/blood')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $package = Join-Path $root 'blood_accel'
-$out = Join-Path $root 'target/blood'
+$out = Join-Path $root $OutputDirectory
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 $ir = Join-Path $out ("ir-" + [guid]::NewGuid().ToString('N'))
 $spec = Get-Content -Raw -LiteralPath (Join-Path $package 'package.blood')

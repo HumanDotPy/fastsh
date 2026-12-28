@@ -42,14 +42,9 @@ priv fn stage_allowed(stage: Stage, cwd: str, root: str) -> bool needs { std.sys
         "echo" | "printf" | "seq" | "true" | "false" | ":" | "exit" | "pwd" | "sleep" | "date"
         | "hostname" | "whoami" | "which" | "env" | "printenv" | "unset" | "tr" | "xargs" | "time" => { return true },
         "chmod" | "ln" | "git" | "fetch" | "websearch" | "mktemp" => { return false },
-        "slice" => {
-            for i in 1..a.len() {
-                let spec = a[i]
-                let colon = slice_colon(spec)
-                if colon > 0 && !file_allowed(root, cwd, spec[0..colon]) { return false }
-            }
-            return true
-        },
+        // These commands resolve and fence the parsed file operands, including
+        // names containing '#' or ':' and targets discovered during a walk.
+        "sort" | "find" | "stat" | "awk" | "uniq" | "nl" | "fold" | "iconv" | "slice" | "outline" | "cut" | "sed" | "jq" | "rg" | "grep" | "egrep" | "fgrep" | "fd" => { return true },
         _ => {},
     }
     if !builtin_name(a[0]) { return false }

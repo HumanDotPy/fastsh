@@ -44,8 +44,8 @@ priv fn path_program(env: std.sys.EnvMap, path: str, argv: Vec<str>, cwd: str) -
     error_text(127, "${argv[0]}: command not found")
 }
 
-priv fn list_command(env: std.sys.EnvMap, args: Vec<str>, cwd: str, input: str, ms: u64, functions: Map<str, str>)
-    -> Option<JobResult> needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn list_command(env: std.sys.EnvMap, args: Vec<str>, cwd: str, input: str, ms: u64, functions: Map<str, str>, has_input: bool)
+    -> Option<JobResult> needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let name = args[0]
     if functions.lookup(name) is .Some(body) {
         let result: Option<JobResult> = try run_pure(env, body, args, false, true)
@@ -65,7 +65,7 @@ priv fn list_command(env: std.sys.EnvMap, args: Vec<str>, cwd: str, input: str, 
     if name == "/bin/echo" || name == "/usr/bin/echo" || name == "/bin/printf" || name == "/usr/bin/printf" {
         let argv = args.clone()
         argv[0] = if name.ends_with("/echo") { "echo" } else { "printf" }
-        return local_command(env, argv, cwd, input, ms)?
+        return local_command(env, argv, cwd, input, ms, has_input)?
     }
     if name == "cmd" || (name.contains("/") && std.text.lower(name).ends_with(".exe")) {
         let argv = args.clone()
@@ -92,5 +92,5 @@ priv fn list_command(env: std.sys.EnvMap, args: Vec<str>, cwd: str, input: str, 
         return .Some(path_program(env, env.get("PATH") ?? "", args, cwd))
     }
     if name.contains("/") { return .Some(run_file(env, full_path(cwd, name), args)) }
-    local_command(env, args, cwd, input, ms)?
+    local_command(env, args, cwd, input, ms, has_input)?
 }
