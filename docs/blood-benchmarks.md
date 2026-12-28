@@ -2,6 +2,37 @@
 
 ## Standalone Blood executable
 
+### Blood 0.0.25 at `be89755`
+
+Both x64 builds used the same commands and files with `FASTSH_NO_CACHE=0` and `FASTSH_NO_METRICS=1`. The Windows harness randomized engine order, discarded two warm-ups per case and checked each result. Warm runs reused an MCP process for 60 trials. Fresh runs started a CLI process for each of 11 trials and shared the operating system file cache. The last 12 rows use 4 MiB inputs for `wc`. Values are median / p95 in milliseconds. With 11 trials, the fresh p95 is the single longest observation.
+
+| Task | Rust warm | Blood warm | Rust fresh | Blood fresh |
+| --- | ---: | ---: | ---: | ---: |
+| dispatch | 0.532 / 0.678 | 0.224 / 0.339 | 17.483 / 18.971 | 13.46 / 15.469 |
+| head | 1.08 / 1.308 | 0.337 / 0.44 | 18.174 / 18.976 | 13.634 / 14.868 |
+| tail | 1.104 / 1.354 | 0.358 / 0.479 | 18.475 / 23.762 | 13.813 / 16.341 |
+| select-string | 5.692 / 7.192 | 0.381 / 0.542 | 25.253 / 33.465 | 13.94 / 15.079 |
+| search | 5.885 / 6.939 | 0.396 / 0.547 | 24.455 / 26.22 | 13.67 / 14.969 |
+| tree | 3.057 / 3.761 | 0.301 / 0.425 | 35.102 / 40.838 | 27.347 / 30.341 |
+| hash | 0.937 / 1.147 | 0.543 / 0.672 | 18.076 / 93.772 | 13.875 / 14.666 |
+| git | 0.77 / 1.062 | 0.294 / 0.419 | 70.138 / 71.962 | 15.146 / 17.728 |
+| ascii-default | 5.624 / 6.475 | 1.685 / 2.112 | 23.352 / 26.801 | 15.062 / 17.66 |
+| ascii-m | 4.537 / 5.011 | 1.738 / 2.3 | 22.141 / 22.925 | 14.964 / 17.161 |
+| ascii-L | 6.466 / 7.179 | 2.552 / 3.004 | 23.629 / 25.662 | 15.216 / 17.068 |
+| ascii-lwmcL | 12.167 / 12.723 | 2.826 / 3.149 | 29.844 / 30.8 | 16.195 / 17.447 |
+| mixed-default | 5.586 / 6.315 | 1.668 / 2.099 | 22.668 / 25.812 | 14.53 / 15.022 |
+| mixed-m | 5.324 / 6.079 | 1.835 / 2.144 | 22.89 / 23.944 | 14.947 / 18.425 |
+| mixed-L | 6.874 / 7.481 | 2.404 / 2.737 | 24.085 / 25.371 | 15.713 / 18.128 |
+| mixed-lwmcL | 13.93 / 14.856 | 2.862 / 3.495 | 31.766 / 32.268 | 15.945 / 17.149 |
+| binary-default | 5.469 / 5.98 | 1.642 / 1.931 | 23.181 / 23.64 | 14.835 / 16.915 |
+| binary-m | 23.221 / 24.569 | 2.495 / 2.893 | 40.913 / 44.052 | 15.893 / 18.099 |
+| binary-L | 6.647 / 7.289 | 1.774 / 2.06 | 24.352 / 25.176 | 14.566 / 15.877 |
+| binary-lwmcL | 31.879 / 34.049 | 2.866 / 3.433 | 49.669 / 51.989 | 16.134 / 17.007 |
+
+These measurements compare the Rust 3.2.0 reference and the standalone Blood executable. They cannot isolate a compiler version effect. The two search rows use the same Fastsh command. Directory watchers can reuse tree and Git results in warm sessions.
+
+### Earlier measurements
+
 The following Windows x64 measurements compare the standalone implementation at `9b281d1` with the Rust 3.2.0 reference. Each value is a median in milliseconds. The harness checked the output for every trial, with 60 samples per warm MCP workload and 11 per fresh CLI workload. A warm server can reuse cached results. Both file search rows use the same Fastsh command with different PowerShell comparisons.
 
 | Workload | Rust warm | Blood warm | Rust fresh | Blood fresh |
