@@ -133,7 +133,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                 }
                 if i == script.len() { return .None }
                 i += 1
-                if i < script.len() && script.byte(i) != 32 && script.byte(i) != ';' && script.byte(i) != '&' { return .None }
+                if i < script.len() && script.byte(i) != 32 && script.byte(i) != ';' && script.byte(i) != '&' && script.byte(i) != '|' && script.byte(i) != '>' && script.byte(i) != '<' { return .None }
             } else {
                 while i < script.len() {
                     let b = script.byte(i)
@@ -167,12 +167,15 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
             }
             need_do = false
         }
+        if !dest.is_empty() { data_output(mut words) }
+        for k in 0..chain.len() { data_output(mut chain[k]) }
         let filters: Vec<Vec<str>> = []
         if !chain.is_empty() {
             chain.push(move words)
             words = chain[0].clone()
             for k in 1..chain.len() {
                 match chain[k][0] {
+                    "true" | "false" | ":" | "echo" | "printf" | "seq" | "env" | "time" | "tee" | "compact" | "awk" | "jq" | "iconv" | "nl" => {},
                     "sed" | "cut" | "egrep" | "fgrep" | "fold" | "xargs" | "cat" | "wc" | "grep" | "rg" | "head" | "tail" | "tr" | "sort" | "uniq" => {},
                     _ => { return .None },
                 }
@@ -198,9 +201,10 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                 if loop_var.is_empty() || words.len() != 1 || !filters.is_empty() { return .None }
                 loop_var = ""
             },
+            "env" | "time" | "which" | "printenv" | "tee" | "du" | "basename" | "realpath" | "compact" | "awk" | "jq" | "iconv" | "nl" | "uniq" | "fold" | "xargs" => {},
             "echo" | "pwd" | "true" | "false" | ":" | "cd" | "mkdir" | "rm" | "cp" | "mv"
             | "sed" | "cut" | "tr" | "slice" | "outline" | "rg" | "fd"
-            | "return" | "." | "source" | "egrep" | "fgrep" | "type" | "expr" | "dirname" | "sort" | "nl" | "grep" | "head" | "tail" | "ls" | "printf" | "seq" | "diff" | "wc" | "mktemp" | "touch" | "ln" | "chmod" | "stat" | "find" | "test" | "[" | "cat" | "export" | "unset" | "set" | "shopt" | "exit" => {},
+            | "return" | "." | "source" | "egrep" | "fgrep" | "type" | "expr" | "dirname" | "sort" | "grep" | "head" | "tail" | "ls" | "printf" | "seq" | "diff" | "wc" | "mktemp" | "touch" | "ln" | "chmod" | "stat" | "find" | "test" | "[" | "cat" | "export" | "unset" | "set" | "shopt" | "exit" => {},
             "cmd" | "/bin/echo" | "/usr/bin/printf" | "/usr/bin/echo" | "/bin/printf" => {},
             _ if search_path && (words[0].starts_with("PATH=") || var_name(words[0])) => {},
             _ if known.contains(words[0]) || words[0].starts_with("./") || words[0].starts_with("../") || (words[0].starts_with("'") && words[0].contains("/")) => {},
@@ -243,6 +247,7 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                 if !word.starts_with("\"\u{24}") { return .None }
                 if word.contains("(") && (!word.starts_with("\"\u{24}(cat ") || !word.ends_with(")\"")) { return .None }
             }
+            if word.starts_with("\u{24}{PIPESTATUS[") { continue }
             if word == "\u{24}?" { continue }
             if word.contains("?") || (word.contains("*") && !word.starts_with("*.")) { return .None }
         }
@@ -260,7 +265,20 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
     .Some(move plan)
 }
 
-priv fn expanded_args(words: Vec<str>, env: std.sys.EnvMap, dir: str, nullglob: bool, status: u8)
+priv fn pipeline_value(key: str, codes: Vec<u8>) -> str {
+    if key == "@" || key == "*" {
+        let text: str = ""
+        for i in 0..codes.len() {
+            if i != 0 { text.push(" ") }
+            text.push("${codes[i]}")
+        }
+        return move text
+    }
+    let index = std.num.parse_u64(key) ?? codes.len()
+    if index >= codes.len() { "" } else { "${codes[index]}" }
+}
+
+priv fn expanded_args(words: Vec<str>, env: std.sys.EnvMap, dir: str, nullglob: bool, status: u8, codes: Vec<u8>)
     -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let args: Vec<str> = []
     for word in words {
@@ -277,7 +295,8 @@ priv fn expanded_args(words: Vec<str>, env: std.sys.EnvMap, dir: str, nullglob: 
             prefix.push(text[0..end])
             args.push(move prefix)
         } else if word.starts_with("\u{24}{PIPESTATUS[") {
-            args.push(env.get(word[2..n-1].clone()) ?? "")
+            let value = pipeline_value(word[13..n-2].clone(),codes)
+            for field in value.split_whitespace() { args.push(field.clone()) }
         } else if word == "\u{24}(ls)" {
             let names: Vec<str> = []
             for entry in std.sys.Fs.list(dir)? {
@@ -296,6 +315,14 @@ priv fn expanded_args(words: Vec<str>, env: std.sys.EnvMap, dir: str, nullglob: 
                 out.push(word[p..mark])
                 if mark == n-1 { break }
                 p = mark+1
+                if word[p..n-1].starts_with("{PIPESTATUS[") {
+                    let close = word.find_from("]}",p) ?? n
+                    if close+2 < n {
+                        out.push(pipeline_value(word[p+12..close].clone(),codes))
+                        p = close+2
+                        continue
+                    }
+                }
                 if word.byte(p) == 63 { out.push("$status"); p += 1; continue }
                 let start = p
                 while p < n-1 && (identifier(word.byte(p)) || decimal(word.byte(p))) { p += 1 }
@@ -325,6 +352,9 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
     let vars = env.clone()
     let result = JobResult {}
     let errexit = false
+    let pipefail = false
+    let track_pipe = script.contains("PIPESTATUS[")
+    let codes: Vec<u8> = [0]
     let nullglob = false
     let functions: Map<str, str> = Map.new()
     let pc: u64 = 0
@@ -342,7 +372,7 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
         if line.args[0] == "for" || line.args[0] == "done" {
             if line.args[0] == "for" {
                 loop_start = pc
-                items = expanded_args(line.args.slice(3, line.args.len()), vars, directory, nullglob, result.exit_code)?
+                items = expanded_args(line.args.slice(3, line.args.len()), vars, directory, nullglob, result.exit_code,codes)?
                 item = 0
                 if items.is_empty() {
                     while pc < plan.len() && plan[pc].args[0] != "done" { pc += 1 }
@@ -361,11 +391,25 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             continue
         }
         if (line.conditional && result.exit_code != 0) || (line.on_error && result.exit_code == 0) { continue }
-        let a = expanded_args(line.args, vars, directory, nullglob, result.exit_code)?
+        let previous = result.exit_code
+        let a = expanded_args(line.args, vars, directory, nullglob, result.exit_code,codes)?
+        if a.is_empty() { continue }
         let name = a[0]
         let option = arg_at(a, 1)
         result.exit_code = 0
-        if name == "set" && (option == "-e" || option == "+e") {
+        if name == "printf" && option.starts_with("-v") && line.filters.is_empty() && line.redirect.is_empty() {
+            let key = printf_variable(a)
+            let .Some(part) = printf_format(a,key) else { return .Some(error_text(2,"printf: unsupported format")) }
+            result.exit_code = part.exit_code
+            if !line.silent { result.stderr.push(part.stderr) }
+            if part.exit_code == 0 && key is .Some(id) {
+                vars = std.sys.EnvMap.set(move vars,id,part.stdout) catch {
+                    std.Malformed { .. } => { return .Some(error_text(2,"printf: invalid assignment")) }
+                }
+            }
+        } else if name == "set" && (option == "-o" || option == "+o") && arg_at(a,2) == "pipefail" {
+            pipefail = option == "-o"
+        } else if name == "set" && (option == "-e" || option == "+e") {
             errexit = option == "-e"
         } else if name == "shopt" && arg_at(a, 2) == "nullglob" {
             nullglob = option == "-s"
@@ -410,21 +454,21 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             } else {
                 return .Some(error_text(2, "unsupported arguments for $name"))
             }
-            let index: u64 = 0
+            let failed = part.exit_code
+            let next_codes: Vec<u8> = []
             for filter in line.filters {
-                if script.contains("PIPESTATUS[") {
-                    vars = std.sys.EnvMap.set(move vars, "PIPESTATUS[$index]", "${part.exit_code}") catch {
-                        std.Malformed { .. } => { return .Some(error_text(2, "invalid status")) }
-                    }
-                    index += 1
-                }
-                let stage = expanded_args(filter, vars, directory, nullglob, result.exit_code)?
+                if track_pipe { next_codes.push(part.exit_code) }
+                let stage = expanded_args(filter,vars,directory,nullglob,previous,codes)?
+                if stage.is_empty() { return .Some(error_text(2,"empty pipeline stage")) }
                 let .Some(next) = list_command(vars, stage, directory, part.stdout, ms, functions, true)? else {
                     return .Some(error_text(2, "unsupported arguments for ${stage[0]}"))
                 }
                 if !line.silent { result.stderr.push(part.stderr) }
+                if next.exit_code != 0 { failed = next.exit_code }
                 part = move next
             }
+            if track_pipe { next_codes.push(part.exit_code); codes = move next_codes }
+            if pipefail { part.exit_code = failed }
             if line.redirect == "" { result.stdout.push(part.stdout) }
             else if line.redirect != "/dev/null" {
                 let path = full_path(directory, line.redirect)
@@ -439,7 +483,9 @@ priv fn eval_list(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option
             result.exit_code = if !invert { part.exit_code } else if part.exit_code == 0 { 1 } else { 0 }
             let tested = pc < plan.len() && (plan[pc].conditional || plan[pc].on_error)
             if name == "exit" || (errexit && !tested && result.exit_code != 0) { break }
+            continue
         }
+        if track_pipe { codes = [result.exit_code] }
     }
     .Some(move result)
 }

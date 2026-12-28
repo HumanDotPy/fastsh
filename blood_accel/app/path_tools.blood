@@ -1,0 +1,176 @@
+namespace fastsh_blood
+
+priv fn path_command(a: Vec<str>, cwd: str) -> JobResult needs { std.sys.Fs, Workspace } {
+    let tool = a[0]
+    let r = JobResult {}
+    let root = Workspace.root()
+    let flags = true
+    let operands: Vec<str> = []
+    for i in 1..a.len() {
+        let s = a[i]
+        if flags && s == "--" { flags = false; continue }
+        if flags && (s == "--help" || s == "-h") {
+            let usage = match tool {
+                "basename" => "NAME [SUFFIX]\nStrip directory and optional suffix from filenames.",
+                "dirname" => "NAME\nStrip last component from file name.",
+                _ => "PATH\nPrint the resolved canonical path.",
+            }
+            return ok_text("Usage: $tool $usage\n")
+        }
+        if flags && s.starts_with("-") && s != "-" { return error_text(1,"$tool: unknown option '$s'") }
+        operands.push(s.clone())
+    }
+    if operands.is_empty() { return error_text(1,"missing path operand") }
+    for raw in operands {
+        let norm = raw.replace("\\","/")
+        if tool == "realpath" {
+            if raw.is_empty() { r.exit_code = 1; r.stderr.push("realpath: '': No such file or directory\n"); continue }
+            if !root.is_empty() && !file_allowed(root,cwd,raw) {
+                r.stderr.push("realpath: $raw: denied by root fence\n")
+                r.exit_code = 1
+                continue
+            }
+            let path = full_path(cwd,raw)
+            let resolved = std.sys.Fs.resolve(path) ?? path.clone()
+            if !root.is_empty() && !inside(root,resolved) { return error_text(1,"realpath: denied by root fence") }
+            r.stdout.push(resolved.replace("\\","/"))
+        } else {
+            let trimmed = canonical_path(norm)
+            let drive = trimmed.len() == 2 && trimmed.byte(1) == 58 && std.text.ascii_lower(trimmed.byte(0)) >= 97 && std.text.ascii_lower(trimmed.byte(0)) <= 122
+            if tool == "basename" {
+                let base = if trimmed.is_empty() || drive { norm.clone() } else { std.path.file_name(trimmed) ?? norm.clone() }
+                let suffix = arg_at(operands,1)
+                if base.len() > suffix.len() && base.ends_with(suffix) { base = base[0..base.len()-suffix.len()].clone() }
+                return ok_text("$base\n")
+            }
+            let dir = std.path.parent(trimmed) ?? ""
+            if drive { r.stdout.push("$trimmed/") }
+            else if dir.is_empty() { r.stdout.push(if norm.starts_with("/") { "/" } else { "." }) }
+            else { r.stdout.push(dir) }
+        }
+        r.stdout.push("\n")
+    }
+    r
+}
+
+priv fn native_env_value(name: str, value: str) -> str needs { std.sys.Fs } {
+    match std.text.ascii_upper_str(name) {
+        "PATH" | "PYTHONPATH" | "NODE_PATH" | "CLASSPATH" | "GOPATH" | "RUBYLIB" | "PKG_CONFIG_PATH" => {},
+        _ => { return value.clone() },
+    }
+    let out: str = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= value.len() {
+        if i != value.len() {
+            let b = value.byte(i)
+            if b == 58 && i == start+1 && std.text.ascii_lower(value.byte(start)) >= 97 && std.text.ascii_lower(value.byte(start)) <= 122 {
+                if i+1 < value.len() && (value.byte(i+1) == 47 || value.byte(i+1) == 92) { i += 1; continue }
+                if i+1 < value.len() || value.contains(";") { return value.clone() }
+            }
+            if b != 58 && b != 59 { i += 1; continue }
+        }
+        let part = value[start..i]
+        if part == "/dev/null" { out.push("NUL") }
+        else if part.len() >= 3 && part.byte(0) == 47 && part.byte(2) == 47 &&
+            std.text.ascii_lower(part.byte(1)) >= 97 && std.text.ascii_lower(part.byte(1)) <= 122 {
+            let drive = std.text.ascii_upper_str(part[1..2].clone())
+            if std.sys.Fs.exists("$drive:/") ?? false { out.push("$drive:${part[2..part.len()]}") }
+            else { out.push(part) }
+        } else { out.push(part) }
+        i += 1
+        start = i
+        if i <= value.len() { out.push(";") }
+    }
+    out
+}
+
+priv fn which_extensions(env: std.sys.EnvMap) -> Vec<str> {
+    let exts: Vec<str> = []
+    let raw = env.get("PATHEXT") ?? ""
+    if raw.trim().is_empty() { return [".com",".exe",".bat",".cmd"] }
+    for part in raw.split(";") {
+        let ext = std.text.ascii_lower_str(part.trim())
+        if !ext.starts_with(".") { ext = ".$ext" }
+        if (ext == ".com" || ext == ".exe" || ext == ".bat" || ext == ".cmd") && !exts.contains(ext) { exts.push(move ext) }
+    }
+    exts
+}
+
+priv fn which_paths(env: std.sys.EnvMap, name: str, cwd: str, root: str, all: bool) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    if name.is_empty() || name.contains("\u{0}") { return paths }
+    let dirs: Vec<str> = []
+    let direct = name.contains("/") || name.contains("\\") || name.contains(":")
+    if direct { dirs.push(cwd.clone()) }
+    else {
+        let raw = env.get("PATH") ?? ""
+        for dir in raw.split(";") {
+            let path = dir.trim().replace("\"","")
+            if !path.is_empty() { dirs.push(full_path(cwd,path)) }
+        }
+        if env.get("NoDefaultCurrentDirectoryInExePath").is_none() { dirs.push(cwd.clone()) }
+    }
+    let suffixes = which_extensions(env)
+    let lower = std.text.ascii_lower_str(name)
+    let leaf = std.path.file_name(name) ?? ""
+    let runnable = lower.ends_with(".exe") || lower.ends_with(".com") || lower.ends_with(".bat") || lower.ends_with(".cmd")
+    if runnable { suffixes = [""] }
+    else if !leaf.contains(".") { suffixes.push("") }
+    let seen: Map<str,bool> = Map.new()
+    for dir in dirs {
+        let base = full_path(dir,name)
+        for suffix in suffixes {
+            let path = "$base$suffix"
+            if !root.is_empty() && !file_allowed(root,cwd,path) { continue }
+            let info: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+            if info is .Some(st) && st.kind == .File {
+                let display = path.replace("\\","/")
+                let key = std.text.ascii_lower_str(display)
+                if seen.contains(key) { continue }
+                seen.insert(move key,true)
+                paths.push(move display)
+                if !all || direct { return paths }
+            }
+        }
+    }
+    paths
+}
+
+priv fn which_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> JobResult needs { Workspace, std.sys.Fs } {
+    let all = false
+    let silent = false
+    let flags = true
+    let names: Vec<str> = []
+    for i in 1..a.len() {
+        let arg = a[i]
+        if !flags || !arg.starts_with("-") || arg == "-" { names.push(arg.clone()); continue }
+        if arg == "--" { flags = false; continue }
+        let keys = match arg {
+            "--all" => "-a", "--silent" => "-s", "--help" => "-h", _ => arg.clone(),
+        }
+        for j in 1..keys.len() {
+            match keys.byte(j) {
+                'a' => all = true, 's' => silent = true,
+                'h' => { return ok_text("Usage: which [OPTIONS] COMMAND...\nLocate a command as a built-in or on PATH.\n  -a, --all\n  -s, --silent\n") },
+                _ => { return error_text(1,"which: invalid option '$arg'") },
+            }
+        }
+    }
+    let r = JobResult {}
+    let root = Workspace.root()
+    for name in names {
+        let builtin = builtin_name(name)
+        if builtin {
+            if !silent { r.stdout.push("$name: fastsh built-in\n") }
+            if !all { continue }
+        }
+        let paths = which_paths(env,name,cwd,root,all)
+        if !builtin && paths.is_empty() {
+            r.exit_code = 1
+            if !silent { r.stderr.push("$name not found\n") }
+        }
+        if !silent { for p in paths { r.stdout.push("$p\n") } }
+    }
+    r
+}

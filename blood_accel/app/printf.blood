@@ -21,55 +21,626 @@ priv fn unescape(s: str) -> str {
     out
 }
 
+priv fn printf_utf8_len(b: u8) -> u64 {
+    if b < 128 { return 1 }
+    if b < 224 { return 2 }
+    if b < 240 { return 3 }
+    if b < 248 { return 4 }
+    1
+}
+
+priv fn printf_digit_value(c: u8, radix: u64) -> i64 {
+    let d: i64 = -1
+    if c >= 48 && c <= 57 { d = (c-48).to_i64() }
+    else if c >= 97 && c <= 102 { d = (c-97+10).to_i64() }
+    else if c >= 65 && c <= 70 { d = (c-65+10).to_i64() }
+    if d < 0 { return -1 }
+    if d.to_u64() >= radix { return -1 }
+    d
+}
+
+priv fn printf_push_codepoint(mut out: str, value: u32) {
+    if value > 1114111u32 { return }
+    if value >= 55296u32 && value < 57344u32 { return }
+    std.text.push_char(mut out, std.text.Char(value))
+}
+
+priv fn printf_escape(s: str, start: u64, in_b: bool, mut out: str, mut stop: bool, mut diag: str) -> u64 {
+    if start >= s.len() { out.push("\\"); return 0 }
+    let first = s.byte(start)
+    if first >= 48 && first <= 55 {
+        let max: u64 = if in_b && first == 48 { 4 } else { 3 }
+        let val: u64 = 0
+        let n: u64 = 0
+        while n < max && start+n < s.len() {
+            let d = printf_digit_value(s.byte(start+n), 8)
+            if d < 0 { break }
+            val = val*8 + d.to_u64()
+            n += 1
+        }
+        printf_push_codepoint(mut out, val.to_u32())
+        return n
+    }
+    if first == 92 { out.push("\\"); return 1 }
+    if first == 110 { out.push("\n"); return 1 }
+    if first == 116 { out.push("\t"); return 1 }
+    if first == 114 { out.push("\r"); return 1 }
+    if first == 97 { out.push("\u{7}"); return 1 }
+    if first == 98 { out.push("\u{8}"); return 1 }
+    if first == 101 || first == 69 { out.push("\u{1b}"); return 1 }
+    if first == 102 { out.push("\u{c}"); return 1 }
+    if first == 118 { out.push("\u{b}"); return 1 }
+    if first == 99 && in_b { stop = true; return 1 }
+    if (first == 34 || first == 39 || first == 63) && !in_b {
+        out.push(s[start..start+1])
+        return 1
+    }
+    if first == 120 {
+        let val: u64 = 0
+        let n: u64 = 0
+        while n < 2 && start+1+n < s.len() {
+            let d = printf_digit_value(s.byte(start+1+n), 16)
+            if d < 0 { break }
+            val = val*16 + d.to_u64()
+            n += 1
+        }
+        if n == 0 {
+            diag.push("printf: missing hex digit for \\x\n")
+            out.push("\\x")
+        } else {
+            printf_push_codepoint(mut out, val.to_u32())
+        }
+        return 1+n
+    }
+    if first == 117 || first == 85 {
+        let max: u64 = if first == 117 { 4 } else { 8 }
+        let val: u64 = 0
+        let n: u64 = 0
+        while n < max && start+1+n < s.len() {
+            let d = printf_digit_value(s.byte(start+1+n), 16)
+            if d < 0 { break }
+            if val <= 134217727u64 { val = val*16 + d.to_u64() }
+            n += 1
+        }
+        if n == 0 {
+            if first == 117 {
+                diag.push("printf: missing unicode digit for \\u\n")
+                out.push("\\u")
+            } else {
+                diag.push("printf: missing unicode digit for \\U\n")
+                out.push("\\U")
+            }
+        } else {
+            printf_push_codepoint(mut out, val.to_u32())
+        }
+        return 1+n
+    }
+    out.push("\\")
+    0
+}
+
+priv fn printf_char_code(arg: str) -> Option<u32> {
+    if arg.len() == 0 { return .None }
+    let first = arg.byte(0)
+    if first != 39 && first != 34 { return .None }
+    if arg.len() == 1 { return .Some(0u32) }
+    let b = arg.byte(1).to_u32()
+    if b < 128 { return .Some(b) }
+    if b >= 194 && b < 224 && arg.len() >= 3 {
+        let code = (b-192)*64 + arg.byte(2).to_u32()-128
+        return .Some(code)
+    }
+    if b >= 224 && b < 240 && arg.len() >= 4 {
+        let code = (b-224)*4096 + (arg.byte(2).to_u32()-128)*64 + arg.byte(3).to_u32()-128
+        return .Some(code)
+    }
+    if b >= 240 && b < 245 && arg.len() >= 5 {
+        let code = (b-240)*262144 + (arg.byte(2).to_u32()-128)*4096 + (arg.byte(3).to_u32()-128)*64 + arg.byte(4).to_u32()-128
+        return .Some(code)
+    }
+    .Some(b)
+}
+
+priv fn printf_magnitude(arg: str, mut neg: bool, mut overflow: bool, mut invalid: str) -> u64 {
+    neg = false
+    overflow = false
+    invalid = ""
+    match printf_char_code(arg) {
+        .Some(c) => { return c.to_u64() },
+        .None => {},
+    }
+    let pos: u64 = 0
+    while pos < arg.len() {
+        let c = arg.byte(pos)
+        if c == 32 || (c >= 9 && c <= 13) { pos += 1 } else { break }
+    }
+    if pos < arg.len() && arg.byte(pos) == 45 { neg = true; pos += 1 }
+    else if pos < arg.len() && arg.byte(pos) == 43 { pos += 1 }
+    let radix: u64 = 10
+    if pos < arg.len() && arg.byte(pos) == 48 {
+        if pos+2 < arg.len() && (arg.byte(pos+1) == 120 || arg.byte(pos+1) == 88) &&
+            printf_digit_value(arg.byte(pos+2), 16) >= 0 {
+            radix = 16
+            pos += 2
+        } else {
+            radix = 8
+        }
+    }
+    let value: u64 = 0
+    let any: bool = false
+    while pos < arg.len() {
+        let d = printf_digit_value(arg.byte(pos), radix)
+        if d < 0 { break }
+        any = true
+        let du = d.to_u64()
+        if !overflow {
+            if value > (std.u64.MAX - du) / radix {
+                overflow = true
+                value = std.u64.MAX
+            } else {
+                value = value*radix + du
+            }
+        }
+        pos += 1
+    }
+    if !any || pos < arg.len() {
+        invalid = "invalid number"
+        if arg.len() >= 2 {
+            let b0 = arg.byte(0)
+            let b1 = arg.byte(1)
+            if b0 == 48 && b1 >= 48 && b1 <= 57 {
+                invalid = "invalid octal number"
+            } else if b0 == 48 && (b1 == 120 || b1 == 88) {
+                invalid = "invalid hex number"
+            }
+        }
+    }
+    value
+}
+
+priv fn printf_u64_base(n: u64, base: u64, upper: bool) -> str {
+    if base == 10 { return "$n" }
+    if n == 0 { return "0" }
+    let alphabet = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let rev: str = ""
+    let v = n
+    while v > 0 {
+        let d = v % base
+        rev.push(alphabet[d..d+1])
+        v = v / base
+    }
+    let out: str = ""
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out.push(rev[k..k+1])
+    }
+    move out
+}
+
+priv fn printf_pad(mut out: str, width: u64, left: bool, zero: bool, sign: str, body: str, zeros: bool) -> bool {
+    let used = sign.len() + body.len()
+    let fill: u64 = if width > used { width - used } else { 0 }
+    if left {
+        out.push(sign)
+        out.push(body)
+        if fill > 0 { out.push(" ".repeat(fill)) }
+    } else if zero && zeros {
+        out.push(sign)
+        if fill > 0 { out.push("0".repeat(fill)) }
+        out.push(body)
+    } else {
+        if fill > 0 { out.push(" ".repeat(fill)) }
+        out.push(sign)
+        out.push(body)
+    }
+    out.len() <= 16777216
+}
+
+priv fn printf_has_control(arg: str) -> bool {
+    let pos: u64 = 0
+    while pos < arg.len() {
+        let b = arg.byte(pos)
+        if b < 32 || b == 127 { return true }
+        if b == 194 && pos+1 < arg.len() {
+            let b2 = arg.byte(pos+1)
+            if b2 >= 128 && b2 <= 159 { return true }
+        }
+        pos += 1
+    }
+    false
+}
+
+priv fn printf_quote_shell(arg: str, alt: bool) -> str {
+    let controls = printf_has_control(arg)
+    if arg.is_empty() { return "''" }
+    if alt && !controls { return "'${arg.replace("'","'\\''")}'" }
+    let out: str = if controls { "$'" } else { "" }
+    let i: u64 = 0
+    while i < arg.len() {
+        let b = arg.byte(i)
+        let next = i+printf_utf8_len(b)
+        let ch = arg[i..next]
+        if !controls {
+            if " !\"$&'()*,;<>?[\\]^`{|}".contains(ch) || (i == 0 && (b == 35 || b == 126)) { out.push("\\") }
+            out.push(ch)
+        } else if b == 10 { out.push("\\n") }
+        else if b == 9 { out.push("\\t") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 27 { out.push("\\E") }
+        else if b < 32 || b == 127 || (b == 194 && arg.byte(i+1) <= 159) {
+            let control = if b == 194 { arg.byte(i+1) } else { b }
+            let oct = printf_u64_base(control.to_u64(),8,false)
+            out.push("\\")
+            out.push("000"[0..3-oct.len()])
+            out.push(oct)
+        } else {
+            if b == 39 || b == 92 { out.push("\\") }
+            out.push(ch)
+        }
+        i = next
+    }
+    if controls { out.push("'") }
+    out
+}
+
 priv fn printf_command(a: Vec<str>) -> Option<JobResult> {
-    let offset: u64 = if arg_at(a, 1) == "--" { 2 } else { 1 }
-    if a.len() <= offset { return .None }
+    let name = printf_variable(a)
+    let .Some(r) = printf_format(a,name) else { return .None }
+    if name.is_some() { r.stdout = "" }
+    .Some(move r)
+}
+
+priv fn printf_variable(a: Vec<str>) -> Option<str> {
+    let opt = arg_at(a,1)
+    if !opt.starts_with("-v") { return .None }
+    if opt == "-v" { return .Some(arg_at(a,2).clone()) }
+    .Some(opt[2..opt.len()].clone())
+}
+
+priv fn printf_format(a: Vec<str>, name: Option<str>) -> Option<JobResult> {
+    let offset: u64 = 1
+    if name is .Some(key) {
+        if !var_name(key) { return .Some(error_text(2,"printf: `$key': not a valid identifier")) }
+        offset = if a[1] == "-v" { 3 } else { 2 }
+    }
+    if arg_at(a,offset) == "--" { offset += 1 }
+    if a.len() <= offset { return .Some(error_text(2,"printf: usage: printf [-v var] format [arguments]")) }
     let fmt = a[offset]
-    if offset == 1 && fmt.starts_with("-") { return .None }
     let out: str = ""
     let index = offset+1
+    let errors: str = ""
+    let halt = false
     loop {
         let previous = index
         let i: u64 = 0
         while i < fmt.len() {
             if out.len() > 16777216 { return .Some(error_text(1, "printf: result too large")) }
-            let pos = fmt.find_from("%", i) ?? fmt.len()
-            out.push(unescape(fmt[i..pos].clone()))
-            if pos == fmt.len() { break }
-            i = pos+1
-            if i >= fmt.len() { return .None }
-            if fmt.byte(i) == 37 { out.push("%"); i += 1; continue }
-            let left = fmt.byte(i) == 45
-            if left { i += 1 }
-            let zero = !left && i < fmt.len() && fmt.byte(i) == 48
-            let start = i
-            while i < fmt.len() && decimal(fmt.byte(i)) { i += 1 }
-            let width = if start == i { 0u64 } else { std.num.parse_u64(fmt[start..i]) ?? std.u64.MAX }
-            if width > 1048576 || i >= fmt.len() { return .None }
-            let arg = arg_at(a, index)
-            index += 1
-            let kind = fmt.byte(i)
-            i += 1
-            let val = match kind {
-                's' => arg.clone(), 'b' => unescape(arg),
-                'd' | 'i' => {
-                    let raw = if arg == "" { "0" } else { arg.clone() }
-                    let n: Option<i64> = try std.num.parse_i64(raw)
-                    let .Some(value) = n else { return .None }
-                    "$value"
-                },
-                _ => { return .None },
+            let b = fmt.byte(i)
+            if b == 92 {
+                let stop_lit = false
+                let diag_lit: str = ""
+                let used = printf_escape(fmt, i+1, false, mut out, mut stop_lit, mut diag_lit)
+                errors.push(diag_lit)
+                i = i+1+used
+                continue
             }
-            let pad = width-std.num.min(width, val.len())
-            if left { out.push(val) }
-            let sign = !left && zero && val.starts_with("-") && (kind == 100 || kind == 105)
-            if sign { out.push("-") }
-            let fill = if zero && kind != 115 && kind != 98 { "0" } else { " " }
-            if pad > 0 { out.push(fill.repeat(pad)) }
-            if !left { out.push(val[if sign { 1u64 } else { 0u64 }..val.len()]) }
+            if b != 37 {
+                let start = i
+                while i < fmt.len() && fmt.byte(i) != 37 && fmt.byte(i) != 92 { i += 1 }
+                out.push(fmt[start..i])
+                continue
+            }
+            let conv_start = i
+            i += 1
+            if i >= fmt.len() {
+                let rest = fmt[conv_start..fmt.len()].clone()
+                return .Some(error_text(1, "printf: `$rest': missing format character"))
+            }
+            if fmt.byte(i) == 37 {
+                out.push("%")
+                i += 1
+                continue
+            }
+            let left = false
+            let zero = false
+            let plus = false
+            let space = false
+            let alt = false
+            while i < fmt.len() {
+                let f = fmt.byte(i)
+                if f == 45 { left = true }
+                else if f == 48 { zero = true }
+                else if f == 43 { plus = true }
+                else if f == 32 { space = true }
+                else if f == 35 { alt = true }
+                else if f == 39 { }
+                else { break }
+                i += 1
+            }
+            let width: u64 = 0
+            if i < fmt.len() && fmt.byte(i) == 42 {
+                i += 1
+                if index < a.len() {
+                    let arg = arg_at(a, index)
+                    let neg: bool = false
+                    let ov: bool = false
+                    let inv: str = ""
+                    let mag = printf_magnitude(arg, mut neg, mut ov, mut inv)
+                    if inv != "" { return .Some(error_text(1, "printf: $arg: $inv")) }
+                    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+                    if ov || mag > limit {
+                        return .Some(error_text(1, "printf: $arg: Numerical result out of range"))
+                    }
+                    let disp: str = if neg { "-$mag" } else { "$mag" }
+                    if mag > 1048576u64 {
+                        return .Some(error_text(1, "printf: width or precision $disp is over fastsh's limit of 1048576"))
+                    }
+                    width = mag
+                    if neg { left = true }
+                }
+                index += 1
+            } else {
+                let w: u64 = 0
+                while i < fmt.len() && decimal(fmt.byte(i)) {
+                    let d = (fmt.byte(i)-48).to_u64()
+                    if w > (std.u64.MAX-d)/10 { w = std.u64.MAX }
+                    else { w = w*10+d }
+                    i += 1
+                }
+                if w > 1048576u64 {
+                    return .Some(error_text(1, "printf: width or precision $w is over fastsh's limit of 1048576"))
+                }
+                width = w
+            }
+            let has_prec = false
+            let prec: u64 = 0
+            if i < fmt.len() && fmt.byte(i) == 46 {
+                i += 1
+                has_prec = true
+                if i < fmt.len() && fmt.byte(i) == 42 {
+                    i += 1
+                    if index < a.len() {
+                        let arg = arg_at(a, index)
+                        let neg: bool = false
+                        let ov: bool = false
+                        let inv: str = ""
+                        let mag = printf_magnitude(arg, mut neg, mut ov, mut inv)
+                        if inv != "" { return .Some(error_text(1, "printf: $arg: $inv")) }
+                        let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+                        if ov || mag > limit {
+                            return .Some(error_text(1, "printf: $arg: Numerical result out of range"))
+                        }
+                        let disp: str = if neg { "-$mag" } else { "$mag" }
+                        if mag > 1048576u64 {
+                            return .Some(error_text(1, "printf: width or precision $disp is over fastsh's limit of 1048576"))
+                        }
+                        if neg { has_prec = false } else { prec = mag }
+                    }
+                    index += 1
+                } else {
+                    let p: u64 = 0
+                    while i < fmt.len() && decimal(fmt.byte(i)) {
+                        let d = (fmt.byte(i)-48).to_u64()
+                        if p > (std.u64.MAX-d)/10 { p = std.u64.MAX }
+                        else { p = p*10+d }
+                        i += 1
+                    }
+                    if p > 1048576u64 {
+                        return .Some(error_text(1, "printf: width or precision $p is over fastsh's limit of 1048576"))
+                    }
+                    prec = p
+                }
+            }
+            while i < fmt.len() {
+                let m = fmt.byte(i)
+                if m == 104 || m == 106 || m == 108 || m == 76 || m == 116 || m == 122 {
+                    i += 1
+                } else { break }
+            }
+            if i >= fmt.len() {
+                let rest = fmt[conv_start..fmt.len()].clone()
+                return .Some(error_text(1, "printf: `$rest': missing format character"))
+            }
+            let kind_b = fmt.byte(i)
+            let kind_len: u64 = printf_utf8_len(kind_b)
+            let kind_end: u64 = if i+kind_len > fmt.len() { fmt.len() } else { i+kind_len }
+            let kind_s = fmt[i..kind_end].clone()
+            i = kind_end
+            if kind_b == 100 || kind_b == 105 {
+                let has_arg = index < a.len()
+                let negative: bool = false
+                let overflow: bool = false
+                let invalid: str = ""
+                let mag: u64 = 0
+                if has_arg {
+                    let arg = arg_at(a, index)
+                    mag = printf_magnitude(arg, mut negative, mut overflow, mut invalid)
+                    if invalid != "" { errors.push("printf: $arg: $invalid\n") }
+                    let limit: u64 = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+                    if overflow || mag > limit {
+                        mag = limit
+                        errors.push("printf: $arg: Numerical result out of range\n")
+                    }
+                }
+                index += 1
+                let neg_show = negative && mag != 0
+                let sign: str = if neg_show { "-" } else if plus { "+" } else if space { " " } else { "" }
+                let dstr = printf_u64_base(mag, 10, false)
+                if has_prec && prec == 0 && dstr == "0" {
+                    dstr = ""
+                } else if has_prec && dstr.len() < prec {
+                    let zeros = "0".repeat(prec-dstr.len())
+                    dstr = "$zeros$dstr"
+                }
+                let ok = printf_pad(mut out, width, left, zero, sign, dstr, !has_prec)
+                if !ok { return .Some(error_text(1, "printf: result too large")) }
+            } else if kind_b == 117 || kind_b == 120 || kind_b == 88 || kind_b == 111 {
+                let has_arg = index < a.len()
+                let negative: bool = false
+                let overflow: bool = false
+                let invalid: str = ""
+                let mag: u64 = 0
+                if has_arg {
+                    let arg = arg_at(a, index)
+                    mag = printf_magnitude(arg, mut negative, mut overflow, mut invalid)
+                    if invalid != "" { errors.push("printf: $arg: $invalid\n") }
+                    if overflow {
+                        negative = false
+                        errors.push("printf: $arg: Numerical result out of range\n")
+                    }
+                }
+                index += 1
+                let uval: u64 = mag
+                if negative && uval != 0 {
+                    uval = std.u64.MAX-uval+1u64
+                }
+                let base: u64 = if kind_b == 120 || kind_b == 88 { 16 } else if kind_b == 111 { 8 } else { 10 }
+                let upper = kind_b == 88
+                let dstr = printf_u64_base(uval, base, upper)
+                let prefix: str = ""
+                if kind_b == 111 && alt {
+                    let least = dstr.len() + if uval != 0 { 1u64 } else { 0u64 }
+                    if has_prec && prec < least { prec = least }
+                    if uval != 0 {
+                        let p0 = "0"
+                        dstr = "$p0$dstr"
+                    }
+                } else if alt && uval != 0 && kind_b != 117 {
+                    if kind_b == 120 { prefix = "0x" } else if kind_b == 88 { prefix = "0X" }
+                }
+                if has_prec && prec == 0 && dstr == "0" {
+                    dstr = ""
+                } else if has_prec && dstr.len() < prec {
+                    let zeros = "0".repeat(prec-dstr.len())
+                    dstr = "$zeros$dstr"
+                }
+                let ok = printf_pad(mut out, width, left, zero, prefix, dstr, !has_prec)
+                if !ok { return .Some(error_text(1, "printf: result too large")) }
+            } else if kind_b == 102 || kind_b == 70 || kind_b == 101 || kind_b == 69 || kind_b == 103 || kind_b == 71 {
+                let has_arg = index < a.len()
+                let value: f64 = 0.0
+                if has_arg {
+                    let raw = arg_at(a, index)
+                    match printf_char_code(raw) {
+                        .Some(c) => { value = c.to_f64() },
+                        .None => {
+                            let pos: u64 = 0
+                            while pos < raw.len() {
+                                let ch = raw.byte(pos)
+                                if ch == 32 || (ch >= 9 && ch <= 13) { pos += 1 } else { break }
+                            }
+                            let text = raw[pos..raw.len()].clone()
+                            if text.len() == 0 { return .Some(error_text(1, "printf: $raw: invalid number")) }
+                            let parsed: Option<f64> = try std.num.parse_f64(text)
+                            let .Some(v) = parsed else { return .Some(error_text(1, "printf: $raw: invalid number")) }
+                            value = v
+                        }
+                    }
+                    let probe = std.text.fmt_f64_sci(value, 0)
+                    let probe_u = std.text.ascii_upper_str(probe)
+                    let raw_u = std.text.ascii_upper_str(raw)
+                    if (probe_u.contains("INF") || probe_u.contains("NAN")) &&
+                        !(raw_u.contains("INF") || raw_u.contains("NAN")) {
+                        return .Some(error_text(1, "printf: $raw: Numerical result out of range"))
+                    }
+                }
+                index += 1
+                let decimals: u64 = if has_prec { prec } else { 6 }
+                let lower: str = ""
+                if kind_b == 102 || kind_b == 70 {
+                    lower = std.text.fmt_f64_fixed_ties_even(value, decimals)
+                    if alt && !lower.contains(".") { lower = "$lower." }
+                } else if kind_b == 101 || kind_b == 69 {
+                    lower = std.text.fmt_f64_sci(value, decimals)
+                    if alt && !lower.contains(".") {
+                        let ep = lower.find("e") ?? lower.len()
+                        if ep < lower.len() {
+                            let mant = lower[0..ep].clone()
+                            let rest = lower[ep..lower.len()].clone()
+                            lower = "$mant.$rest"
+                        } else {
+                            lower = "$lower."
+                        }
+                    }
+                } else {
+                    lower = awk_general(value, decimals)
+                }
+                let sign: str = ""
+                let raw_body: str = ""
+                if lower.starts_with("-") {
+                    sign = "-"
+                    raw_body = lower[1..lower.len()].clone()
+                } else {
+                    raw_body = move lower
+                    if plus { sign = "+" } else if space { sign = " " }
+                }
+                let raw_upper = std.text.ascii_upper_str(raw_body)
+                let finite = !(raw_upper.contains("INF") || raw_upper.contains("NAN"))
+                let final_body: str = if kind_b == 70 || kind_b == 69 || kind_b == 71 { move raw_upper } else { move raw_body }
+                let ok = printf_pad(mut out, width, left, zero, sign, final_body, finite)
+                if !ok { return .Some(error_text(1, "printf: result too large")) }
+            } else if kind_b == 99 {
+                let arg = if index < a.len() { arg_at(a, index) } else { "" }
+                index += 1
+                let body: str = if arg.len() == 0 {
+                    "\u{0}"
+                } else {
+                    let cl = printf_utf8_len(arg.byte(0))
+                    if cl > arg.len() { arg[0..arg.len()].clone() } else { arg[0..cl].clone() }
+                }
+                let ok = printf_pad(mut out, width, left, zero, "", body, true)
+                if !ok { return .Some(error_text(1, "printf: result too large")) }
+            } else if kind_b == 115 || kind_b == 113 || kind_b == 98 {
+                let arg = if index < a.len() { arg_at(a, index) } else { "" }
+                index += 1
+                let text: str = ""
+                let stop_here = false
+                if kind_b == 115 {
+                    text = arg.clone()
+                } else if kind_b == 113 {
+                    text = printf_quote_shell(arg, alt)
+                } else {
+                    let decoded: str = ""
+                    let pos: u64 = 0
+                    while pos < arg.len() {
+                        let ch = arg.byte(pos)
+                        if ch != 92 {
+                            let cl = printf_utf8_len(ch)
+                            if pos+cl > arg.len() {
+                                decoded.push(arg[pos..arg.len()])
+                                pos = arg.len()
+                            } else {
+                                decoded.push(arg[pos..pos+cl])
+                                pos += cl
+                            }
+                        } else {
+                            let stop_b = false
+                            let diag_b: str = ""
+                            let used = printf_escape(arg, pos+1, true, mut decoded, mut stop_b, mut diag_b)
+                            errors.push(diag_b)
+                            pos = pos+1+used
+                            if stop_b { stop_here = true; break }
+                        }
+                    }
+                    text = move decoded
+                }
+                let shown: u64 = if has_prec { std.num.min(prec, text.len()) } else { text.len() }
+                let safe_shown = text.floor_char_boundary(shown)
+                let ok = printf_pad(mut out, width, left, zero, "", text[0..safe_shown], kind_b == 115)
+                if !ok { return .Some(error_text(1, "printf: result too large")) }
+                if stop_here { halt = true; break }
+            } else if kind_b == 40 || kind_b == 97 || kind_b == 65 || kind_b == 110 || kind_b == 67 || kind_b == 83 {
+                return .Some(error_text(1, "printf: `%$kind_s' is not supported by fastsh's printf"))
+            } else {
+                return .Some(error_text(1, "printf: `$kind_s': invalid format character"))
+            }
         }
+        if halt { break }
         if previous == index || index >= a.len() { break }
     }
+    if out.len() > 16777216 { return .Some(error_text(1, "printf: result too large")) }
+    if !errors.is_empty() { return .Some(JobResult { exit_code: 1, stdout: move out, stderr: move errors }) }
     .Some(ok_text(move out))
 }
 

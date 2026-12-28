@@ -5,7 +5,7 @@ priv fn octal_mode(s: str) -> bool {
     true
 }
 
-priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn simple_file(a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.Fs } fails { std.sys.IoError } {
     let name = a[0]
     let opt = arg_at(a, 1)
     let file = full_path(cwd, opt)
@@ -38,16 +38,6 @@ priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
         }
         return .Some(JobResult { exit_code: if yes { 0 } else { 1 } })
     }
-    if name == "dirname" && a.len() > 1 {
-        for i in 1..a.len() {
-            if a[i].starts_with("-") { return .None }
-            let path = canonical_path(a[i])
-            let dir = std.path.parent(path) ?? ""
-            if dir.is_empty() { out.push(if a[i].starts_with("/") { "/\n" } else { ".\n" }) }
-            else { out.push("$dir\n") }
-        }
-        return .Some(ok_text(move out))
-    }
     if name == "expr" && a.len() == 4 && a[2] == ":" {
         let bre = a[3]
         if bre.contains("+") || bre.contains("|") || bre.contains("?") { return .None }
@@ -70,15 +60,7 @@ priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
     if opt == "" { return .None }
     if a.len() != 2 { return .None }
     match name {
-        "basename" => { out.push(std.path.file_name(opt) ?? opt.clone()); out.push("\n") },
-        "realpath" => { out.push(std.sys.Fs.resolve(file)?.replace("\\", "/")); out.push("\n") },
-        "du" => {
-            let st = std.sys.Fs.stat(file)?
-            if st.kind != .File { return .None }
-            out.push("${(st.len + 1023) / 1024}\t$opt\n")
-        },
         "rm" => std.sys.Fs.remove(file)?,
-        "tee" => { std.sys.write_text(file, stdin)?; out.push(stdin) },
         "cd" => { if std.sys.Fs.stat(file)?.kind != .Dir { return .None } },
         _ => { return .None },
     }
@@ -87,6 +69,7 @@ priv fn simple_file(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> need
 
 priv fn local_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms: u64, has_input: bool) -> Option<JobResult>
     needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    if a[0] == "env" || a[0] == "time" { return wrapped_command(env,a,cwd,stdin,ms,has_input)? }
     if a[0] == "xargs" { return .Some(xargs_command(env,a,cwd,stdin,ms)) }
     if a[0] == "find" { return .Some(find_command(env,a,cwd,ms)) }
     local_leaf(env,a,cwd,stdin,ms,has_input)?
@@ -125,25 +108,14 @@ priv fn local_leaf(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms: u
             if domain != "" { out.push("$domain\\") }
             out.push("$user\n")
         },
-        "printenv" if a.len() == 2 => {
-            let .Some(value) = env.get(opt) else { return .Some(JobResult { exit_code: 1 }) }
-            out.push("$value\n")
-        },
-        "env" if a.len() == 4 && a[2] == "printenv" => {
-            if !opt.starts_with("${a[3]}=") { return .None }
-            out.push(opt[a[3].len()+1..opt.len()])
-            out.push("\n")
-        },
-        "unset" if a.len() == 2 => {},
-        "time" if opt == "echo" => { out.push(tail_args(a, 2)); out.push("\n") },
-        "which" if a.len() == 2 && builtin_name(opt) => out.push("$opt: fastsh built-in\n"),
-        "seq" => {
-            if a.len() < 2 || a.len() > 3 { return .None }
-            let lo = if a.len() == 2 { 1u64 } else { std.num.parse_u64(a[1]) ?? std.u64.MAX }
-            let hi = std.num.parse_u64(a[a.len()-1]) ?? std.u64.MAX
-            if hi > 1000000 || lo == std.u64.MAX { return .None }
-            if lo <= hi { for i in lo..=hi { out.push("$i\n") } }
-        },
+        "printenv" => { return .Some(printenv_command(env,a)) },
+        "unset" if a.len() >= 2 => {},
+        "which" => { return .Some(which_command(env,a,cwd)) },
+        "seq" => { return .Some(seq_command(a)) },
+        "du" => { return .Some(du_command(a,cwd)) },
+        "basename" | "dirname" | "realpath" => { return .Some(path_command(a,cwd)) },
+        "tee" => { return tee_command(a,cwd,stdin) },
+        "cat" => { return cat_command(a,cwd,stdin) },
         "sleep" if a.len() == 2 => {
             let seconds = std.num.parse_u64(opt) ?? std.u64.MAX
             if seconds > 86400 { return .None }
@@ -155,7 +127,7 @@ priv fn local_leaf(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms: u
         },
         "stat" => { return stat_command(a,cwd) },
         "mktemp" if a.len() <= 2 && !opt.starts_with("-") => { return .Some(make_temp(cwd, opt)) },
-        "ls" => { return ls_command(a, cwd)? },
+        "ls" => { return .Some(list_command_files(env,a,cwd)) },
         "touch" => { return touch_command(a, cwd)? },
         "chmod" if a.len() >= 3 => {
             let mode = if opt == "+w" || opt == "u+w" { true } else if opt == "-w" || opt == "a-w" { false }
@@ -186,19 +158,20 @@ priv fn local_leaf(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms: u
         "uniq" | "fold" | "nl" => { return .Some(records_command(a, cwd, stdin)) },
         "iconv" => { return .Some(iconv_command(a, cwd, stdin)) },
         "awk" => { return .Some(awk_command(a,cwd,stdin)) },
-        "cat" | "compact" | "head" | "tail" | "sort" => { return line_tools(a, cwd, stdin) },
+        "compact" | "head" | "tail" | "sort" => { return line_tools(a, cwd, stdin) },
         "fetch" if opt == "--help" || opt == "-h" => out.push(FETCH_USAGE),
         "fetch" => { return .Some(fetch_command(a, cwd, ms)) },
         "websearch" if opt == "--help" || opt == "-h" => out.push(WEBSEARCH_USAGE),
         "git" => {
             let cmd = std.sys.argv_command(a)
+            cmd.env = .Some(command_env(env))
             cmd.stdout = .Capture
             std.sys.in_dir(mut cmd, cwd)
             std.sys.timeout(mut cmd, std.num.min(ms, 86400000) * 1000000)
             return .Some(child(cmd))
         },
         "websearch" => { return .Some(websearch_command(env, a, ms)) },
-        _ => { return simple_file(a, cwd, stdin)? },
+        _ => { return simple_file(a, cwd)? },
     }
     .Some(ok_text(move out))
 }
@@ -208,7 +181,7 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
     let root = Workspace.root()
     let .Some(stages) = parse_stages(script) else {
         if root != "" || input != "" { return .None }
-        if script.contains("\u{24}") || script.contains("=") || script.contains("for ") || script.contains("while ") || script.contains("until ") || script.contains("if ") || script.contains("()") || script.contains("set -e") {
+        if !script.contains("PIPESTATUS[") && !script.contains("printf -v") && (script.contains("\u{24}") || script.contains("=") || script.contains("for ") || script.contains("while ") || script.contains("until ") || script.contains("if ") || script.contains("()") || script.contains("set -e")) {
             let pure: Option<JobResult> = try pure_script(env, script)
             if pure.is_some() { return pure }
         }
@@ -238,7 +211,7 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
             name == "chmod" || name == "ln" || name == "touch" || name == "mktemp"
         if mutation { Workspace.reset() }
         if i+1 < stages.len() {
-            if mutation || (name == "find" && stage.argv.contains("-exec")) || name == "xargs" || name == "git" || name == "sleep" || name == "fetch" || name == "websearch" ||
+            if mutation || name == "env" || name == "time" || (name == "find" && stage.argv.contains("-exec")) || name == "xargs" || name == "git" || name == "sleep" || name == "fetch" || name == "websearch" ||
                 uniq_writes(stage.argv) || iconv_writes(stage.argv) || sed_mutates(stage.argv) { committed = true }
             if name == "awk" {
                 for arg in stage.argv {

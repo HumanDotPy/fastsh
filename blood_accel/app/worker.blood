@@ -50,7 +50,7 @@ priv fn stream_commands(script: str) -> u8
     let eof = false
     for line in lines {
         if (line.conditional && status != 0) || (line.on_error && status == 0) { continue }
-        let a = expanded_args(line.args, env, cwd, false, status)?
+        let a = expanded_args(line.args, env, cwd, false, status, [])?
         if a[0] == "read" {
             let end: u64 = 0
             loop {

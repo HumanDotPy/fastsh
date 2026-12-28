@@ -1,0 +1,211 @@
+namespace fastsh_blood
+
+// Native sequence
+
+priv fn seq_decimals_of(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 46 { return s.len() - i - 1 }
+        i += 1
+    }
+    0
+}
+
+// Signed fixed point in base 10^15. The low limb stays nonnegative,
+// including across zero, so comparisons use ordinary signed ordering.
+@derive(Copy)
+priv struct SeqNum {
+    hi: i64 = 0
+    lo: i64 = 0
+}
+
+priv fn seq_neg(x: SeqNum) -> SeqNum {
+    if x.lo == 0 { return SeqNum { hi: -x.hi } }
+    SeqNum { hi: -x.hi-1, lo: 1000000000000000-x.lo }
+}
+
+priv fn seq_add(x: SeqNum,y: SeqNum) -> SeqNum {
+    let z = x.lo+y.lo
+    if z < 1000000000000000 { return SeqNum { hi: x.hi+y.hi, lo: z } }
+    SeqNum { hi: x.hi+y.hi+1, lo: z-1000000000000000 }
+}
+
+priv fn seq_le(x: SeqNum,y: SeqNum) -> bool {
+    x.hi < y.hi || (x.hi == y.hi && x.lo <= y.lo)
+}
+
+priv fn seq_parse_scaled(s: str, scale: u64) -> Option<SeqNum> {
+    let neg = s.starts_with("-")
+    let i: u64 = if neg || s.starts_with("+") { 1 } else { 0 }
+    let dot = s.find_from(".", i) ?? s.len()
+    if scale > 30 || dot-i+scale > 30 || (dot == i && dot+1 >= s.len()) { return .None }
+    let n = SeqNum {}
+    while i <= dot+scale {
+        if i != dot {
+            let b: u8 = if i < s.len() { s.byte(i) } else { 48 }
+            if b < 48 || b > 57 { return .None }
+            n.hi = n.hi*10+n.lo/100000000000000
+            n.lo = (n.lo%100000000000000)*10+(b-48).to_i64()
+        }
+        i += 1
+    }
+    if neg { .Some(seq_neg(n)) } else { .Some(n) }
+}
+
+priv fn seq_scaled_text(v: SeqNum,scale: u64,decimals: u64) -> str {
+    let n = if v.hi < 0 { seq_neg(v) } else { v }
+    let low = "${n.lo}"
+    if n.hi == 0 && scale == 0 && v.hi >= 0 { return move low }
+    let zeros = "0000000000000000000000000000000"
+    let digits: str = ""
+    if n.hi > 0 {
+        digits.push("${n.hi}")
+        digits.push(zeros[0..15-low.len()])
+    }
+    digits.push(low)
+    let out: str = if v.hi < 0 { "-" } else { "" }
+    if digits.len() <= scale {
+        let padded = zeros[0..scale+1-digits.len()].clone()
+        padded.push(digits)
+        digits = move padded
+    }
+    let split = digits.len()-scale
+    out.push(digits[0..split])
+    if decimals > 0 {
+        out.push(".")
+        out.push(digits[split..split+decimals])
+    }
+    out
+}
+
+priv fn seq_invalid_number(s: str) -> JobResult {
+    let msg: str = "seq: invalid floating point argument: '"
+    msg.push(s)
+    msg.push("'")
+    error_text(1, msg)
+}
+
+priv fn seq_extra_operand(s: str) -> JobResult {
+    let msg: str = "seq: extra operand '"
+    msg.push(s)
+    msg.push("'")
+    error_text(1, msg)
+}
+
+priv fn seq_unsupported_flag(s: str) -> JobResult {
+    let msg: str = "seq: unsupported flag '"
+    msg.push(s)
+    msg.push("'")
+    error_text(1, msg)
+}
+
+priv fn seq_command(a: Vec<str>) -> JobResult {
+    let argc = a.len()
+    let separator: str = "\n"
+    let equal_width = false
+    let i: u64 = 1
+    while i < argc {
+        let arg = a[i]
+        let is_number = if arg.len() > 1 {
+            let b = arg.byte(1)
+            (b >= 48 && b <= 57) || b == 46
+        } else { false }
+        if !arg.starts_with("-") || is_number { break }
+        i += 1
+        if arg == "--" { break }
+        if arg.starts_with("--separator=") {
+            separator = arg[12..arg.len()].clone()
+        } else if arg == "-s" || arg == "--separator" {
+            if i >= argc { return error_text(1, "seq: option requires an argument -- 's'") }
+            separator = a[i].clone()
+            i += 1
+        } else if arg == "-w" || arg == "--equal-width" {
+            equal_width = true
+        } else if arg.starts_with("-s") {
+            separator = arg[2..arg.len()].clone()
+        } else {
+            return seq_unsupported_flag(arg)
+        }
+    }
+    let operands = argc - i
+    let first_arg: str = "1"
+    let step_arg: str = "1"
+    let last_arg: str = ""
+    if operands == 0 {
+        return error_text(1, "seq: missing operand")
+    } else if operands == 1 {
+        last_arg = a[i].clone()
+    } else if operands == 2 {
+        first_arg = a[i].clone()
+        last_arg = a[i+1].clone()
+    } else if operands == 3 {
+        first_arg = a[i].clone()
+        step_arg = a[i+1].clone()
+        last_arg = a[i+2].clone()
+    } else {
+        return seq_extra_operand(a[i+3])
+    }
+    let scale = seq_decimals_of(first_arg)
+    let scale_step = seq_decimals_of(step_arg)
+    if scale_step > scale { scale = scale_step }
+    let scale_last = seq_decimals_of(last_arg)
+    if scale_last > scale { scale = scale_last }
+    let decimals = seq_decimals_of(first_arg)
+    if seq_decimals_of(step_arg) > decimals { decimals = seq_decimals_of(step_arg) }
+
+    let first_opt: Option<SeqNum> = seq_parse_scaled(first_arg, scale)
+    let .Some(first) = first_opt else { return seq_invalid_number(first_arg) }
+    let step_opt: Option<SeqNum> = seq_parse_scaled(step_arg, scale)
+    let .Some(step) = step_opt else { return seq_invalid_number(step_arg) }
+    let last_opt: Option<SeqNum> = seq_parse_scaled(last_arg, scale)
+    let .Some(last) = last_opt else { return seq_invalid_number(last_arg) }
+
+    if step.hi == 0 && step.lo == 0 { return error_text(1, "seq: invalid Zero increment value: '0'") }
+    let descending = step.hi < 0
+    let span = if descending { seq_add(first,seq_neg(last)) } else { seq_add(last,seq_neg(first)) }
+    if span.hi < 0 { return ok_text("") }
+
+    // Compute count and final value in at most 24 doublings.
+    let stride = if descending { seq_neg(step) } else { step }
+    let jumps: Vec<SeqNum> = []
+    let units: u64 = 1
+    while units <= 10000000 && seq_le(stride,span) {
+        jumps.push(stride)
+        stride = seq_add(stride,stride)
+        units *= 2
+    }
+    let count: u64 = 1
+    let distance = SeqNum {}
+    let j = jumps.len()
+    while j > 0 {
+        j -= 1
+        units /= 2
+        let candidate = seq_add(distance,jumps[j])
+        if seq_le(candidate,span) { distance = candidate; count += units }
+    }
+    if count > 10000000 { return error_text(1, "seq: more than 10000000 numbers are not supported by fastsh") }
+    let width: u64 = 0
+    if equal_width {
+        let end = seq_add(first,if descending { seq_neg(distance) } else { distance })
+        width = seq_scaled_text(first,scale,decimals).len()
+        let w = seq_scaled_text(end,scale,decimals).len()
+        if w > width { width = w }
+    }
+    let out: str = ""
+    let value = first
+    let n: u64 = 0
+    while n < count {
+        if n > 0 { out.push(separator) }
+        let text = seq_scaled_text(value,scale,decimals)
+        if text.len() < width {
+            let zeros = "00000000000000000000000000000000"
+            if value.hi < 0 { out.push("-") }
+            out.push(zeros[0..width-text.len()])
+            if value.hi < 0 { out.push(text[1..text.len()]) } else { out.push(text) }
+        } else { out.push(text) }
+        value = seq_add(value,step)
+        n += 1
+    }
+    out.push("\n")
+    ok_text(move out)
+}

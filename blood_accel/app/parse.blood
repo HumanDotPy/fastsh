@@ -8,6 +8,18 @@ priv struct Stage {
     discard_errors: bool = false
 }
 
+// A downstream command or file receives data without display decorations.
+// Put the default first so an explicit caller flag still takes precedence.
+priv fn data_output(mut args: Vec<str>) {
+    if args.is_empty() { return }
+    let flag = match args[0] {
+        "ls" => "--indicator-style=none",
+        "rg" => "--no-line-number",
+        _ => { return },
+    }
+    args.insert(1,move flag) catch { std.NotFound { .. } => { return } }
+}
+
 priv fn parse_stages(s: str) -> Option<Vec<Stage>> {
     let stages: Vec<Stage> = []
     let stage = Stage {}
@@ -18,6 +30,7 @@ priv fn parse_stages(s: str) -> Option<Vec<Stage>> {
         if b == 32 || b == 9 { i += 1; continue }
         if b == '|' {
             if input || stage.argv.is_empty() { return .None }
+            data_output(mut stage.argv)
             stages.push(move stage)
             stage = Stage {}
             i += 1

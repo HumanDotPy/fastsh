@@ -19,7 +19,7 @@ python scripts/test-blood.py $exe
 python scripts/parity-blood.py $exe
 ```
 
-For a side-by-side build use `./scripts/build-blood.ps1 -OutputDirectory target/blood-head`. The output path is relative to the repository root. Set `FASTSH_NATIVE_ONLY=1` and run `python scripts/compare-builtins.py --baseline target/base.exe --exe target/blood-head/fastsh.exe` with a Rust 3.2.0 reference. This checks 66 command examples and 36 additional cases including grouped find expressions, parallel xargs output, byte delimiters, numeric and version sorting, AWK aggregation and jq projections.
+For a side-by-side build use `./scripts/build-blood.ps1 -OutputDirectory target/blood-head`. The output path is relative to the repository root. Set `FASTSH_NATIVE_ONLY=1` and run `python scripts/compare-builtins.py --baseline target/base.exe --exe target/blood-head/fastsh.exe` with a Rust 3.2.0 reference. This checks 66 command examples and 78 additional cases covering grouped find expressions, parallel xargs output, byte delimiters, sorting, AWK aggregation, jq projections, fixed-point sequences, printf diagnostics, environment isolation, directory listings and pipeline status.
 
 The native `git rev-parse HEAD` path accepts a restricted set of injected transport keys. Other Git options and unrecognized overrides still use Git. The [benchmark notes](../docs/blood-benchmarks.md) describe the comparison.
 

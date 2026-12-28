@@ -111,7 +111,49 @@ jq -c 'sort_by(.n) | map(.name)' array.json
 sed -n '1,2s/a/A/gp' text
 rg -M 3 alpha text
 cut -d: -f2 words
-tr a-z A-Z <text""".splitlines()
+tr a-z A-Z <text
+seq -w -s, -2 3 13
+seq 1.20 -0.3 -.03
+seq 999999999999999999999999999997 999999999999999999999999999999
+seq 1 0 3
+seq 9 1
+printf '%#08x %+d %o %.2f\n' 31 7 12 3.125
+printf '%q\n' 'a b' 'x,y' '#hash' ''
+printf '%*.*s\n' 6 3 abcdef
+printf -v LABEL '%03d-%s' 3 item; echo "$LABEL"
+printf -vLABEL '%s' plain; echo "$LABEL"
+printf '%d\n' 42 08 12bad 9223372036854775808
+printf '%u\n' -1 18446744073709551616
+printf '%e %g %.4f' 123.5 3 0.5
+printf '%d %x' 0x20 020
+printf '%b' 'a\nb\cignored'
+printf '\n\nabc\n\n\n' | cat -nbs - text
+cat -n extra text
+echo new | tee -a text extra; cat text extra
+ls -Sr text empty extra
+ls -dF . text
+ls -R .
+ls -1r
+ls -S
+ls -dF . | cat
+mkdir sub; ls | cat
+mkdir sub; ls -p | cat
+rg alpha text | cat
+rg -n alpha text | cat
+rg alpha text >out; cat out
+du -b text extra
+du -sh text extra
+du -d0 .
+du -h
+du -s
+basename path/to/name.txt .txt
+dirname path/to/name.txt
+env -i ALPHA=a BETA=b printenv -0 BETA ALPHA
+env -i X=one env -u X printenv X
+false | true; echo "${PIPESTATUS[@]}"
+true | false | true; echo ${PIPESTATUS[1]}
+set -o pipefail; false | true; echo $?
+set -o pipefail; false | true""".splitlines()
 
 
 def run(exe: Path, folder: Path, script: str) -> tuple[int, str, str]:
@@ -136,7 +178,15 @@ def run(exe: Path, folder: Path, script: str) -> tuple[int, str, str]:
             env={**os.environ, "FASTSH_NO_METRICS": "1"},
         )
         reply = json.loads(proc.stdout)
-        expected = {"false": 1, "exit 7": 7}.get(script, 0)
+        expected = {
+            "false": 1,
+            "exit 7": 7,
+            "seq 1 0 3": 1,
+            r"printf '%d\n' 42 08 12bad 9223372036854775808": 1,
+            r"printf '%u\n' -1 18446744073709551616": 1,
+            "env -i X=one env -u X printenv X": 1,
+            "set -o pipefail; false | true": 1,
+        }.get(script, 0)
         if reply["timed_out"] or proc.returncode != expected or reply["exit_code"] != expected:
             raise RuntimeError(f"{exe.name} failed on {script!r} (expected {expected})")
         return proc.returncode, reply["stdout"], reply["stderr"]

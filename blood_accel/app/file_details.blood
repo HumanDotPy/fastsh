@@ -5,6 +5,7 @@ priv struct FileDetails {
     inode: u64 = 0
     device: u32 = 0
     blocks: u64 = 0
+    end_of_file: u64 = 0
     created: i64 = 0
     accessed: i64 = 0
     changed: i64 = 0
@@ -34,6 +35,7 @@ priv fn file_details(path: str) -> Option<FileDetails> needs { FileApi } {
         inode: (id[11].to_u64() << 32) | id[12].to_u64(), device: id[7],
         readonly: (id[0] & 1) != 0, created: unix_nanos(basic[0]),
         accessed: unix_nanos(basic[1]), changed: unix_nanos(basic[3]),
+        end_of_file: allocation[1],
         blocks: bytes/1024 + (if bytes%1024 == 0 { 0 } else { 1 })
     })
 }

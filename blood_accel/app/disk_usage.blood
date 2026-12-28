@@ -1,0 +1,273 @@
+namespace fastsh_blood
+
+// Native disk_usage, mirroring src/builtins_text.rs run_du_sync.
+
+priv struct DuOptions {
+    summarize: bool = false
+    bytes: bool = false
+    human: bool = false
+    help: bool = false
+    has_depth: bool = false
+    max_depth: u64 = 0
+    paths: Vec<str> = []
+}
+
+priv struct DuRow {
+    path: str
+    bytes: u64
+}
+
+priv struct DuState {
+    rows: Vec<DuRow> = []
+    root: str
+    cwd: str
+    err: str = ""
+    code: u8 = 0
+}
+
+priv fn du_parse_depth(text: str) -> Option<u64> {
+    let result: Option<u64> = try std.num.parse_u64(text)
+    result
+}
+
+priv fn du_options(a: Vec<str>) -> Option<DuOptions> {
+    let opts = DuOptions {}
+    let flags = true
+    let i: u64 = 1
+    while i < a.len() {
+        let arg = a[i].clone()
+        i += 1
+        if !flags || arg == "-" || !arg.starts_with("-") {
+            opts.paths.push(arg.clone())
+            continue
+        }
+        if arg == "--" { flags = false; continue }
+        if arg == "--help" { opts.help = true; continue }
+        if arg == "--summarize" { opts.summarize = true; continue }
+        if arg == "--bytes" { opts.bytes = true; opts.human = false; continue }
+        if arg == "--human-readable" { opts.human = true; opts.bytes = false; continue }
+        if arg == "--max-depth" {
+            if i >= a.len() { return .None }
+            let v = a[i].clone()
+            i += 1
+            let .Some(n) = du_parse_depth(v) else { return .None }
+            opts.has_depth = true
+            opts.max_depth = n
+            continue
+        }
+        if arg.starts_with("--max-depth=") {
+            let v = arg[12..arg.len()].clone()
+            let .Some(n) = du_parse_depth(v) else { return .None }
+            opts.has_depth = true
+            opts.max_depth = n
+            continue
+        }
+        if arg.starts_with("--") { return .None }
+        let pos: u64 = 1
+        while pos < arg.len() {
+            let ch = arg.byte(pos)
+            pos += 1
+            if ch == 115 { opts.summarize = true; continue }
+            if ch == 98 { opts.bytes = true; opts.human = false; continue }
+            if ch == 104 { opts.human = true; opts.bytes = false; continue }
+            if ch == 100 {
+                if pos < arg.len() {
+                    let v = arg[pos..arg.len()].clone()
+                    let .Some(n) = du_parse_depth(v) else { return .None }
+                    opts.has_depth = true
+                    opts.max_depth = n
+                    pos = arg.len()
+                } else {
+                    if i >= a.len() { return .None }
+                    let v = a[i].clone()
+                    i += 1
+                    let .Some(n) = du_parse_depth(v) else { return .None }
+                    opts.has_depth = true
+                    opts.max_depth = n
+                }
+                continue
+            }
+            return .None
+        }
+    }
+    .Some(move opts)
+}
+
+priv fn du_drive_upper(s: str) -> str {
+    if s.len() >= 2 && s.byte(1) == 58 {
+        let b = s.byte(0)
+        if b >= 97 && b <= 122 {
+            let upper = std.text.ascii_upper_str(s[0..1].clone())
+            return "${upper}${s[1..s.len()].clone()}"
+        }
+    }
+    s.clone()
+}
+
+priv fn du_trim(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end-1) == 47 {
+        if end == 3 && p.byte(1) == 58 { break }
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+priv fn du_display(cwd: str, path: str) -> str {
+    let base = du_trim(du_drive_upper(cwd.replace("\\", "/")))
+    let target = du_trim(du_drive_upper(path.replace("\\", "/")))
+    if target == base { return "." }
+    let prefix = if base.ends_with("/") { base.clone() } else { "${base}/" }
+    if target.starts_with(prefix) {
+        return target[prefix.len()..target.len()].clone()
+    }
+    move target
+}
+
+priv fn du_size(bytes: u64) -> str {
+    let whole = bytes / 1024
+    if bytes % 1024 != 0 { whole += 1 }
+    "${whole}"
+}
+
+priv fn du_human(bytes: u64) -> str {
+    let unit: u64 = 0
+    let denom: u64 = 1
+    while unit < 4 && bytes > denom * 1023 {
+        denom *= 1024
+        unit += 1
+    }
+    let suffix = match unit {
+        1 => "K", 2 => "M", 3 => "G", 4 => "T", _ => "",
+    }
+    let q = bytes / denom
+    let r = bytes % denom
+    let whole = if r == 0 { q } else { q + 1 }
+    let r10 = r * 10
+    let frac = r10 / denom
+    let rem = r10 % denom
+    let ceil10 = q * 10 + frac + (if rem == 0 { 0 } else { 1 })
+    if unit == 0 || ceil10 >= 100 {
+        return "${whole}${suffix}"
+    }
+    "${ceil10 / 10}.${ceil10 % 10}${suffix}"
+}
+
+priv fn du_depth_ok(has_limit: bool, limit: u64, depth: u64) -> bool {
+    if !has_limit { return true }
+    depth <= limit
+}
+
+priv fn du_walk(
+    dir_path: str,
+    depth: u64,
+    has_limit: bool,
+    limit: u64,
+    summary_only: bool,
+    mut state: DuState,
+) -> u64 needs { std.sys.Fs } {
+    if depth > 256 { state.code = 1; state.err.push("du: directory nesting limit exceeded\n"); return 0 }
+    let total: u64 = 0
+    let entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { .. } => {
+            let shown = du_drive_upper(du_display(state.cwd, dir_path))
+            state.err.push("du: $shown: cannot read directory\n")
+            state.code = 1
+            if !summary_only && du_depth_ok(has_limit, limit, depth) {
+                state.rows.push(DuRow { path: dir_path.clone(), bytes: 0 })
+            }
+            return 0
+        }
+    }
+    let sep = if dir_path.ends_with("/") { "" } else { "/" }
+    for e in entries {
+        let child = "$dir_path$sep${e.name}"
+        if !state.root.is_empty() && !file_allowed(state.root, state.cwd, child) {
+            continue
+        }
+        let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(child)
+        let .Some(st) = info else {
+            let shown = du_drive_upper(du_display(state.cwd, child))
+            state.err.push("du: $shown: cannot stat file\n")
+            state.code = 1
+            continue
+        }
+        if st.kind == .Dir {
+            total += du_walk(child, depth + 1, has_limit, limit, summary_only, mut state)
+        } else if st.kind == .File {
+            total += st.len
+        }
+    }
+    if !summary_only && du_depth_ok(has_limit, limit, depth) {
+        state.rows.push(DuRow { path: dir_path.clone(), bytes: total })
+    }
+    total
+}
+
+priv fn du_command(a: Vec<str>, cwd: str) -> JobResult needs { Workspace, std.sys.Fs } {
+    if a.is_empty() { return error_text(1, "du: invalid option or argument") }
+    let .Some(opts) = du_options(a) else {
+        return error_text(1, "du: invalid option or argument")
+    }
+    if opts.help {
+        return ok_text("Usage: du [OPTIONS] [PATH...]\n\nEstimate file and directory space usage.\n\nOptions:\n  -s, --summarize       display only a total for each argument\n  -h, --human-readable  print sizes in human readable format\n  -d, --max-depth N     limit directory depth\n      --help            display this help\n")
+    }
+    let summarize = opts.summarize
+    let human = opts.human
+    let has_limit = opts.has_depth
+    let limit = opts.max_depth
+    let root = Workspace.root()
+    let out: str = ""
+    let err: str = ""
+    let code: u8 = 0
+    if opts.paths.is_empty() { opts.paths.push(".") }
+    for p in opts.paths {
+        if !root.is_empty() && !file_allowed(root, cwd, p) {
+            err.push("du: $p: denied by root fence\n")
+            code = 1
+            continue
+        }
+        let p_disp = du_drive_upper(p.replace("\\", "/"))
+        let root_path = full_path(cwd, p).replace("\\", "/")
+        let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(root_path)
+        let .Some(st) = info else {
+            err.push("du: $p: No such file or directory\n")
+            code = 1
+            continue
+        }
+        if st.kind != .Dir {
+            let sz = st.len
+            let disp = if opts.bytes { "$sz" } else if human { du_human(sz) } else { du_size(sz) }
+            out.push("${disp}\t${p_disp}\n")
+            continue
+        }
+        let summary_only = summarize || (has_limit && limit == 0)
+        let walk = DuState { root: root.clone(), cwd: cwd.clone() }
+        root_path = (std.sys.Fs.resolve(root_path) ?? root_path).replace("\\","/")
+        let total = du_walk(root_path, 0, has_limit, limit, summary_only, mut walk)
+        if !walk.err.is_empty() {
+            err.push(walk.err)
+            if walk.code != 0 { code = walk.code }
+        }
+        if summarize {
+            let disp = if opts.bytes { "$total" } else if human { du_human(total) } else { du_size(total) }
+            out.push("$disp\t$p_disp\n")
+            continue
+        }
+        if summary_only {
+            walk.rows.push(DuRow { path: move root_path, bytes: total })
+        }
+        walk.rows.sort_by { a, b => a.path.cmp(b.path) }
+        for row in walk.rows {
+            let path = row.path
+            let sz = row.bytes
+            let label_text = du_display(cwd,path)
+            let disp = if opts.bytes { "$sz" } else if human { du_human(sz) } else { du_size(sz) }
+            out.push("${disp}\t${label_text}\n")
+        }
+    }
+    if code == 0 {
+        return ok_text(move out)
+    }
+    JobResult { stdout: move out, stderr: move err, exit_code: code }
+}

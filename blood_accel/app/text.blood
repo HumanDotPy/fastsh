@@ -53,13 +53,9 @@ priv fn line_tools(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs
             let .Some(s) = Workspace.read(read_path(cwd, a[i])) else { return .None }
             out.push(s)
         }
-        if name == "compact" && !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+        if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
     }
-    if name == "compact" {
-        let folded = if files { compact_log(out) } else { compact_log(stdin) }
-        if !folded.is_empty() && !folded.ends_with("\n") { folded.push("\n") }
-        return .Some(ok_text(move folded))
-    }
-    if !files { return .Some(ok_text(stdin.clone())) }
-    .Some(ok_text(move out))
+    let folded = if files { compact_log(out) } else { compact_log(stdin) }
+    if !folded.is_empty() && !folded.ends_with("\n") { folded.push("\n") }
+    .Some(ok_text(move folded))
 }

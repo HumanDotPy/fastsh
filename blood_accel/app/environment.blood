@@ -1,0 +1,149 @@
+namespace fastsh_blood
+
+priv fn print_environment(env: std.sys.EnvMap, names: Vec<str>, sep: str) -> JobResult {
+    let r = JobResult {}
+    if names.is_empty() {
+        let keys: Vec<str> = Vec.with_capacity(env.len())
+        for entry in env.entries_bytes() {
+            let key = entry.key.to_str() ?? ""
+            if !key.is_empty() { keys.push(move key) }
+        }
+        keys.sort()
+        for key in keys {
+            let value = env.get(key) ?? ""
+            r.stdout.push("$key=$value$sep")
+        }
+    } else {
+        for key in names {
+            if env.get(key) is .Some(value) { r.stdout.push(value); r.stdout.push(sep) }
+            else { r.exit_code = 1 }
+        }
+    }
+    r
+}
+
+priv fn printenv_command(env: std.sys.EnvMap, a: Vec<str>) -> JobResult {
+    let sep = "\n"
+    let flags = true
+    let names: Vec<str> = []
+    for i in 1..a.len() {
+        let arg = a[i]
+        if !flags || !arg.starts_with("-") || arg == "-" { names.push(arg.clone()); continue }
+        match arg {
+            "--" => flags = false,
+            "-0" | "--null" => sep = "\u{0}",
+            "-h" | "--help" => { return ok_text("Usage: printenv [OPTIONS] [VARIABLE...]\nPrint environment variables.\n  -0, --null\n") },
+            _ => { return error_text(1,"printenv: invalid option '$arg'") },
+        }
+    }
+    print_environment(env,names,sep)
+}
+
+priv fn env_prefix(a: Vec<str>, mut pos: u64, mut vars: std.sys.EnvMap) -> Option<JobResult> needs { std.sys.Fs } {
+    while pos < a.len() {
+        let arg = a[pos]
+        if !arg.starts_with("-") || arg == "-" { break }
+        pos += 1
+        if arg == "--" { break }
+        if arg == "-h" || arg == "--help" {
+            return .Some(ok_text("Usage: env [OPTIONS] [NAME=VALUE]... [COMMAND [ARG]...]\nSet the environment for a command.\n  -i, --ignore-environment\n  -u, --unset NAME\n"))
+        }
+        if arg == "-i" || arg == "--ignore-environment" {
+            vars = std.sys.EnvMap.empty_in(vars.case_mode())
+            continue
+        }
+        let key = if arg == "-u" || arg == "--unset" {
+            if pos == a.len() { return .Some(error_text(1,"env: missing variable name")) }
+            pos += 1
+            a[pos-1].clone()
+        } else if arg.starts_with("--unset=") { arg[8..arg.len()].clone() }
+        else if arg.starts_with("-u") { arg[2..arg.len()].clone() }
+        else { return .Some(error_text(1,"env: invalid option '$arg'")) }
+        vars = std.sys.EnvMap.unset(std.mem.replace(mut vars,std.sys.EnvMap.empty()),key)
+    }
+    while pos < a.len() {
+        let arg = a[pos]
+        let eq = arg.find("=") ?? arg.len()
+        if eq == arg.len() { break }
+        let key = arg[0..eq].clone()
+        let value = native_env_value(key,arg[eq+1..arg.len()].clone())
+        vars = std.sys.EnvMap.set(std.mem.replace(mut vars,std.sys.EnvMap.empty()),key,value) catch {
+            std.Malformed { .. } => { return .Some(error_text(1,"env: invalid assignment")) }
+        }
+        pos += 1
+    }
+    if pos == a.len() { return .Some(print_environment(vars,[],"\n")) }
+    .None
+}
+
+@derive(Copy)
+priv struct TimeReport {
+    start: u64
+    posix: bool
+}
+
+priv fn timed_result(move r: JobResult, reports: Vec<TimeReport>) -> JobResult needs { std.sys.Clock } {
+    let n = reports.len()
+    while n > 0 {
+        n -= 1
+        let elapsed = std.sys.Clock.now()-reports[n].start
+        if reports[n].posix {
+            let seconds = std.text.fmt_f64_fixed_ties_even(elapsed.to_f64()/1000000000.0,3)
+            r.stderr.push("real $seconds\nuser 0.000\nsys 0.000\n")
+        } else {
+            r.stderr.push("real\t${elapsed/1000000}ms\nuser\t0ms\nsys\t0ms\n")
+        }
+    }
+    move r
+}
+
+// Strip nested wrappers without re-parsing the arguments as shell text.
+// Scope environment edits to this command and validate the final argv.
+priv fn wrapped_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, ms: u64, has_input: bool)
+    -> Option<JobResult> needs { Workspace, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let reports: Vec<TimeReport> = []
+    let vars = env.clone()
+    let pos: u64 = 0
+    while pos < a.len() && (a[pos] == "env" || a[pos] == "time") {
+        let name = a[pos]
+        pos += 1
+        if name == "env" {
+            if env_prefix(a,mut pos,mut vars) is .Some(r) { return .Some(timed_result(move r,reports)) }
+        } else {
+            let posix = false
+            while pos < a.len() && a[pos].starts_with("-") {
+                let flag = a[pos]
+                pos += 1
+                if flag == "--" { break }
+                if flag == "-p" || flag == "--portability" { posix = true; continue }
+                if flag == "-h" || flag == "--help" {
+                    return .Some(ok_text("Usage: time [-p] [--] COMMAND [ARG]...\nTime a command and report elapsed wall-clock time on stderr.\n"))
+                }
+                return .Some(error_text(2,"time: invalid option '$flag'"))
+            }
+            if pos == a.len() { return .Some(error_text(2,"time: missing command")) }
+            reports.push(TimeReport { start: std.sys.Clock.now(), posix: posix })
+        }
+    }
+    let argv = a.slice(pos,a.len())
+    let root = Workspace.root()
+    if !root.is_empty() && !stage_allowed(Stage { argv: argv.clone() },cwd,root) {
+        return .Some(error_text(1,"fastsh: denied by root fence"))
+    }
+    let tool = argv[0]
+    let row = if tool == "xargs" { xargs_command(vars,argv,cwd,stdin,ms) }
+    else if tool == "find" { find_command(vars,argv,cwd,ms) }
+    else if builtin_name(tool) || tool == "egrep" || tool == "fgrep" {
+        let .Some(r) = local_leaf(vars,argv,cwd,stdin,ms,has_input)? else { return .None }
+        move r
+    } else {
+        if has_input || !root.is_empty() { return .None }
+        let cmd = std.sys.argv_command(argv)
+        cmd.env = .Some(command_env(vars))
+        std.sys.in_dir(mut cmd,cwd)
+        std.sys.timeout(mut cmd,std.num.min(ms,86400000)*1000000)
+        child(cmd)
+    }
+    Workspace.reset()
+    .Some(timed_result(move row,reports))
+}

@@ -19,12 +19,10 @@ priv fn producer_output(words: Vec<str>, mut vars: Variables) -> str from {} fai
         return move result.stdout
     }
     if args[0] == "echo" { return "${tail_args(args, 1)}\n" }
-    if args[0] == "seq" && args.len() == 2 {
-        let last = std.num.parse_u64(args[1]) ?? 1000001
-        if last > 1000000 { fail Unsupported {} }
-        let result: str = ""
-        for k in 1..last+1 { result.push("$k\n") }
-        return move result
+    if args[0] == "seq" {
+        let result = seq_command(args)
+        if result.exit_code != 0 { fail Unsupported {} }
+        return move result.stdout
     }
     fail Unsupported {}
 }

@@ -1,0 +1,545 @@
+namespace fastsh_blood
+
+// Native listing (`ls`), mirroring src/shell/fs_ops.rs run_ls_sync.
+
+@derive(Copy)
+priv struct LsOpts {
+    all: bool = false
+    almost_all: bool = false
+    long: bool = false
+    human: bool = false
+    recursive: bool = false
+    reverse: bool = false
+    sort_size: bool = false
+    sort_time: bool = false
+    dir_only: bool = false
+    classify: bool = false
+    slash: bool = false
+}
+
+priv struct LsEntry {
+    name: str = ""
+    path: str = ""
+    is_dir: bool = false
+    is_sym: bool = false
+    len: u64 = 0
+    modified_ns: i64 = 0
+}
+
+priv struct LsDir {
+    display: str = ""
+    path: str = ""
+}
+
+priv struct LsState {
+    opts: LsOpts = LsOpts {}
+    root: str = ""
+    cwd: str = ""
+    owner: str = "user"
+    now_ns: i64 = 0
+    out: str = ""
+    err: str = ""
+    code: u8 = 0
+    visited: Map<str, bool> = Map.new()
+}
+
+priv struct LsParsed {
+    opts: LsOpts = LsOpts {}
+    targets: Vec<str> = []
+    error: str = ""
+}
+
+priv fn ls_parse(a: Vec<str>) -> LsParsed {
+    let opts = LsOpts {}
+    let targets: Vec<str> = []
+    let err: str = ""
+    let flags = true
+    let seen_one = false
+    let last_is_long = true
+    // 0 = unset, 1 = classify, 2 = slash, 3 = file-type, 4 = none.
+    let style: u8 = 0
+    let i: u64 = 1
+    while i < a.len() {
+        let arg = a[i]
+        i += 1
+        if !flags || arg == "-" || !arg.starts_with("-") {
+            targets.push(arg.clone())
+            continue
+        }
+        if arg == "--" { flags = false; continue }
+        if arg.starts_with("--") {
+            if arg == "--all" { opts.all = true; continue }
+            if arg == "--almost-all" { opts.almost_all = true; continue }
+            if arg == "--long" { opts.long = true; continue }
+            if arg == "--one" { seen_one = true; continue }
+            if arg == "--human" || arg == "--human-readable" { opts.human = true; continue }
+            if arg == "--recursive" { opts.recursive = true; continue }
+            if arg == "--reverse" { opts.reverse = true; continue }
+            if arg == "--sort_size" || arg == "--sort-size" { opts.sort_size = true; continue }
+            if arg == "--sort_time" || arg == "--sort-time" { opts.sort_time = true; continue }
+            if arg == "--dir_only" || arg == "--dir-only" || arg == "--directory" {
+                opts.dir_only = true
+                continue
+            }
+            if arg == "--classify" { style = 1; continue }
+            if arg == "--slash" { style = 2; continue }
+            if arg == "--indicator-style" {
+                if i >= a.len() {
+                    err = "ls: option '--indicator-style' requires an argument"
+                    break
+                }
+                let v = a[i]
+                i += 1
+                if v == "classify" { style = 1 }
+                else if v == "slash" { style = 2 }
+                else if v == "file-type" { style = 3 }
+                else if v == "none" { style = 4 }
+                else {
+                    err = "ls: invalid argument '$v' for '--indicator-style'"
+                    break
+                }
+                continue
+            }
+            if arg.starts_with("--indicator-style=") {
+                let v = arg[18..arg.len()]
+                if v == "classify" { style = 1 }
+                else if v == "slash" { style = 2 }
+                else if v == "file-type" { style = 3 }
+                else if v == "none" { style = 4 }
+                else {
+                    err = "ls: invalid argument '$v' for '--indicator-style'"
+                    break
+                }
+                continue
+            }
+            err = "ls: unrecognized option '$arg'"
+            break
+        }
+        let pos: u64 = 1
+        while pos < arg.len() {
+            let ch = arg.byte(pos)
+            pos += 1
+            if ch == 97 { opts.all = true; continue }
+            if ch == 65 { opts.almost_all = true; continue }
+            if ch == 108 { opts.long = true; last_is_long = true; continue }
+            if ch == 49 { seen_one = true; last_is_long = false; continue }
+            if ch == 104 { opts.human = true; continue }
+            if ch == 82 { opts.recursive = true; continue }
+            if ch == 114 { opts.reverse = true; continue }
+            if ch == 83 { opts.sort_size = true; continue }
+            if ch == 116 { opts.sort_time = true; continue }
+            if ch == 100 { opts.dir_only = true; continue }
+            if ch == 70 { style = 1; continue }
+            if ch == 112 { style = 2; continue }
+            err = "ls: invalid option '$arg'"
+            break
+        }
+        if !err.is_empty() { break }
+    }
+    if err.is_empty() {
+        if opts.long && seen_one { opts.long = last_is_long }
+        opts.classify = style == 1
+        opts.slash = style == 2 || style == 3 || (style == 0 && !opts.dir_only)
+        if targets.is_empty() { targets.push(".") }
+    }
+    LsParsed { opts: opts, targets: move targets, error: move err }
+}
+
+priv fn ls_ascii_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+priv fn ls_cmp_ci(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let x = ls_ascii_lower(a.byte(i))
+        let y = ls_ascii_lower(b.byte(i))
+        if x < y { return -1 }
+        if x > y { return 1 }
+        i += 1
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+priv fn ls_cmp_bytes(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y { return -1 }
+        if x > y { return 1 }
+        i += 1
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+priv fn ls_cmp(
+    a_name: str,
+    a_len: u64,
+    a_mod: i64,
+    b_name: str,
+    b_len: u64,
+    b_mod: i64,
+    opts: LsOpts,
+) -> i64 {
+    let ord: i64 = 0
+    if opts.sort_size {
+        if a_len > b_len { ord = -1 }
+        else if a_len < b_len { ord = 1 }
+        else { ord = ls_cmp_bytes(a_name, b_name) }
+    } else if opts.sort_time {
+        if a_mod > b_mod { ord = -1 }
+        else if a_mod < b_mod { ord = 1 }
+        else { ord = ls_cmp_bytes(a_name, b_name) }
+    } else {
+        ord = ls_cmp_ci(a_name, b_name)
+    }
+    if opts.reverse { -ord } else { ord }
+}
+
+priv fn ls_pad_left(s: str, width: u64) -> str {
+    let out: str = ""
+    while out.len() + s.len() < width { out.push(" ") }
+    out.push(s)
+    move out
+}
+
+priv fn ls_trim_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end-1) == 47 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn ls_month(m: str) -> str {
+    if m == "01" { return "Jan" }
+    if m == "02" { return "Feb" }
+    if m == "03" { return "Mar" }
+    if m == "04" { return "Apr" }
+    if m == "05" { return "May" }
+    if m == "06" { return "Jun" }
+    if m == "07" { return "Jul" }
+    if m == "08" { return "Aug" }
+    if m == "09" { return "Sep" }
+    if m == "10" { return "Oct" }
+    if m == "11" { return "Nov" }
+    if m == "12" { return "Dec" }
+    "???"
+}
+
+priv fn ls_format_mtime(ns: i64, now_ns: i64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ns }
+    let local = std.time.local(t) ?? std.time.utc(t)
+    let stamp = std.time.format_civil(local, "%Y-%m-%d %H:%M:%S")
+    if stamp.len() < 19 { return "??? ?? ??:??" }
+    let year = ls_pad_left(stamp[0..4], 5)
+    let mon = ls_month(stamp[5..7])
+    let day_raw = stamp[8..10]
+    let day_trim = if day_raw.byte(0) == 48 { stamp[9..10] } else { day_raw }
+    let day = ls_pad_left(day_trim, 2)
+    let hour = stamp[11..13]
+    let min = stamp[14..16]
+    let recent = ns <= now_ns && ns > now_ns - 15778476000000000
+    if recent {
+        return "$mon $day $hour:$min"
+    }
+    "$mon $day $year"
+}
+
+priv fn ls_human_size(bytes: u64) -> str {
+    let units = ["B", "K", "M", "G", "T"]
+    let unit: u64 = 0
+    let divisor: u64 = 1
+    while unit < 4 && bytes >= divisor * 1024 {
+        divisor *= 1024
+        unit += 1
+    }
+    if unit == 0 {
+        return "${bytes}B"
+    }
+    let whole = bytes / divisor
+    let rem = bytes % divisor
+    let tenth = (rem * 10 + divisor / 2) / divisor
+    let whole_adj = whole
+    let tenth_adj = tenth
+    if tenth_adj >= 10 {
+        whole_adj += 1
+        tenth_adj -= 10
+    }
+    "$whole_adj.$tenth_adj${units[unit]}"
+}
+
+priv fn ls_is_executable(name: str) -> bool {
+    let start: u64 = 0
+    let k: u64 = 0
+    while k < name.len() {
+        let b = name.byte(k)
+        if b == 47 || b == 92 { start = k + 1 }
+        k += 1
+    }
+    let dot = name.len()
+    let m: u64 = start
+    while m < name.len() {
+        if name.byte(m) == 46 { dot = m }
+        m += 1
+    }
+    if dot >= name.len() || dot == start { return false }
+    let ext = std.text.lower(name[dot+1..name.len()])
+    ext == "exe" || ext == "cmd" || ext == "bat" || ext == "com" || ext == "ps1"
+}
+
+priv fn ls_format_entry(
+    name: str,
+    path: str,
+    is_dir: bool,
+    entry_is_sym: bool,
+    len: u64,
+    modified_ns: i64,
+    opts: LsOpts,
+    owner: str,
+    now_ns: i64,
+) -> str needs { Workspace, std.sys.Clock } {
+    let is_sym = (opts.long || opts.classify) && entry_is_sym
+    let suffix = if opts.classify {
+        if is_sym {
+            "@"
+        } else if is_dir {
+            "/"
+        } else if ls_is_executable(name) {
+            "*"
+        } else {
+            ""
+        }
+    } else if opts.slash && is_dir {
+        "/"
+    } else {
+        ""
+    }
+    if !opts.long {
+        return "$name$suffix\n"
+    }
+    let kind = if is_dir { "d" } else if is_sym { "l" } else { "-" }
+    let readonly = false
+    let size = len
+    if Workspace.details(path) is .Some(info) {
+        readonly = info.readonly
+        if is_dir { size = info.end_of_file }
+    }
+    let ro = if readonly { "r-x" } else { "rwx" }
+    let size_str = if opts.human { ls_human_size(size) } else { "$size" }
+    let size_pad = ls_pad_left(size_str, 8)
+    let mtime = ls_format_mtime(modified_ns, now_ns)
+    "$kind$ro$ro$ro 1 $owner group $size_pad $mtime $name$suffix\n"
+}
+
+priv fn ls_list_dir(
+    move state_in: LsState, depth: u64,
+    display: str,
+    dir_path: str,
+    show_header: bool,
+) -> LsState needs { Workspace, std.sys.Fs, std.sys.Clock } {
+    let state = move state_in
+    let opts = state.opts
+    let root = state.root
+    let cwd = state.cwd
+    if opts.recursive {
+        let canon = std.sys.Fs.resolve(dir_path) ?? dir_path
+        let ci = std.text.lower(canon)
+        if state.visited.contains(ci) { return move state }
+        state.visited.insert(move ci,true)
+        if depth > 128 {
+            state.err.push("ls: $display: directory nesting too deep\n")
+            state.code = 1
+            return move state
+        }
+    }
+    if show_header { state.out.push("$display:\n") }
+    let listing = std.sys.Fs.list(dir_path) catch { std.sys.IoError { .. } => {
+        state.err.push("ls: cannot open '$display': cannot read directory\n")
+        if state.code < 1 { state.code = 1 }
+        return move state
+    } }
+    let entries: Vec<LsEntry> = []
+    if opts.all && !opts.almost_all {
+        if root.is_empty() || file_allowed(root, cwd, dir_path) {
+            let dot_meta: Option<std.sys.Stat> = try std.sys.Fs.stat(dir_path)
+            if dot_meta is .Some(st) {
+                let dot_link: Option<std.sys.Stat> = try std.sys.Fs.lstat(dir_path)
+                let dot_sym = if dot_link is .Some(info) { info.kind == .Symlink } else { false }
+                entries.push(LsEntry {
+                    name: ".",
+                    path: dir_path.clone(),
+                    is_dir: st.kind == .Dir,
+                    is_sym: dot_sym,
+                    len: st.len,
+                    modified_ns: st.modified.ns,
+                })
+            }
+        }
+        let parent_path = full_path(dir_path, "..")
+        if root.is_empty() || file_allowed(root, cwd, parent_path) {
+            let parent_meta: Option<std.sys.Stat> = try std.sys.Fs.stat(parent_path)
+            if parent_meta is .Some(st) {
+                let parent_link: Option<std.sys.Stat> = try std.sys.Fs.lstat(parent_path)
+                let parent_sym = if parent_link is .Some(info) { info.kind == .Symlink } else { false }
+                entries.push(LsEntry {
+                    name: "..",
+                    path: parent_path.clone(),
+                    is_dir: st.kind == .Dir,
+                    is_sym: parent_sym,
+                    len: st.len,
+                    modified_ns: st.modified.ns,
+                })
+            }
+        }
+    }
+    for e in listing {
+        let name = e.name.clone()
+        if !opts.all && !opts.almost_all && name.starts_with(".") { continue }
+        let epath = full_path(dir_path, name)
+        if !root.is_empty() && !file_allowed(root, cwd, epath) { continue }
+        if !opts.long && !opts.sort_size && !opts.sort_time {
+            entries.push(LsEntry { name: move name, path: move epath, is_dir: e.kind == .Dir, is_sym: e.kind == .Symlink })
+            continue
+        }
+        let entry_meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(epath)
+        if entry_meta is .Some(st) {
+            entries.push(LsEntry {
+                name: name.clone(),
+                path: epath.clone(),
+                is_dir: st.kind == .Dir,
+                is_sym: st.kind == .Symlink,
+                len: st.len,
+                modified_ns: st.modified.ns,
+            })
+        }
+    }
+    let subdirs: Vec<LsDir> = []
+    entries.sort_by { x,y =>
+        let ord = ls_cmp(x.name,x.len,x.modified_ns,y.name,y.len,y.modified_ns,opts)
+        ord.cmp(0)
+    }
+    for entry in entries {
+        let name = entry.name
+        let epath = entry.path
+        let is_dir = entry.is_dir
+        let is_sym = entry.is_sym
+        let len = entry.len
+        let modified_ns = entry.modified_ns
+        let line = ls_format_entry(
+            name,
+            epath,
+            is_dir,
+            is_sym,
+            len,
+            modified_ns,
+            opts,
+            state.owner,
+            state.now_ns,
+        )
+        state.out.push(line)
+        if opts.recursive && is_dir && name != "." && name != ".." {
+            if is_sym { continue }
+            let trimmed = ls_trim_slash(display)
+            let sub_disp = if display == "." { name.clone() } else { "${trimmed}/$name" }
+            subdirs.push(LsDir { display: sub_disp.clone(), path: epath.clone() })
+        }
+    }
+    for sub in subdirs {
+        state.out.push("\n")
+        state = ls_list_dir(move state, depth+1, sub.display, sub.path, true)
+    }
+    move state
+}
+
+priv fn list_command_files(
+    env: std.sys.EnvMap,
+    a: Vec<str>,
+    cwd: str,
+) -> JobResult needs { Workspace, std.sys.Fs, std.sys.Clock } {
+    let parsed = ls_parse(a)
+    if !parsed.error.is_empty() {
+        return error_text(2, parsed.error)
+    }
+    let opts = parsed.opts
+    let target_count = parsed.targets.len()
+    let now = std.sys.Clock.wall()
+    let state = LsState {}
+    state.opts = opts
+    state.root = Workspace.root().clone()
+    state.cwd = cwd.clone()
+    state.owner = (env.get("USERNAME") ?? "user").clone()
+    state.now_ns = now.ns
+    let root = state.root
+    let files: Vec<LsEntry> = []
+    let dirs: Vec<LsDir> = []
+    for t in parsed.targets {
+        if !root.is_empty() && !file_allowed(root, cwd, t) {
+            state.err.push("ls: $t: denied by root fence\n")
+            state.code = 2
+            continue
+        }
+        let path = full_path(cwd, t)
+        let target_meta: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if target_meta is .Some(st) {
+            if opts.dir_only || st.kind != .Dir {
+                let is_sym = if opts.long || opts.classify {
+                    let link: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+                    if link is .Some(info) { info.kind == .Symlink } else { false }
+                } else {
+                    false
+                }
+                files.push(LsEntry {
+                    name: t.clone(),
+                    path: path.clone(),
+                    is_dir: st.kind == .Dir,
+                    is_sym: is_sym,
+                    len: st.len,
+                    modified_ns: st.modified.ns,
+                })
+            } else {
+                dirs.push(LsDir { display: t.clone(), path: path.clone() })
+            }
+        } else {
+            state.err.push("ls: cannot access '$t': cannot stat file\n")
+            state.code = 2
+        }
+    }
+    files.sort_by { x,y =>
+        let ord = ls_cmp(x.name,x.len,x.modified_ns,y.name,y.len,y.modified_ns,opts)
+        ord.cmp(0)
+    }
+    for entry in files {
+        let line = ls_format_entry(
+            entry.name,
+            entry.path,
+            entry.is_dir,
+            entry.is_sym,
+            entry.len,
+            entry.modified_ns,
+            opts,
+            state.owner,
+            state.now_ns,
+        )
+        state.out.push(line)
+    }
+    let show_headers = target_count > 1 || opts.recursive
+    let di: u64 = 0
+    while di < dirs.len() {
+        if files.len() > 0 || di > 0 { state.out.push("\n") }
+        state = ls_list_dir(move state, 0, dirs[di].display, dirs[di].path, show_headers)
+        di += 1
+    }
+    let out = std.mem.take(mut state.out)
+    let err = std.mem.take(mut state.err)
+    let code = state.code
+    if code == 0 {
+        return ok_text(move out)
+    }
+    JobResult { stdout: move out, stderr: move err, exit_code: code }
+}
