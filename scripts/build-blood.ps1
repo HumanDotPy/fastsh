@@ -24,12 +24,13 @@ try {
     }
     # The 0.0.25 IR bootstrap omits package-specific Windows import libraries.
     $bootstrap = $bootstrap.Replace('-fms-runtime-lib=dll', '-fms-runtime-lib=static').
-        Replace('-Wl,/NODEFAULTLIB:libcmt', '-Wl,/NODEFAULTLIB:msvcrt,/DEFAULTLIB:winhttp.lib').
+        Replace('-Wl,/NODEFAULTLIB:libcmt', '-Wl,/NODEFAULTLIB:msvcrt,/DEFAULTLIB:winhttp.lib,/DEFAULTLIB:shell32.lib').
         Replace('-lmsvcrt', '-llibcmt').Replace('-lucrt', '-llibucrt').Replace('-lvcruntime', '-llibvcruntime')
     Set-Content -LiteralPath bootstrap-static.ps1 -Value $bootstrap -Encoding utf8NoBOM
     $manifest = (Get-Content -LiteralPath MANIFEST.txt -Raw).Replace('-fms-runtime-lib=dll','-fms-runtime-lib=static')
     Set-Content -LiteralPath MANIFEST.txt -Value $manifest -Encoding utf8NoBOM
     Copy-Item -LiteralPath (Join-Path $root 'assets/fastsh.ico') -Destination .
+    Copy-Item -LiteralPath (Join-Path $root 'src/ui.html') -Destination .
     @"
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -44,6 +45,7 @@ try {
 "@ | Set-Content -LiteralPath app.manifest -Encoding utf8NoBOM
     @"
 1 ICON "fastsh.ico"
+101 RCDATA "ui.html"
 1 24 "app.manifest"
 1 VERSIONINFO
 FILEVERSION $tuple,0

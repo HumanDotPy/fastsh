@@ -59,7 +59,26 @@ def check(blood: Path, baseline: Path) -> None:
         cli(blood, "run", "echo rotate")
         lines = path.read_text(encoding="utf-8").splitlines()
         assert len(lines) == 2000 and json.loads(lines[-1])["op_sig"] != events[-1]["op_sig"]
-        print("Both readers agree on totals, concurrent appends and rotation passed")
+        # Deliberately write newest first so truncating in ledger order loses the newest calls.
+        rows = [dict(events[-1], ts=1773100800000 - i * 1000, client="codex", ms=i,
+                     web_hits=1, effective_raw_b=20000 + i, sent_b=50,
+                     op_sig="1234567890abcdef", ops=["cd", "echo"],
+                     failed=int(i in (0, 1, 300, 401)), timed_out=int(i == 320)) for i in range(425)]
+        path.write_text("".join(json.dumps(e) + "\n" for e in rows), encoding="utf-8")
+        for dates in [("2026-03-07", "2026-03-10"), ("2026-03-08", "2026-03-08"),
+                      ("2026-03-01", "2026-04-30"), ("2026-03-09", "2026-03-10")]:
+            reference, candidate = [json.loads(cli(reader, "stats", "--from", dates[0],
+                                                    "--to", dates[1], "--json"))
+                                    for reader in (baseline, blood)]
+            for key in ("buckets", "timeline", "agent_totals", "moments", "catches", "live", "activity"):
+                assert candidate[key] == reference[key], (dates, key, str(candidate[key])[:250],
+                                                          str(reference[key])[:250])
+            assert [e["ts"] for e in candidate["recent"]] == [e["ts"] for e in reference["recent"]]
+            assert candidate["alerts"] == [a for a in reference["alerts"] if a["kind"] == "failure_loop"]
+        assert candidate["alerts"][0]["params"]["streak"] == 3
+        assert len(candidate["live"]["rows"][0]["bars"]) == 400
+        assert len(candidate["recent"]) == 50
+        print("Ledger totals, charts, concurrent appends and rotation passed")
 
 
 if __name__ == "__main__":

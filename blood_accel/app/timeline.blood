@@ -1,0 +1,111 @@
+namespace fastsh_blood
+
+@derive(std.Json)
+priv struct TimeBucket {
+    start_ms: u64
+    end_ms: u64
+    events: u64 = 0
+    commands: u64 = 0
+    turns_avoided: u64 = 0
+    bytes_saved: u64 = 0
+    sent_b: u64 = 0
+    spills: u64 = 0
+    failures: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Timeline {
+    start_ms: u64 = 0
+    step_ms: u64 = 1
+    commands: Vec<u64> = []
+    kept_b: Vec<u64> = []
+}
+
+// Convert each local midnight separately so DST days can have 23 or 25 hours.
+priv fn calendar_buckets(date: str, start: u64, stop: u64) -> Vec<TimeBucket> needs { Workspace } {
+    let year = std.num.parse_u64(date[0..4]) ?? 0
+    let month = std.num.parse_u64(date[5..7]) ?? 0
+    let day = std.num.parse_u64(date[8..10]) ?? 0
+    let buckets: Vec<TimeBucket> = []
+    let first = start
+    while first < stop && buckets.len() < 31 {
+        day += 1
+        let leap = year%4 == 0 && (year%100 != 0 || year%400 == 0)
+        let last: u64 = match month {
+            2 => if leap { 29 } else { 28 },
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+        if day > last { day = 1; month += 1 }
+        if month > 12 { month = 1; year += 1 }
+        let mm = if month < 10 { "0$month" } else { "$month" }
+        let dd = if day < 10 { "0$day" } else { "$day" }
+        let ticks = Workspace.date_ticks("$year-$mm-$dd 00:00:00")
+        if ticks < 116444736000000000 { return [] }
+        let end = (ticks-116444736000000000)/10000
+        if end <= first { return [] }
+        buckets.push(TimeBucket { start_ms: first, end_ms: end })
+        first = end
+    }
+    if first == stop { move buckets } else { [] }
+}
+
+priv fn make_buckets(s: Summary, start: u64, stop: u64) -> Vec<TimeBucket> needs { Workspace } {
+    let count: u64 = 24
+    let step: u64 = 3600000
+    let base = start
+    let single = false
+    if s.window == "7d" { count = 7; step = 86400000 }
+    if s.window == "all" {
+        count = 14
+        let span = if s.oldest_ts == 0 || s.oldest_ts > s.now_ms { 0 } else { s.now_ms-s.oldest_ts }
+        step = (std.num.max(span, 86400000)+13)/14
+        base = s.now_ms-std.num.min(s.now_ms, step*14)
+    }
+    if s.window == "custom" {
+        let end = if stop == std.u64.MAX { std.num.max(start, s.now_ms) } else { stop-1 }
+        if s.from_date.is_empty() {
+            base = if s.oldest_ts > 0 { s.oldest_ts } else { end-std.num.min(end, 604800000) }
+        }
+        let span = std.num.max(end, base+1)-base+1
+        if s.from_date.is_empty() || s.to_date.is_empty() {
+            count = std.num.max(2, (span+86399999)/86400000)
+            if count > 31 { count = 14 }
+        } else if s.from_date == s.to_date { single = true }
+        else {
+            if span <= 32*86400000 {
+                let days = calendar_buckets(s.from_date, base, stop)
+                if !days.is_empty() { return move days }
+            }
+            count = 14
+        }
+        step = (span+count-1)/count
+    }
+    let buckets: Vec<TimeBucket> = []
+    for i in 0..count {
+        let first = base+i*step
+        let end = if single && i == 23 { stop-1 } else { first+step }
+        buckets.push(TimeBucket { start_ms: first, end_ms: end })
+    }
+    move buckets
+}
+
+priv fn build_charts(mut s: Summary, events: Vec<MetricEvent>, start: u64, stop: u64) needs { Workspace } {
+    s.buckets = make_buckets(s, start, stop)
+    let idx = s.buckets.len()-1
+    s.timeline.start_ms = s.buckets[0].start_ms
+    s.timeline.step_ms = (s.buckets[idx].end_ms-s.timeline.start_ms+143)/144
+    for i in 0..144 { s.timeline.commands.push(0); s.timeline.kept_b.push(0) }
+    for e in events {
+        if e.ts < s.timeline.start_ms { continue }
+        while idx > 0 && e.ts < s.buckets[idx].start_ms { idx -= 1 }
+        s.buckets[idx].events += 1
+        s.buckets[idx].commands += e.jobs
+        if e.jobs > 1 { s.buckets[idx].turns_avoided += e.jobs-1 }
+        s.buckets[idx].bytes_saved += e.effective_raw_b-std.num.min(e.effective_raw_b, e.sent_b)
+        s.buckets[idx].sent_b += e.sent_b
+        s.buckets[idx].failures += e.failed
+        if e.spilled || e.host_spill_risk { s.buckets[idx].spills += 1 }
+    }
+    build_live(mut s, events, stop)
+}

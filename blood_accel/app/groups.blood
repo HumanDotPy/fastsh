@@ -1,0 +1,181 @@
+namespace fastsh_blood
+
+@derive(std.Json)
+priv struct ClientRow {
+    id: str
+    name: str
+    events: u64 = 0
+    commands: u64 = 0
+    last_seen_ms: u64 = 0
+    turns_avoided: u64 = 0
+    bytes_saved: u64 = 0
+    web_trimmed_b: u64 = 0
+    shell_trimmed_b: u64 = 0
+    avg_ms: u64 = 0
+    failed: u64 = 0
+    total_ms: u64 = 0
+    stopped: u64 = 0
+    output_cut: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ProjectRow {
+    project: str
+    events: u64 = 0
+    commands: u64 = 0
+    bytes_saved: u64 = 0
+    effective_raw_b: u64 = 0
+    sent_b: u64 = 0
+    fail_pct: f64 = 0.0
+    avg_ms: u64 = 0
+    total_ms: u64 = 0
+}
+
+@derive(std.Json)
+priv struct OpRow {
+    op: str
+    calls: u64 = 0
+    total_ms: u64 = 0
+    median_ms: u64 = 0
+    max_ms: u64 = 0
+    failed: u64 = 0
+    output_cut: u64 = 0
+    stopped: u64 = 0
+    client: str = ""
+    project: str = ""
+}
+
+priv fn metric_name(id: str) -> str {
+    match id {
+        "cli" => "CLI",
+        "antigravity" => "Antigravity",
+        "claude-code" => "Claude Code",
+        "claude-desktop" => "Claude Desktop",
+        "cursor" => "Cursor",
+        "devin" => "Devin",
+        "windsurf" => "Windsurf",
+        "codex" => "Codex CLI",
+        "zcode" => "ZCode",
+        "dsh" => "DSH",
+        "grok" => "Grok",
+        "hermes" => "Hermes",
+        "opencode" => "OpenCode",
+        "muse" => "Muse",
+        "oh-my-pi" => "Oh-My-Pi",
+        "pi" => "Pi",
+        "openclaw" => "OpenClaw",
+        "minimax-code" => "MiniMax Code",
+        "kimi-code" => "Kimi Code",
+        "copilot-cli" => "Copilot CLI",
+        "codebuddy" => "CodeBuddy",
+        "qoder-cli" => "Qoder CLI",
+        "strata" => "Strata",
+        "atomcode" => "AtomCode",
+        "crush" => "Crush",
+        _ => {
+            let words: Vec<str> = []
+            for word in id.split("-") {
+                if word.is_empty() { continue }
+                let end = word.floor_char_boundary(1)
+                words.push("${std.text.upper(word[0..end])}${word[end..word.len()]}")
+            }
+            std.text.join(words, " ")
+        },
+    }
+}
+
+priv struct OpTimes {
+    durations: Vec<u64> = []
+    clients: Map<str, u64> = Map.new()
+    projects: Map<str, u64> = Map.new()
+}
+
+priv struct Groups {
+    clients: Map<str, u64> = Map.new()
+    projects: Map<str, u64> = Map.new()
+    ops: Map<str, u64> = Map.new()
+    failures: Vec<u64> = []
+    times: Vec<OpTimes> = []
+}
+
+priv fn add_time(mut sums: Map<str, u64>, key: str, ms: u64) {
+    let total = (sums.lookup(key) ?? 0)+ms
+    sums.insert(key.clone(), total)
+}
+
+priv fn most_time(sums: Map<str, u64>) -> str {
+    let best: str = ""
+    let high: u64 = 0
+    for key in sums.keys_view() {
+        let ms = sums.lookup(key) ?? 0
+        if best.is_empty() || ms > high || (ms == high && key < best) {
+            best = key.clone()
+            high = ms
+        }
+    }
+    best
+}
+
+priv fn group_event(mut s: Summary, mut g: Groups, e: MetricEvent, saved: u64, web: u64) {
+    let c = g.clients.lookup(e.client) ?? s.by_client.len()
+    if c == s.by_client.len() {
+        g.clients.insert(e.client.clone(), c)
+        s.by_client.push(ClientRow { id: e.client.clone(), name: metric_name(e.client) })
+    }
+    s.by_client[c].events += 1
+    s.by_client[c].commands += e.jobs
+    s.by_client[c].last_seen_ms = std.num.max(s.by_client[c].last_seen_ms, e.ts)
+    if e.jobs > 1 { s.by_client[c].turns_avoided += e.jobs-1 }
+    s.by_client[c].bytes_saved += saved
+    s.by_client[c].web_trimmed_b += web
+    s.by_client[c].shell_trimmed_b += saved-web
+    s.by_client[c].failed += e.failed
+    s.by_client[c].total_ms += e.ms
+    let p = g.projects.lookup(e.project) ?? s.by_project.len()
+    if p == s.by_project.len() {
+        g.projects.insert(e.project.clone(), p)
+        g.failures.push(0)
+        s.by_project.push(ProjectRow { project: e.project.clone() })
+    }
+    s.by_project[p].events += 1
+    s.by_project[p].commands += e.jobs
+    s.by_project[p].bytes_saved += saved
+    s.by_project[p].effective_raw_b += e.effective_raw_b
+    s.by_project[p].sent_b += e.sent_b
+    s.by_project[p].total_ms += e.ms
+    g.failures[p] += e.failed
+    let op = e.slowest_op ?? (e.ops.get_cloned(0) ?? e.tool.clone())
+    let k = g.ops.lookup(op) ?? s.by_op.len()
+    if k == s.by_op.len() {
+        g.ops.insert(op.clone(), k)
+        g.times.push(OpTimes {})
+        s.by_op.push(OpRow { op: op.clone() })
+    }
+    s.by_op[k].calls += 1
+    s.by_op[k].total_ms += e.ms
+    s.by_op[k].max_ms = std.num.max(s.by_op[k].max_ms, e.ms)
+    if e.failed > 0 { s.by_op[k].failed += 1 }
+    if e.spilled || e.host_spill_risk { s.by_op[k].output_cut += 1; s.by_client[c].output_cut += 1 }
+    if stopped(e) { s.by_op[k].stopped += 1; s.by_client[c].stopped += 1 }
+    g.times[k].durations.push(e.ms)
+    add_time(mut g.times[k].clients, e.client, e.ms)
+    add_time(mut g.times[k].projects, e.project, e.ms)
+}
+
+priv fn finish_groups(mut s: Summary, mut g: Groups) {
+    for row in mut s.by_client { row.avg_ms = row.total_ms/row.events }
+    for i in 0..s.by_project.len() {
+        s.by_project[i].avg_ms = s.by_project[i].total_ms/s.by_project[i].events
+        let count = s.by_project[i].commands
+        if count > 0 { s.by_project[i].fail_pct = 100.0*g.failures[i].to_f64()/count.to_f64() }
+    }
+    for i in 0..s.by_op.len() {
+        g.times[i].durations.sort()
+        s.by_op[i].median_ms = g.times[i].durations[s.by_op[i].calls/2]
+        s.by_op[i].client = most_time(g.times[i].clients)
+        s.by_op[i].project = most_time(g.times[i].projects)
+    }
+    s.by_project.sort_by { a, b => b.commands.cmp(a.commands) }
+    s.by_client.sort_by { a, b => b.events.cmp(a.events) }
+    s.by_op.sort_by { a, b => b.total_ms.cmp(a.total_ms) }
+}

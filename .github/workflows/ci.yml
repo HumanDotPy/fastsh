@@ -127,6 +127,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-blood.py $exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-blood-ui.py $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-blood-metrics.py $exe target/release/fastsh.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/parity-blood.py $exe

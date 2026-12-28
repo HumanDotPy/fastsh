@@ -40,6 +40,25 @@ priv struct Summary {
     filtered_events: u64 = 0
     latest_ts: u64 = 0
     oldest_ts: u64 = 0
+    by_project: Vec<ProjectRow> = []
+    by_op: Vec<OpRow> = []
+    by_client: Vec<ClientRow> = []
+    agent_totals: AgentTotals = AgentTotals {}
+    client_filter: str = ""
+    project_filter: str = ""
+    from_date: str = ""
+    to_date: str = ""
+    calling_clients: Vec<str> = []
+    available_clients: Vec<str> = []
+    available_projects: Vec<str> = []
+    activity: Activity = Activity {}
+    alerts: Vec<LoopAlert> = []
+    live: LiveRows = LiveRows {}
+    moments: Moments = Moments {}
+    catches: Vec<CatchRow> = []
+    timeline: Timeline = Timeline {}
+    buckets: Vec<TimeBucket> = []
+    recent: Vec<MetricEvent> = []
     totals: MeasuredTotals = MeasuredTotals {}
 }
 
@@ -75,8 +94,16 @@ priv fn add_sample(mut t: MeasuredTotals, e: MetricEvent) {
     if e.host_spill_risk { t.host_spill_risks += 1 }
 }
 
-priv fn ledger_summary(data: str, window: str, now: u64, start: u64, stop: u64) -> Summary {
+priv fn ledger_summary(data: str, window: str, now: u64, start: u64, stop: u64, filter: MetricFilters, cleared: u64) -> Summary needs { Workspace } {
+    let events: Vec<MetricEvent> = []
     let snap = Summary { window: window.clone(), now_ms: now }
+    snap.client_filter = filter.client.clone()
+    snap.project_filter = filter.project.clone()
+    snap.from_date = filter.from_date.clone()
+    snap.to_date = filter.to_date.clone()
+    let groups = Groups {}
+    let folders: Map<str, bool> = Map.new()
+    let projects: Map<str, bool> = Map.new()
     let latencies: Vec<u64> = []
     let batch_jobs: u64 = 0
     let i: u64 = 0
@@ -88,14 +115,53 @@ priv fn ledger_summary(data: str, window: str, now: u64, start: u64, stop: u64) 
         let e = std.json.decode_bytes<MetricEvent>(line) catch { std.json.Bad { .. } => { continue } }
         if e.v != 1 || e.ts == 0 { continue }
         snap.total_ledger_events += 1
+        if !snap.calling_clients.contains(e.client) { snap.calling_clients.push(e.client.clone()) }
         if e.ts < start || e.ts >= stop { continue }
+        if !snap.available_clients.contains(e.client) { snap.available_clients.push(e.client.clone()) }
+        if !projects.contains(e.project) {
+            projects.insert(e.project.clone(), true)
+            snap.available_projects.push(e.project.clone())
+        }
+        if filter.client != "" && filter.client != e.client { continue }
+        if filter.project != "" && filter.project != e.project { continue }
+        if e.client != "cli" || filter.client == "cli" {
+            snap.agent_totals.calls += 1
+            snap.agent_totals.commands += e.jobs
+            snap.agent_totals.produced_b += e.effective_raw_b
+            snap.agent_totals.kept_b += e.effective_raw_b-std.num.min(e.effective_raw_b, e.sent_b)
+            snap.agent_totals.sent_b += e.sent_b
+            snap.agent_totals.builtin += e.builtin
+            snap.agent_totals.web_pages += e.web_hits
+            if !folders.contains(e.project) {
+                folders.insert(e.project.clone(), true)
+                snap.agent_totals.folders += 1
+            }
+        }
         snap.filtered_events += 1
         if snap.oldest_ts == 0 || e.ts < snap.oldest_ts { snap.oldest_ts = e.ts }
         snap.latest_ts = std.num.max(snap.latest_ts, e.ts)
         if e.tool == "batch" { batch_jobs += e.jobs }
+        let prev_bytes = snap.totals.bytes_saved
+        let prev_web = snap.totals.web_trimmed_b
         add_sample(mut snap.totals, e)
+        let saved = snap.totals.bytes_saved-prev_bytes
+        let web = snap.totals.web_trimmed_b-prev_web
+        group_event(mut snap, mut groups, e, saved, web)
         latencies.push(e.ms)
+        if saved >= 10000 && (e.client != "cli" || filter.client == "cli") {
+            keep_catch(mut snap.catches, e, saved)
+        }
+        events.push(move e)
     }
+    finish_groups(mut snap, mut groups)
+    events.sort_by { a, b => b.ts.cmp(a.ts) }
+    build_charts(mut snap, events, start, stop)
+    build_activity(mut snap, events, cleared)
+    if events.len() > 50 { events.truncate(50) }
+    snap.recent = move events
+    snap.calling_clients.sort()
+    snap.available_clients.sort()
+    snap.available_projects.sort()
     let n = latencies.len()
     if n != 0 {
         latencies.sort()
@@ -113,12 +179,10 @@ priv fn ledger_summary(data: str, window: str, now: u64, start: u64, stop: u64) 
 }
 
 priv fn stats_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace } fails { std.sys.IoError } {
-    let now = (std.sys.Clock.wall().ns/1000000).to_u64()
+    let filter = MetricFilters {}
     let window: str = "24h"
     let json = false
     let i: u64 = 1
-    let start: u64 = 0
-    let stop = std.u64.MAX
     while i < args.len() {
         let flag = args[i]
         i += 1
@@ -129,20 +193,11 @@ priv fn stats_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.
         if flag == "--window" {
             window = match value { "week" | "7d" => "7d", "24h" => "24h", "all" => "all", _ => { return 2 } }
         } else if flag == "--from" || flag == "--to" {
-            if value.len() != 10 || value.byte(4) != 45 || value.byte(7) != 45 { return 2 }
-            let stamp = Workspace.date_ticks(if flag == "--from" { "$value 00:00:00" } else { "$value 23:59:59" })
-            if stamp < 116444736000000000 { return 2 }
-            let ms = (stamp-116444736000000000)/10000
-            if flag == "--from" { start = ms } else { stop = ms+1000 }
+            if value.is_empty() { return 2 }
+            if flag == "--from" { filter.from_date = value.clone() } else { filter.to_date = value.clone() }
         } else { return 2 }
     }
-    if start >= stop { return 2 }
-    if start == 0 && stop == std.u64.MAX && window != "all" {
-        start = now-std.num.min(now, if window == "24h" { 86400000 } else { 604800000 })
-    }
-    let path = ledger_path()
-    let data = if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()) } else { "" }
-    let snap = ledger_summary(data, window, now, start, stop)
+    let .Some(snap) = read_summary(filter, window) else { return 2 }
     if json { std.sys.Stdio.write_out("${std.json.encode(snap)}\n")? }
     else {
         let t = snap.totals

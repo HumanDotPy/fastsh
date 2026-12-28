@@ -84,7 +84,7 @@ priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str,
     result
 }
 
-priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn cli(args: Vec<str>) -> u8 needs { Desktop, std.sys.Random, std.sys.Net, Workspace, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if args.is_empty() { return 2 }
     if args[0] == "--version" || args[0] == "-V" {
         std.sys.Stdio.write_out("fastsh 3.2.0\n")?
@@ -99,6 +99,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio,
         std.sys.Stdio.write_err_bytes(r.stderr)?
         return r.exit_code
     }
+    if args[0] == "ui" { return dashboard(args)? }
     if args[0] == "stats" { return stats_cli(args)? }
     if args[0] == "doctor" { return doctor(arg_at(args, 1) == "--json")? }
     if args[0] == "--session-worker" && args.len() == 2 && Workspace.root() == "" { return stream_commands(args[1])? }
@@ -145,7 +146,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Net, Workspace, std.sys.Stdio,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Change, WinHttp, FileApi } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Change, WinHttp, FileApi, Desktop } {
         let args = std.os.args()
         let fence = std.sys.Env.var("FASTSH_ROOT") ?? ""
         if arg_at(args, 0) == "mcp" && args.len() > 1 {

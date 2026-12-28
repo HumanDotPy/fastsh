@@ -1,0 +1,105 @@
+namespace fastsh_blood
+
+@derive(std.Json)
+priv struct LiveRow {
+    client: str
+    project: str
+    last_ts: u64
+    last_ops: Vec<str>
+    last_ms: u64
+    calls: u64 = 0
+    bars: Vec<Vec<u64>> = []
+}
+
+@derive(std.Json)
+priv struct LiveRows {
+    from_ms: u64 = 0
+    to_ms: u64 = 0
+    ends_now: bool = false
+    rows: Vec<LiveRow> = []
+}
+
+@derive(std.Json)
+priv struct CatchRow {
+    ts: u64
+    client: str
+    project: str
+    ops: Vec<str>
+    jobs: u64
+    produced_b: u64
+    sent_b: u64
+}
+
+@derive(Copy, std.Json)
+priv struct Peak {
+    from_ms: u64
+    n: u64
+}
+
+@derive(Copy, std.Json)
+priv struct Moments {
+    rush: Option<Peak> = .None
+    big_read: Option<Peak> = .None
+}
+
+priv fn peak(best: Option<Peak>, stamp: u64, n: u64, threshold: u64) -> Option<Peak> {
+    if n < threshold { return best }
+    if best is .Some(p) {
+        if n < p.n || (n == p.n && stamp >= p.from_ms) { return best }
+    }
+    .Some(Peak { from_ms: stamp, n: n })
+}
+
+priv fn live_event(mut live: LiveRows, mut ids: Map<str, u64>, e: MetricEvent) {
+    let key = "${e.client.len()}:${e.client}${e.project}"
+    let i = ids.lookup(key) ?? live.rows.len()
+    if i == live.rows.len() {
+        ids.insert(move key, i)
+        live.rows.push(LiveRow { client: e.client.clone(), project: e.project.clone(),
+            last_ts: e.ts, last_ms: e.ms, last_ops: e.ops.clone() })
+    }
+    live.rows[i].calls += 1
+    if live.rows[i].bars.len() < 400 { live.rows[i].bars.push([e.ts-live.from_ms, e.ms]) }
+}
+
+priv fn keep_catch(mut best: Vec<CatchRow>, e: MetricEvent, kept: u64) {
+    if best.len() == 10 && kept <= best[9].produced_b-best[9].sent_b { return }
+    best.push(CatchRow { ts: e.ts, client: e.client.clone(), project: e.project.clone(),
+        ops: e.ops.clone(), jobs: e.jobs, produced_b: e.effective_raw_b, sent_b: e.sent_b })
+    best.sort_by { a, b => (b.produced_b-b.sent_b).cmp(a.produced_b-a.sent_b) }
+    if best.len() > 10 { best.truncate(10) }
+}
+
+// Calls arrive newest first. A quiet window anchors the chart at its last agent call.
+priv fn build_live(mut s: Summary, events: Vec<MetricEvent>, stop: u64) {
+    let ids: Map<str, u64> = Map.new()
+    let stamp = std.u64.MAX
+    let calls: u64 = 0
+    let pages: u64 = 0
+    for e in events {
+        if e.client == "cli" && s.client_filter != "cli" { continue }
+        if s.live.to_ms == 0 {
+            s.live.ends_now = stop > s.now_ms && e.ts >= s.now_ms-std.num.min(s.now_ms, 3600000)
+            s.live.to_ms = if s.live.ends_now { s.now_ms } else { e.ts }
+            s.live.from_ms = s.live.to_ms-std.num.min(s.live.to_ms, 3600000)
+        }
+        if e.ts >= s.live.from_ms { live_event(mut s.live, mut ids, e) }
+        let ten = e.ts/600000*600000
+        if ten != stamp { stamp = ten; calls = 0; pages = 0 }
+        calls += 1
+        pages += e.web_hits
+        s.moments.rush = peak(s.moments.rush, stamp, calls, 10)
+        s.moments.big_read = peak(s.moments.big_read, stamp, pages, 5)
+        if e.ts >= s.timeline.start_ms {
+            let slot = std.num.min((e.ts-s.timeline.start_ms)/s.timeline.step_ms, 143)
+            s.timeline.commands[slot] += e.jobs
+            s.timeline.kept_b[slot] += e.effective_raw_b-std.num.min(e.effective_raw_b, e.sent_b)
+        }
+    }
+    for i in 0..s.live.rows.len() { s.live.rows[i].bars.reverse() }
+    s.live.rows.sort_by { a, b =>
+        if a.last_ts != b.last_ts { b.last_ts.cmp(a.last_ts) }
+        else if a.client != b.client { a.client.cmp(b.client) }
+        else { a.project.cmp(b.project) }
+    }
+}

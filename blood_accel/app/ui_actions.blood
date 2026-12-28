@@ -1,0 +1,38 @@
+namespace fastsh_blood
+
+priv fn ui_selftest() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    if !metrics_on() { return false }
+    let cwd = std.sys.Fs.resolve(".")?
+    let cmd = "echo fastsh self-test ok"
+    let first = run_one(std.sys.Env.snapshot(), Request { cmd: cmd.clone(), cwd: cwd.clone(), timeout: 5000 })
+    if first.result.exit_code != 0 { return false }
+    let .Some(single) = record_job("cli", cmd, cwd, first.result, first.external, first.result.stdout.len(), false) else { return false }
+    let plan = JobPlan {}
+    let commands = ["echo batch_1", "echo batch_2", "printf 'l1\\nl2\\nl3\\n' | wc -l", "pwd"]
+    let ids = ["a", "b", "c", "d"]
+    for i in 0..4 {
+        plan.ids.insert(ids[i].clone(), i)
+        plan.items.push(Request { id: ids[i].clone(), cmd: commands[i].clone(), cwd: cwd.clone(),
+            timeout: 5000, after: if i == 3 { ["c"] } else { [] } })
+    }
+    let start = std.sys.Clock.now()
+    let results = run_graph(plan, 4, false)
+    let ms = (std.sys.Clock.now()-start)/1000000
+    for r in results { if r.result.exit_code != 0 || r.skipped { return false } }
+    let batch = render_batch(plan.items, results, ms, false)
+    let .Some(event) = record_batch("cli", plan.items, results, ms, batch.len()+1, false) else { return false }
+    let path = ledger_path()
+    append_metric(path, single)?
+    append_metric(path, event)?
+    true
+}
+
+priv fn clear_ui_alerts() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = ledger_path()
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let now = (std.sys.Clock.wall().ns/1000000).to_u64()
+    std.sys.Fs.write_atomic("$path.alerts-cleared", "$now\n")?
+    now
+}

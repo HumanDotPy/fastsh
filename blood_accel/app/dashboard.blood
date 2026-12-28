@@ -1,0 +1,195 @@
+namespace fastsh_blood
+
+priv extern service Desktop {
+    fn resource(module: u64, name: u64, kind: u64) -> u64 = "FindResourceW"
+    fn size(module: u64, info: u64) -> u32 = "SizeofResource"
+    fn load(module: u64, info: u64) -> u64 = "LoadResource"
+    fn address(data: u64) -> u64 = "LockResource"
+    fn copy(@ptr mut dst: [u8], src: u64, count: u64) = "RtlMoveMemory"
+    fn open(parent: u64, action: u64, @ptr url: [u16], params: u64, cwd: u64, show: i32) -> i64 = "ShellExecuteW"
+}
+
+priv fn dashboard_html(token: str) -> str needs { Desktop } {
+    let info = Desktop.resource(0, 101, 10)
+    if info == 0 { return "" }
+    let size = Desktop.size(0, info).to_u64()
+    if size == 0 || size > 2097152 { return "" }
+    let ptr = Desktop.address(Desktop.load(0, info))
+    if ptr == 0 { return "" }
+    let raw = Vec.zeroed_u8(size)
+    Desktop.copy(mut raw[0..size], ptr, size)
+    let template = std.text.from_utf8_lossy(raw.view_of())
+    template.replace("__FASTSH_CSRF_TOKEN__", token).replace("__FASTSH_CUSTOM_LOCALES__", "[]")
+}
+
+priv struct UiState {
+    host: str
+    html: str
+    token: str
+    stop: bool = false
+    goodbye: u64 = 0
+    last: u64 = 0
+}
+
+priv fn ui_response(status: str, mime: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\nReferrer-Policy: no-referrer\r\nContent-Type: $mime; charset=utf-8\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn ui_error(status: str) -> str {
+    ui_response(status, "application/json", "{\"error\":\"$status\"}")
+}
+
+priv fn ui_route(request: str, mut state: UiState) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace, std.sys.Process, std.tasks.Tasks } {
+    let lines = request.split("\r\n")
+    if lines.is_empty() || lines.len() > 100 { return ui_error("400 Bad Request") }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || parts[2] != "HTTP/1.1" || !parts[1].starts_with("/") { return ui_error("400 Bad Request") }
+    let host = false
+    let auth = false
+    let length = false
+    let origin = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        let colon = line.find(":") ?? 0
+        if colon == 0 || line.contains("\n") || line.contains("\r") { return ui_error("400 Bad Request") }
+        let key = std.text.lower(line[0..colon])
+        if key.contains(" ") || key.contains("\t") { return ui_error("400 Bad Request") }
+        let value = line[colon+1..line.len()].trim()
+        match key {
+            "host" => { if host || value != state.host { return ui_error("403 Forbidden") }; host = true },
+            "origin" => { if origin || value != "http://${state.host}" { return ui_error("403 Forbidden") }; origin = true },
+            "x-fastsh-token" => { if auth || value != state.token { return ui_error("403 Forbidden") }; auth = true },
+            "content-length" => { if length || value != "0" { return ui_error("400 Bad Request") }; length = true },
+            "transfer-encoding" | "expect" => { return ui_error("400 Bad Request") },
+            _ => {},
+        }
+    }
+    if !host || (parts[0] == "POST" && !auth) { return ui_error("403 Forbidden") }
+    let path = parts[1].split("?")
+    let now = std.sys.Clock.now()
+    if parts[0] == "GET" {
+        state.last = now
+        state.goodbye = 0
+        if path[0] == "/" { return ui_response("200 OK", "text/html", state.html) }
+        if path[0] == "/api/ping" || path[0] == "/favicon.svg" { return ui_response("204 No Content", "text/plain", "") }
+        if path[0] == "/api/snapshot" {
+            let snap = dashboard_data(arg_at(path, 1))
+            if snap.is_empty() { return ui_error("400 Bad Request") }
+            return ui_response("200 OK", "application/json", snap)
+        }
+    }
+    if parts[0] == "POST" {
+        state.last = now
+        state.goodbye = 0
+        if path[0] == "/api/selftest" {
+            if ui_selftest() ?? false { return ui_response("200 OK", "application/json", "{\"ok\":true,\"events_added\":2}") }
+            return ui_error("500 Internal Server Error")
+        }
+        if path[0] == "/api/alerts/clear" {
+            let at = clear_ui_alerts() ?? 0
+            if at == 0 { return ui_error("500 Internal Server Error") }
+            return ui_response("200 OK", "application/json", "{\"ok\":true,\"cleared_at\":$at}")
+        }
+        if path[0] == "/api/stop" {
+            state.stop = true
+            return ui_response("200 OK", "application/json", "{\"stopped\":true}")
+        }
+        if path[0] == "/api/goodbye" {
+            state.goodbye = now
+            return ui_response("200 OK", "application/json", "{\"ok\":true}")
+        }
+    }
+    ui_error("404 Not Found")
+}
+
+priv struct UiPeer {
+    fd: std.os.Fd
+    since: u64
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    sent: u64 = 0
+}
+
+priv fn close_peer(move peer: UiPeer) needs { std.sys.Net } {
+    std.sys.Net.close(move peer.fd) catch { std.sys.IoError { .. } => { return } }
+}
+
+priv fn service_peer(mut peer: UiPeer, mut state: UiState) -> bool
+    needs { std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Fs, Workspace, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    if std.sys.Clock.now()-peer.since > 3000000000 { return false }
+    if peer.output.len() == 0 {
+        let ready = std.sys.Net.readable(peer.fd)?
+        if ready == 0 { return true }
+        let n = std.sys.Net.recv_upto(peer.fd, mut peer.input, std.num.min(ready, 16385-peer.input.len()))?
+        if n == 0 { return false }
+        let req = std.text.from_utf8_lossy(peer.input.view_of())
+        if req.len() > 16384 { peer.output.push_str(ui_error("431 Request Header Fields Too Large")) }
+        else if !req.contains("\r\n\r\n") { return true }
+        else if (req.find("\r\n\r\n") ?? 0)+4 != req.len() { peer.output.push_str(ui_error("400 Bad Request")) }
+        else { peer.output.push_str(ui_route(req, mut state)) }
+    }
+    let n = std.sys.Net.send_from(peer.fd, peer.output, peer.sent)?
+    peer.sent += n
+    peer.sent < peer.output.len()
+}
+
+priv fn dashboard(args: Vec<str>) -> u8
+    needs { Desktop, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Fs, Workspace, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    if Workspace.root() != "" { return 2 }
+    let port: u64 = 0
+    let open = true
+    let query: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--no-open" { open = false; continue }
+        if flag == "--browser" { continue }
+        if i >= args.len() { return 2 }
+        let value = args[i]
+        i += 1
+        if flag == "--port" { port = std.num.parse_u64(value) ?? 65536; if port > 65535 { return 2 } }
+        else if flag == "--from" || flag == "--to" {
+            if value.len() != 10 || Workspace.date_ticks("$value 00:00:00") == 0 { return 2 }
+            query.push("${flag[2..flag.len()]}=$value")
+        } else { return 2 }
+    }
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(32)
+    let .Some(random) = bytes else { return 1 }
+    let token: str = ""
+    std.enc.push_hex(mut token, random.view_of(), 32)
+    let html = dashboard_html(token)
+    if html.is_empty() { std.sys.Stdio.eprintln("Missing dashboard resource. Use scripts/build-blood.ps1."); return 1 }
+    let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { reuse_addr: false })?
+    defer { let _ = try std.sys.Net.close(move server) }
+    std.sys.Net.set_nonblocking(server, true)?
+    let host = "127.0.0.1:${std.sys.Net.local_port(server)?}"
+    let url = "http://$host/"
+    if !query.is_empty() { url.push("?${std.text.join(query, "&")}") }
+    let state = UiState { host: move host, token: move token, html: move html, last: std.sys.Clock.now() }
+    std.sys.Stdio.write_out("fastsh ui listening on $url (Ctrl+C or close window to exit)\n")?
+    if open {
+        let wide = std.sys.utf8_to_utf16_nul(url)
+        let _ = Desktop.open(0, 0, wide.view_of(), 0, 0, 1)
+    }
+    let peers = Vec.new_linear<UiPeer>()
+    defer { Vec.drain_with(move peers) { move p => close_peer(move p) } }
+    while !state.stop {
+        let now = std.sys.Clock.now()
+        if open && ((state.goodbye > 0 && now-state.goodbye > 3000000000) || now-state.last > 300000000000) { break }
+        while peers.len_linear() < 32 {
+            let fd = std.sys.Net.accept_nonblocking(server) catch { std.sys.IoError { .. } => { break } }
+            peers.push_linear(UiPeer { fd: move fd, since: now, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new() })
+        }
+        let k = peers.len_linear()
+        while k > 0 {
+            k -= 1
+            let peer = peers.swap_remove(k) catch { std.NotFound => { break } }
+            let keep = service_peer(mut peer, mut state) ?? false
+            if keep { peers.push_linear(move peer) } else { close_peer(move peer) }
+        }
+        std.sys.Clock.sleep(std.time.millis(if peers.len_linear() == 0 { 20 } else { 2 }))
+    }
+    0
+}

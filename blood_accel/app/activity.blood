@@ -1,0 +1,140 @@
+namespace fastsh_blood
+
+@derive(std.Json)
+priv struct Activity {
+    start_ms: u64 = 0
+    step_ms: u64 = 1
+    count: u64 = 0
+    lanes: Vec<Lane> = []
+}
+
+@derive(std.Json)
+priv struct Lane {
+    id: str
+    calls: Vec<u64> = []
+    failed: Vec<u64> = []
+    stuck: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct LoopParams {
+    streak: u64
+    total: u64
+    verbs: str
+    client: str
+    project: str
+    sig: str
+    last_ts: u64
+    loops_total: u64 = 0
+}
+
+@derive(std.Json)
+priv struct LoopAlert {
+    severity: str = "error"
+    kind: str = "failure_loop"
+    title: str
+    detail: str
+    client: str
+    project: str
+    params: LoopParams
+}
+
+priv struct Failures {
+    indices: Vec<u64> = []
+}
+
+priv fn stopped(e: MetricEvent) -> bool {
+    e.timed_out > 0 || (e.client == "antigravity" && e.tool != "cli" && e.ms >= 179000)
+}
+
+priv fn failure_alert(sample: MetricEvent, streak: u64, total: u64, latest: u64) -> LoopAlert {
+    let ops: Vec<str> = []
+    for op in sample.ops {
+        match op {
+            ":" | "export" | "unset" | "cd" | "set" | "shopt" | "source" | "pushd" | "popd" |
+            "ulimit" | "umask" | "trap" | "alias" | "unalias" | "declare" | "local" | "readonly" |
+            "typeset" | "test" | "true" => {},
+            _ => { ops.push(op.clone()) },
+        }
+    }
+    let verbs = if sample.ops.is_empty() { "command" }
+        else if ops.is_empty() { std.text.join(sample.ops, ", ") } else { std.text.join(ops, ", ") }
+    let sig = sample.op_sig[0..sample.op_sig.floor_char_boundary(std.num.min(6, sample.op_sig.len()))]
+    let name = metric_name(sample.client)
+    let extra = if total > streak { " (${total}x total)" } else { "" }
+    LoopAlert {
+        title: "Repeat failure loop (${streak}x in 5m)"
+        detail: "$name failed ${streak}x in 5m$extra running `$verbs` in ${sample.project} (sig $sig)."
+        client: sample.client.clone()
+        project: sample.project.clone()
+        params: LoopParams { streak: streak, total: total, verbs: move verbs, client: sample.client.clone(),
+            project: sample.project.clone(), sig: sig.clone(), last_ts: latest }
+    }
+}
+
+priv fn retry_loops(mut alerts: Vec<LoopAlert>, events: Vec<MetricEvent>, cleared: u64) -> Map<str, bool> {
+    let groups: Vec<Failures> = []
+    let ids: Map<str, u64> = Map.new()
+    let loops: Map<str, bool> = Map.new()
+    for i in 0..events.len() {
+        let e = events[i]
+        if e.ts <= cleared { break }
+        if e.failed == 0 || e.op_sig.is_empty() { continue }
+        let k = ids.lookup(e.op_sig) ?? groups.len()
+        if k == groups.len() {
+            ids.insert(e.op_sig.clone(), k)
+            groups.push(Failures {})
+        }
+        groups[k].indices.push(i)
+    }
+    for group in groups {
+        let list = group.indices
+        if list.len() < 3 { continue }
+        let left: u64 = 0
+        let best: u64 = 0
+        let index: u64 = 0
+        for right in 0..list.len() {
+            while events[list[left]].ts-events[list[right]].ts > 300000 { left += 1 }
+            if right-left+1 > best { best = right-left+1; index = list[left] }
+        }
+        if best < 3 { continue }
+        loops.insert(events[index].op_sig.clone(), true)
+        alerts.push(failure_alert(events[index], best, list.len(), events[list[0]].ts))
+    }
+    alerts.sort_by { a, b =>
+        if a.params.last_ts != b.params.last_ts { b.params.last_ts.cmp(a.params.last_ts) }
+        else if a.params.streak != b.params.streak { b.params.streak.cmp(a.params.streak) }
+        else if a.params.total != b.params.total { b.params.total.cmp(a.params.total) }
+        else { a.params.sig.cmp(b.params.sig) }
+    }
+    let n = alerts.len()
+    if n > 5 { alerts.truncate(5) }
+    for alert in mut alerts { alert.params.loops_total = n }
+    move loops
+}
+
+priv fn build_activity(mut s: Summary, events: Vec<MetricEvent>, cleared: u64) {
+    let loops = retry_loops(mut s.alerts, events, cleared)
+    let n: u64 = if s.buckets.len() == 24 { 48 } else { 56 }
+    let span = s.buckets[s.buckets.len()-1].end_ms-s.timeline.start_ms
+    let step = (span+n-1)/n
+    s.activity = Activity { start_ms: s.timeline.start_ms, count: n, step_ms: step }
+    let ids: Map<str, u64> = Map.new()
+    for e in events {
+        if e.ts < s.timeline.start_ms { break }
+        let k = ids.lookup(e.client) ?? s.activity.lanes.len()
+        if k == s.activity.lanes.len() {
+            ids.insert(e.client.clone(), k)
+            let lane = Lane { id: e.client.clone() }
+            for i in 0..n { lane.calls.push(0); lane.failed.push(0); lane.stuck.push(0) }
+            s.activity.lanes.push(move lane)
+        }
+        let i = std.num.min(n-1, (e.ts-s.timeline.start_ms)/step)
+        s.activity.lanes[k].calls[i] += 1
+        if e.failed > 0 { s.activity.lanes[k].failed[i] += 1 }
+        if e.ts > cleared && (stopped(e) || (e.failed > 0 && loops.contains(e.op_sig))) {
+            s.activity.lanes[k].stuck[i] += 1
+        }
+    }
+    s.activity.lanes.sort_by { a, b => a.id.cmp(b.id) }
+}

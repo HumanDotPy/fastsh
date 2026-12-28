@@ -1,0 +1,96 @@
+namespace fastsh_blood
+
+@derive(Copy, std.Json)
+priv struct AgentTotals {
+    calls: u64 = 0
+    commands: u64 = 0
+    produced_b: u64 = 0
+    kept_b: u64 = 0
+    sent_b: u64 = 0
+    builtin: u64 = 0
+    web_pages: u64 = 0
+    folders: u64 = 0
+}
+
+priv struct MetricFilters {
+    client: str = ""
+    project: str = ""
+    from_date: str = ""
+    to_date: str = ""
+}
+
+priv fn query_value(raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        i += 1
+        if c == 37 {
+            if raw.len()-i < 2 { return "" }
+            let x: u8 = 0
+            for j in i..i+2 {
+                let d = raw.byte(j)
+                x *= 16
+                if d >= 48 && d <= 57 { x += d-48 }
+                else if d >= 65 && d <= 70 { x += d-55 }
+                else if d >= 97 && d <= 102 { x += d-87 }
+                else { return "" }
+            }
+            b.push_byte(x)
+            i += 2
+        } else { b.push_byte(if c == 43 { 32 } else { c }) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn dashboard_data(query: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace } {
+    let window: str = "24h"
+    let filter = MetricFilters {}
+    for param in query.split("&") {
+        let pair = param.split("=")
+        if pair.len() != 2 { continue }
+        let value = query_value(pair[1])
+        match pair[0] {
+            "window" => { window = move value },
+            "from" => { filter.from_date = move value },
+            "to" => { filter.to_date = move value },
+            "project" => { filter.project = move value },
+            "client" => { filter.client = move value },
+            _ => {},
+        }
+    }
+    let .Some(snap) = read_summary(filter, window) else { return "" }
+    std.json.encode(snap)
+}
+
+priv fn read_summary(filter: MetricFilters, window: str) -> Option<Summary>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Workspace } {
+    let now = (std.sys.Clock.wall().ns/1000000).to_u64()
+    let start: u64 = 0
+    let stop = std.u64.MAX
+    let period = window.clone()
+    let dates = [filter.from_date.clone(), filter.to_date.clone()]
+    for i in 0..2 {
+        let value = dates[i]
+        if value.is_empty() { continue }
+        if value.len() != 10 || value.byte(4) != 45 || value.byte(7) != 45 { return .None }
+        let stamp = Workspace.date_ticks(if i == 0 { "$value 00:00:00" } else { "$value 23:59:59" })
+        if stamp < 116444736000000000 { return .None }
+        let ms = (stamp-116444736000000000)/10000
+        if i == 0 { start = ms } else { stop = ms+1000 }
+        period = "custom"
+    }
+    if start >= stop { return .None }
+    if period != "custom" && period != "all" {
+        if period != "24h" && period != "7d" { return .None }
+        start = now-std.num.min(now, if period == "24h" { 86400000 } else { 604800000 })
+    }
+    let path = ledger_path()
+    let data = if std.sys.Fs.exists(path) ?? false {
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return .None } }
+        std.text.from_utf8_lossy(bytes.view_of())
+    } else { "" }
+    let marker = read_string("$path.alerts-cleared") ?? ""
+    let cleared = std.num.parse_u64(marker.trim()) ?? 0
+    .Some(ledger_summary(data, period, now, start, stop, filter, cleared))
+}
