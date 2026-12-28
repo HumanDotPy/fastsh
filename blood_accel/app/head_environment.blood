@@ -1,0 +1,75 @@
+namespace fastsh_blood
+
+// This applies only to the full, unqualified HEAD query. Transport and
+// credential settings cannot redirect local ref resolution. Unknown and
+// incomplete overrides always go to Git. Never inspect credential values.
+priv fn head_transport(raw: str) -> bool {
+    if raw.contains("\n") || raw.contains("\r") || raw.contains("\u{0}") { return false }
+    let first = raw.find(".") ?? raw.len()
+    if first == 0 || first == raw.len() { return false }
+    let last = raw.len()-1
+    while last > first && raw.byte(last) != 46 { last -= 1 }
+    if last == first+1 { return false }
+    let folded = std.text.ascii_lower_str(raw)
+    let section = folded[0..first]
+    let key = folded[last+1..folded.len()]
+    match section {
+        "credential" => match key {
+            "helper" | "username" | "usehttppath" | "interactive" | "modalprompt" | "provider" => true,
+            _ => false,
+        },
+        "http" => match key {
+            "extraheader" | "proxy" | "version" | "sslbackend" | "sslverify" |
+            "followredirects" | "proactiveauth" | "emptyauth" => true,
+            _ => false,
+        },
+        "https" => key == "proxy",
+        "url" => last != first && (key == "insteadof" || key == "pushinsteadof"),
+        "protocol" => (last == first && key == "version") || key == "allow",
+        _ => false,
+    }
+}
+
+priv fn head_environment(env: std.sys.EnvMap) -> bool {
+    let count: u64 = 0
+    let counted = false
+    let seen: Map<str,bool> = Map.new()
+    for entry in env.entries_bytes() {
+        let raw = entry.key.to_str() ?? ""
+        if raw.len() < 4 || raw.byte(3) != 95 { continue }
+        let key = std.text.ascii_upper_str(raw)
+        if !key.starts_with("GIT_") { continue }
+        if key == "GIT_PAGER" { continue }
+        if key == "GIT_CONFIG_COUNT" {
+            if counted { return false }
+            counted = true
+            let s = entry.value.to_str() ?? ""
+            if s.is_empty() || s.len() > 3 { return false }
+            for j in 0..s.len() { if !decimal(s.byte(j)) { return false } }
+            count = std.num.parse_u64(s) ?? 257
+            if count > 256 { return false }
+            continue
+        }
+        if key.starts_with("GIT_CONFIG_KEY_") {
+            if !head_transport(entry.value.to_str() ?? "") { return false }
+        } else if !key.starts_with("GIT_CONFIG_VALUE_") { return false }
+        if seen.len() >= 512 || seen.contains(key) { return false }
+        seen.insert(move key,true)
+    }
+    if seen.len() != 2*count { return false }
+    for i in 0..count {
+        if !seen.contains("GIT_CONFIG_KEY_$i") || !seen.contains("GIT_CONFIG_VALUE_$i") { return false }
+    }
+    true
+}
+
+test "only locally irrelevant Git transport keys qualify for HEAD" {
+    assert head_transport("credential.https://example.invalid.helper")
+    assert head_transport("http.https://example.invalid/.proactiveAuth")
+    assert head_transport("HTTP.followRedirects")
+    assert !head_transport("http..extraHeader")
+    assert !head_transport("http.bad\nkey.extraHeader")
+    assert !head_transport("core.worktree")
+    assert !head_transport("include.path")
+    assert !head_transport("credential.unknown")
+}

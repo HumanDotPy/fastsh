@@ -342,6 +342,23 @@ def check(home: Path) -> None:
         git("update-ref", "HEAD", first_head)
         assert head() == head() == first_head
 
+        # No Git on PATH. Only a safe, complete environment may use the
+        # native ref reader. Never print injected values on failure.
+        transport = dict(env, PATH="", FASTSH_NATIVE_ONLY="1", GIT_PAGER="cat",
+                         GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.followRedirects",
+                         GIT_CONFIG_VALUE_0="false")
+
+        def isolated_head(settings: dict[str, str]) -> str:
+            proc = subprocess.run([exe, "run", "--no-stdin", "--", "git rev-parse HEAD"],
+                                  cwd=repo, env=settings, capture_output=True, timeout=10)
+            return proc.stdout.decode().strip() if proc.returncode == 0 else ""
+
+        assert isolated_head(transport) == first_head
+        assert not isolated_head(dict(transport, GIT_CONFIG_COUNT="2"))
+        assert not isolated_head(dict(transport, GIT_CONFIG_KEY_0="core.worktree"))
+        assert not isolated_head(dict(transport, GIT_DIR="missing"))
+        assert isolated_head(transport) == first_head
+
 
 with tempfile.TemporaryDirectory() as temp:
     check(Path(temp))

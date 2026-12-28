@@ -2,6 +2,20 @@
 
 ## Standalone Blood executable
 
+### Full HEAD lookup with injected settings
+
+The Windows suite at `13e3055` matched all eight shell workloads and twelve streaming count workloads against Fastsh 3.2.0. A timing outlier exposed a fallback. Every environment name starting with `GIT_` disabled the native HEAD reader, including agent-provided HTTP transport and credential settings. The fork now validates numbered key/value pairs before consulting the cache and allows a narrow list of transport keys for plain `git rev-parse HEAD`. Unknown or incomplete overrides still go through Git.
+
+The follow-up compared all three x64 binaries together on that query in the same linked worktree, preserving the injected environment. Both Blood builds used 0.0.25. The harness randomized order with seed 73, discarded two warm-ups per engine and verified output on every trial. All runs set `FASTSH_NO_CACHE=0` and `FASTSH_NO_METRICS=1`. Fresh processes shared the operating system file cache. Values are milliseconds.
+
+| Engine | Warm median / p95 (60 MCP calls) | Fresh median / p95 (11 CLI launches) |
+| --- | ---: | ---: |
+| Rust 3.2.0 | 1.039 / 1.206 | 52.809 / 54.205 |
+| Blood at `13e3055` | 54.228 / 61.072 | 69.970 / 78.750 |
+| Blood with transport classification | 0.421 / 0.528 | 15.403 / 16.458 |
+
+This isolates the environment check on one command. It does not measure status, diff, log, other Git configurations or a compiler version change. With eleven launches the reported fresh p95 is the longest sample.
+
 ### Blood 0.0.25 at `be89755`
 
 Both x64 builds used the same commands and files with `FASTSH_NO_CACHE=0` and `FASTSH_NO_METRICS=1`. The Windows harness randomized engine order, discarded two warm-ups per case and checked each result. Warm runs reused an MCP process for 60 trials. Fresh runs started a CLI process for each of 11 trials and shared the operating system file cache. The last 12 rows use 4 MiB inputs for `wc`. Values are median / p95 in milliseconds. With 11 trials, the fresh p95 is the single longest observation.

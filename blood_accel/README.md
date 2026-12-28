@@ -19,6 +19,10 @@ python scripts/test-blood.py $exe
 python scripts/parity-blood.py $exe
 ```
 
+For a side-by-side build use `./scripts/build-blood.ps1 -OutputDirectory target/blood-head`. The output path is relative to the repository root. Set `FASTSH_NATIVE_ONLY=1` and run `python scripts/compare-builtins.py --baseline target/base.exe --exe target/blood-head/fastsh.exe` with a Rust 3.2.0 reference. This checks 66 command examples and 36 additional cases including grouped find expressions, parallel xargs output, byte delimiters, numeric and version sorting, AWK aggregation and jq projections.
+
+The native `git rev-parse HEAD` path accepts a restricted set of injected transport keys. Other Git options and unrecognized overrides still use Git. The [benchmark notes](../docs/blood-benchmarks.md) describe the comparison.
+
 The build links the Blood compiler's LLVM output with the static CRT, icon and manifest. The executable runs without Cargo, a Rust host or an accelerator DLL. Git for Windows supplies Git and Bash for commands outside the native grammar. Set `FASTSH_NATIVE_ONLY=1` to disable Bash fallback. Set `FASTSH_NO_CACHE=1` to bypass the file and search caches.
 
 Dependent jobs receive their output and file variables through a per-job environment. Sessions can launch a program directly or run a Blood worker for simple interactive command lists. The worker writes each response before the next read. More complex interactive scripts still need Bash.

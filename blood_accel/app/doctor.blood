@@ -1,12 +1,8 @@
 namespace fastsh_blood
 
 priv fn git_head(env: std.sys.EnvMap, cwd: str) -> Option<str> needs { std.sys.Fs, Workspace } {
-    // Only full, unqualified HEAD. Leave alternate repos, injected settings,
-    // abbreviated hashes, revision expressions and options to Git.
-    for entry in env.entries_bytes() {
-        let key = entry.key.to_str() ?? ""
-        if std.text.ascii_upper_str(key).starts_with("GIT_") { return .None }
-    }
+    // Validate overrides before consulting the cache, including on a warm hit.
+    if !head_environment(env) { return .None }
     // At a worktree root the .git directory (or linked worktree pointer)
     // identifies the repository. Recheck that identity even on a hot hit.
     let marker = full_path(cwd, ".git")
