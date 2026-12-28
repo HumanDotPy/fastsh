@@ -1,0 +1,196 @@
+namespace fastsh_blood
+priv struct PsArgs {
+    paths: Vec<str> = []
+    flags: Vec<str> = []
+    mode: str = ""
+    ptype: str = ""
+    value: str = ""
+    dest: str = ""
+    count: u64 = 0
+    has_value: bool = false
+    has_dest: bool = false
+    literal: bool = false
+}
+priv fn ps_args(a: Vec<str>) -> Option<PsArgs> {
+    let opts = PsArgs {}
+    let i = 1
+    while i < a.len() {
+        let arg = a[i]
+        let low = std.text.ascii_lower_str(arg)
+        if low == "-raw" || low == "-nonewline" || low == "-name" || low == "-file" || low == "-directory" { opts.flags.push(low) }
+        else if low == "-totalcount" || low == "-tail" {
+            if opts.mode.len() > 0 || i + 1 >= a.len() { return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(a[i + 1])
+            if parsed is .None { return .None }
+            opts.mode = if low == "-totalcount" { "head" } else { "tail" }; opts.count = parsed ?? 0; i += 1
+        } else if low == "-pathtype" {
+            if opts.ptype.len() > 0 || i + 1 >= a.len() { return .None }
+            opts.ptype = std.text.ascii_lower_str(a[i + 1]); i += 1
+        } else if low == "-path" || low == "-literalpath" {
+            if i + 1 >= a.len() { return .None }
+            if low == "-literalpath" { opts.literal = true }
+            opts.paths.push(a[i + 1].clone()); i += 1
+        } else if low == "-value" {
+            if opts.has_value || i + 1 >= a.len() { return .None }
+            opts.value = a[i + 1].clone(); opts.has_value = true; i += 1
+        } else if low == "-destination" {
+            if opts.has_dest || i + 1 >= a.len() { return .None }
+            opts.dest = a[i + 1].clone(); opts.has_dest = true; i += 1
+        } else if low.starts_with("-") { return .None } else { opts.paths.push(arg.clone()) }
+        i += 1
+    }
+    .Some(move opts)
+}
+priv fn ps_resolve(cwd: str, root: str, name: str, literal: bool) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() || name.contains("\u{0}") || name.contains("`") { return .None }
+    if name.contains("*") || name.contains("?") || (!literal && (name.contains("[") || name.contains("]"))) { return .None }
+    if name.byte(0) == ':' { return .None }
+    if name.len() > 1 && name.byte(1) == ':' && (name.len() < 3 || (name.byte(2) != '\\' && name.byte(2) != '/')) { return .None }
+    if name.len() > 2 && name[name.floor_char_boundary(2)..name.len()].contains(":") { return .None }
+    if name.starts_with("\\") && !name.starts_with("\\\\") { return .None }
+    if !root.is_empty() && !file_allowed(root, cwd, name) { return .None }
+    .Some(full_path(cwd, name))
+}
+priv fn ps_lines(text: str) -> Vec<str> {
+    let xs: Vec<str> = []
+    let pos: u64 = 0
+    while pos < text.len() {
+        let start = pos
+        while pos < text.len() && text.byte(pos) != 10 { pos += 1 }
+        let end = pos
+        if end > start && text.byte(end - 1) == 13 { end -= 1 }
+        xs.push(text[start..end].clone())
+        if pos < text.len() { pos += 1 }
+    }
+    move xs
+}
+priv fn ps_base(p: str) -> str {
+    let pos = p.len()
+    let stop = false
+    while pos > 0 && !stop {
+        let b = p.byte(pos - 1)
+        if b == '\\' || b == '/' { stop = true } else { pos -= 1 }
+    }
+    let out = p[pos..p.len()].clone()
+    move out
+}
+priv fn ps_write(path: str, text: str, append: bool) needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, if append { .Append } else { .Truncate })?
+    defer { std.sys.Fs.close_quiet(move fd); Workspace.reset() }
+    std.sys.Fs.write_all(fd, text)?
+}
+priv fn ps_get_content(opts: PsArgs, cwd: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
+    let raw = false
+    for f in opts.flags { if f == "-raw" { raw = true } else { return .None } }
+    if opts.paths.len() != 1 || opts.ptype.len() > 0 || opts.has_value || opts.has_dest || (raw && opts.mode.len() > 0) { return .None }
+    let root = Workspace.root()
+    let .Some(path) = ps_resolve(cwd, root, opts.paths[0], opts.literal) else { return .None }
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if !(meta is .Some(st) && st.kind == .File) { return .Some(error_text(1, "Get-Content: not a file\n")) }
+    let .Some(text) = Workspace.read(path) else { return .Some(error_text(1, "Get-Content: cannot read file\n")) }
+    if raw { return .Some(ok_text(move text)) }
+    let lines = ps_lines(text)
+    let start: u64 = if opts.mode == "tail" && opts.count < lines.len() { lines.len() - opts.count } else { 0 }
+    let end: u64 = if opts.mode == "head" && opts.count < lines.len() { opts.count } else { lines.len() }
+    let out = std.bytes.Bytes.new()
+    for j in start..end { out.push_str(lines[j].clone()); out.push_str("\r\n") }
+    .Some(ok_text(std.bytes.Bytes.into_str_lossy(move out)))
+}
+priv fn ps_test_path(opts: PsArgs, cwd: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
+    if !opts.flags.is_empty() || opts.paths.len() != 1 || opts.mode.len() > 0 || opts.has_value || opts.has_dest || (opts.ptype.len() > 0 && opts.ptype != "leaf" && opts.ptype != "container") { return .None }
+    let root = Workspace.root()
+    let .Some(path) = ps_resolve(cwd, root, opts.paths[0], opts.literal) else { return .None }
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let answer = "False\r\n"
+    if meta is .Some(st) {
+        if st.kind == .File { if opts.ptype != "container" { answer = "True\r\n" } } else if st.kind == .Dir { if opts.ptype != "leaf" { answer = "True\r\n" } } else { return .None }
+    }
+    .Some(ok_text(move answer))
+}
+priv fn ps_get_child(opts: PsArgs, cwd: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
+    let want_name = false; let only_file = false; let only_dir = false
+    for f in opts.flags { if f == "-name" { want_name = true } else if f == "-file" { only_file = true } else if f == "-directory" { only_dir = true } else { return .None } }
+    if !want_name || (only_file && only_dir) || opts.paths.len() > 1 || opts.mode.len() > 0 || opts.ptype.len() > 0 || opts.has_value || opts.has_dest { return .None }
+    let name = if opts.paths.len() == 1 { opts.paths[0].clone() } else { "." }
+    let root = Workspace.root()
+    let .Some(path) = ps_resolve(cwd, root, name, opts.literal) else { return .None }
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if !(meta is .Some(st) && st.kind == .Dir) { return .Some(error_text(1, "Get-ChildItem: not a directory\n")) }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    let .Some(entries) = entries_opt else { return .Some(error_text(1, "Get-ChildItem: cannot list\n")) }
+    let out = std.bytes.Bytes.new()
+    for entry in entries {
+        let nm = entry.name.clone()
+        if !root.is_empty() && !file_allowed(root, path, nm) { continue }
+        let child = full_path(path, nm)
+        let cmeta: Option<std.sys.Stat> = try std.sys.Fs.lstat(child)
+        if cmeta is .Some(st) {
+            if (st.kind != .File && st.kind != .Dir) || (only_file && st.kind != .File) || (only_dir && st.kind != .Dir) { continue }
+            out.push_str(nm); out.push_str("\r\n")
+        }
+    }
+    .Some(ok_text(std.bytes.Bytes.into_str_lossy(move out)))
+}
+priv fn ps_write_content(opts: PsArgs, cwd: str, append: bool) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
+    let no_nl = false
+    for f in opts.flags { if f == "-nonewline" { no_nl = true } else { return .None } }
+    if opts.mode.len() > 0 || opts.ptype.len() > 0 || opts.has_dest { return .None }
+    let name = ""; let value = ""
+    if opts.has_value && opts.paths.len() == 1 { name = opts.paths[0].clone(); value = opts.value.clone() }
+    else if !opts.has_value && opts.paths.len() == 2 { name = opts.paths[0].clone(); value = opts.paths[1].clone() }
+    else { return .None }
+    if name.ends_with(".") || name.ends_with(" ") || name.ends_with("\\") || name.ends_with("/") { return .None }
+    let root = Workspace.root()
+    let .Some(path) = ps_resolve(cwd, root, name, opts.literal) else { return .None }
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if meta is .Some(st) && st.kind != .File { return .None }
+    let data = if no_nl { value.clone() } else { "$value\r\n" }
+    let good = true
+    ps_write(path, data, append) catch { std.sys.IoError { .. } => { good = false } }
+    if !good { return .Some(error_text(1, "Set-Content: write failed\n")) }
+    .Some(ok_text(""))
+}
+priv fn ps_copy_item(opts: PsArgs, cwd: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
+    if !opts.flags.is_empty() || opts.mode.len() > 0 || opts.ptype.len() > 0 || opts.has_value { return .None }
+    let src = ""; let dst = ""
+    if opts.has_dest && opts.paths.len() == 1 { src = opts.paths[0].clone(); dst = opts.dest.clone() }
+    else if !opts.has_dest && opts.paths.len() == 2 { src = opts.paths[0].clone(); dst = opts.paths[1].clone() }
+    else { return .None }
+    if src.ends_with("\\") || src.ends_with("/") || dst.ends_with(".") || dst.ends_with(" ") { return .None }
+    let root = Workspace.root()
+    let .Some(sp) = ps_resolve(cwd, root, src, opts.literal) else { return .None }
+    let .Some(dp) = ps_resolve(cwd, root, dst, opts.literal) else { return .None }
+    let smeta: Option<std.sys.Stat> = try std.sys.Fs.lstat(sp)
+    let .Some(sst) = smeta else { return .Some(error_text(1, "Copy-Item: source not a file\n")) }
+    if sst.kind != .File { return .Some(error_text(1, "Copy-Item: source not a file\n")) }
+    let target = dp.clone()
+    let dmeta: Option<std.sys.Stat> = try std.sys.Fs.lstat(dp)
+    if dmeta is .Some(dstat) {
+        if dstat.kind == .Dir {
+            let leaf = ps_base(src); if leaf.is_empty() { return .None }
+            if !root.is_empty() && !file_allowed(root, dp, leaf) { return .None }
+            target = full_path(dp, leaf)
+        } else if dstat.kind != .File { return .None }
+    }
+    let tmeta: Option<std.sys.Stat> = try std.sys.Fs.lstat(target)
+    if tmeta is .Some(tst) && (tst.kind != .File || (sst.dev == tst.dev && sst.inode == tst.inode)) { return .None }
+    if std.text.ascii_lower_str(sp) == std.text.ascii_lower_str(target) { return .None }
+    let good = Workspace.file_transfer(sp, target, false, false)
+    Workspace.reset()
+    if !good { return .Some(error_text(1, "Copy-Item: write failed\n")) }
+    .Some(ok_text(""))
+}
+priv fn ps_file(a: Vec<str>, cwd: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {
+    if a.len() == 0 { return .None }
+    let cmd = std.text.ascii_lower_str(a[0])
+    let .Some(opts) = ps_args(a) else { return .None }
+    match cmd {
+        "get-content" => ps_get_content(opts, cwd),
+        "test-path" => ps_test_path(opts, cwd),
+        "get-childitem" => ps_get_child(opts, cwd),
+        "set-content" => ps_write_content(opts, cwd, false),
+        "add-content" => ps_write_content(opts, cwd, true),
+        "copy-item" => ps_copy_item(opts, cwd),
+        _ => .None,
+    }
+}

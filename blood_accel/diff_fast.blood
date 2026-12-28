@@ -439,8 +439,9 @@ pub fn run_diff(
     rev_a: str,
     rev_b: str,
     flags: u32,
+    home: str,
     mut out: std.bytes.Bytes,
-) -> bool needs { std.sys.Env, std.sys.Fs, WinDirScan } fails { git.Error, git.index.Error, std.sys.IoError } {
+) -> bool needs { std.sys.Fs, WinDirScan } fails { git.Error, git.index.Error, std.sys.IoError } {
     let repo: git.Repo = git.open(cwd)?
     if repo.bare { return false }
     // Subdirectory relative path display in git diff requires path relativization; fall back cleanly.
@@ -450,7 +451,7 @@ pub fn run_diff(
     let is_cached: bool = (flags & DF_TARGET_CACHED) != 0u32
     let is_trees: bool = (flags & DF_TARGET_TREES) != 0u32
 
-    let cfg: RepoConfig = load_repo_config(repo, "")
+    let cfg: RepoConfig = load_repo_config(repo, "", home)
     let store: git.object.Store = git.object.Store.open(repo)?
 
     let diffs: Vec<git.diff.FileDiff> = []

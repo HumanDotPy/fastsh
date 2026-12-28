@@ -1,0 +1,150 @@
+namespace fastsh_blood
+
+priv fn git_native_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let info: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if info.is_none() { return false }
+    true
+}
+
+priv fn git_native_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let info: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = info else { return false }
+    st.kind == .Dir
+}
+
+priv fn git_native_auto_abbrev(cwd: str) -> Option<u32> needs { std.sys.Fs } {
+    let git_dir = full_path(cwd, ".git")
+    if !git_native_dir_exists(git_dir) { return .None }
+    if git_native_path_exists(full_path(git_dir, "objects/info/alternates")) { return .None }
+    let pack_dir = full_path(git_dir, "objects/pack")
+    if git_native_dir_exists(pack_dir) {
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(pack_dir)
+        let .Some(items) = entries else { return .None }
+        if !items.is_empty() { return .None }
+    }
+    .Some(7u32)
+}
+
+priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.Fs,WinDirScan } {
+    if a.len() < 2 || a[0] != "git" { return .None }
+    let sub = a[1]
+    if !git_profile_ok(env, cwd, sub) { return .None }
+    let home_raw: str = env.get("HOME") ?? ""
+    let home: str = if home_raw.is_empty() { env.get("USERPROFILE") ?? "" } else { home_raw }
+    if sub == "ls-files" {
+        let nul = false
+        for i in 2u64..a.len() {
+            let tok = a[i]
+            if tok == "-z" {
+                nul = true
+            } else if tok != "--cached" && tok != "-c" {
+                return .None
+            }
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        let res: Option<bool> = try run_ls_files(cwd, nul, home, mut buf)
+        if !(res ?? false) { return .None }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        return .Some(JobResult { stdout: move text })
+    }
+    if sub == "status" {
+        let machine = false
+        let porcelain = false
+        let short_fmt = false
+        for i in 2u64..a.len() {
+            let tok = a[i]
+            if tok == "--porcelain" || tok == "--porcelain=v1" {
+                machine = true
+                porcelain = true
+            } else if tok == "-s" || tok == "--short" {
+                machine = true
+                short_fmt = true
+            } else {
+                return .None
+            }
+        }
+        if !machine { return .None }
+        let flags: u32 = 0
+        if short_fmt && !porcelain { flags = ST_FLAG_SHORT_REL }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        let res: Option<bool> = try run_status(cwd, flags, home, mut buf)
+        if !(res ?? false) { return .None }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        return .Some(JobResult { stdout: move text })
+    }
+    if sub == "diff" {
+        let mode: u32 = 0
+        let has_mode = false
+        let cached = false
+        for i in 2u64..a.len() {
+            let tok = a[i]
+            if tok == "--name-only" {
+                if has_mode && mode != DF_MODE_NAME_ONLY { return .None }
+                mode = DF_MODE_NAME_ONLY
+                has_mode = true
+            } else if tok == "--name-status" {
+                if has_mode && mode != DF_MODE_NAME_STATUS { return .None }
+                mode = DF_MODE_NAME_STATUS
+                has_mode = true
+            } else if tok == "--cached" {
+                cached = true
+            } else {
+                return .None
+            }
+        }
+        if !has_mode { return .None }
+        let flags: u32 = mode
+        if cached { flags = flags | DF_TARGET_CACHED }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        let res: Option<bool> = try run_diff(cwd, "", "", flags, home, mut buf)
+        if !(res ?? false) { return .None }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        return .Some(JobResult { stdout: move text })
+    }
+    if sub == "rev-parse" {
+        if a.len() != 4 || a[3] != "HEAD" { return .None }
+        let short_len: u32 = 0u32
+        if a[2] == "--short" {
+            let abbrev_opt = git_native_auto_abbrev(cwd)
+            let .Some(abbrev) = abbrev_opt else { return .None }
+            short_len = abbrev
+        } else if a[2].starts_with("--short=") {
+            for n in 4u64..41u64 {
+                if a[2] == "--short=$n" { short_len = n.to_u32() }
+            }
+            if short_len == 0u32 { return .None }
+        } else {
+            return .None
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let res: Option<bool> = try run_rev_parse(cwd, "HEAD", short_len, mut buf)
+        if !(res ?? false) { return .None }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        return .Some(JobResult { stdout: move text })
+    }
+    if sub == "log" {
+        if a.len() != 4 && a.len() != 5 { return .None }
+        if a.len() == 5 && a[4] != "HEAD" { return .None }
+        let oneline = false
+        let one = false
+        for i in 2u64..4u64 {
+            let tok = a[i]
+            if tok == "--oneline" {
+                oneline = true
+            } else if tok == "-1" {
+                one = true
+            } else {
+                return .None
+            }
+        }
+        if !oneline || !one { return .None }
+        let abbrev_opt = git_native_auto_abbrev(cwd)
+        let .Some(abbrev) = abbrev_opt else { return .None }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        let res: Option<bool> = try run_log_oneline(cwd, "HEAD", 1u32, abbrev, 0u32, mut buf)
+        if !(res ?? false) { return .None }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        return .Some(JobResult { stdout: move text })
+    }
+    .None
+}

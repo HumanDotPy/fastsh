@@ -137,6 +137,11 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
             } else {
                 while i < script.len() {
                     let b = script.byte(i)
+                    if b == 92 && i+1 < script.len() {
+                        let e = script.byte(i+1)
+                        if e == 40 || e == 41 || e == 59 { i += 2; continue }
+                    }
+                    if b == 123 && i+1 < script.len() && script.byte(i+1) == 125 { i += 2; continue }
                     if b == 32 || b == 9 || b == '&' || b == ';' || b == '>' || b == '|' { break }
                     if words.is_empty() && script[start..i].contains("=") {
                         if b == 92 && i+1 < script.len() && script.byte(i+1) == 58 { i += 2; continue }
@@ -148,6 +153,9 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                 }
             }
             let token = script[start..i].clone()
+            if c != 34 && c != 39 {
+                token = token.replace("\\(", "(").replace("\\)", ")").replace("\\;", ";")
+            }
             if redirect {
                 if token.contains("*") || (c == 34 && token.contains("\u{24}")) { return .None }
                 if c == 34 || c == 39 { token = token[1..token.len()-1].clone() }

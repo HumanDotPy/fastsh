@@ -1,0 +1,392 @@
+namespace fastsh_blood
+
+priv struct PsPart {
+    env: bool = false
+    quoted: bool = false
+    text: str = ""
+}
+
+priv struct PsWord {
+    parts: Vec<PsPart> = []
+}
+
+priv struct PsStmt {
+    assign: bool = false
+    key: str = ""
+    words: Vec<PsWord> = []
+}
+
+priv fn ps_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ps_env_ref(s: str, start: u64) -> Option<(str, u64)> {
+    if start + 5 > s.len() { return .None }
+    if ps_lower(s.byte(start + 1)) != 101 || ps_lower(s.byte(start + 2)) != 110
+        || ps_lower(s.byte(start + 3)) != 118 || s.byte(start + 4) != 58 {
+        return .None
+    }
+    let i = start + 5
+    while i < s.len() {
+        let b = s.byte(i)
+        let name_char = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95
+        if !name_char { break }
+        i += 1
+    }
+    if i == start + 5 { return .None }
+    .Some((s[start + 5..i].clone(), i))
+}
+
+priv fn ps_word(s: str, start: u64) -> Option<(PsWord, u64)> {
+    let word = PsWord {}
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 59 { break }
+        if b == 39 {
+            i += 1
+            let lit = ""
+            let closed = false
+            let seg = i
+            while i < s.len() {
+                let c = s.byte(i)
+                if c == 39 {
+                    if seg < i { lit.push(s[seg..i]) }
+                    if i + 1 < s.len() && s.byte(i + 1) == 39 {
+                        lit.push("'")
+                        i += 2
+                        seg = i
+                    } else {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                } else { i += 1 }
+            }
+            if !closed { return .None }
+            word.parts.push(PsPart { text: move lit })
+        } else if b == 34 {
+            i += 1
+            let lit = ""
+            let closed = false
+            let seg = i
+            while i < s.len() {
+                let c = s.byte(i)
+                if c == 34 {
+                    if seg < i { lit.push(s[seg..i]) }
+                    if i + 1 < s.len() && s.byte(i + 1) == 34 {
+                        lit.push("\"")
+                        i += 2
+                        seg = i
+                    } else {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                } else if c == 96 {
+                    return .None
+                } else if c == 92 && i + 1 < s.len() && s.byte(i + 1) == 36 {
+                    return .None
+                } else if c == 36 {
+                    if seg < i { lit.push(s[seg..i]) }
+                    if lit != "" {
+                        word.parts.push(PsPart { text: lit.clone() })
+                        lit = ""
+                    }
+                    let found = ps_env_ref(s, i)
+                    let .Some((name, next)) = found else { return .None }
+                    word.parts.push(PsPart { env: true, quoted: true, text: move name })
+                    i = next
+                    seg = i
+                } else { i += 1 }
+            }
+            if !closed { return .None }
+            if lit != "" || word.parts.is_empty() {
+                word.parts.push(PsPart { text: move lit })
+            }
+        } else if b == 36 {
+            let found = ps_env_ref(s, i)
+            let .Some((name, next)) = found else { return .None }
+            word.parts.push(PsPart { env: true, text: move name })
+            i = next
+        } else {
+            if b == 96 || b == 124 || b == 38 || b == 60 || b == 62 || b == 40
+                || b == 41 || b == 123 || b == 125 || b == 64 || b == 35 || b == 44 {
+                return .None
+            }
+            if b == 92 && i + 1 < s.len() && s.byte(i + 1) == 36 { return .None }
+            let seg = i
+            i += 1
+            while i < s.len() {
+                let c = s.byte(i)
+                if c == 92 && i + 1 < s.len() && s.byte(i + 1) == 36 { return .None }
+                if c == 32 || c == 9 || c == 10 || c == 13 || c == 59
+                    || c == 39 || c == 34 || c == 36 { break }
+                if c == 96 || c == 124 || c == 38 || c == 60 || c == 62 || c == 40
+                    || c == 41 || c == 123 || c == 125 || c == 64 || c == 35 || c == 44 {
+                    return .None
+                }
+                i += 1
+            }
+            word.parts.push(PsPart { text: s[seg..i].clone() })
+        }
+    }
+    if word.parts.is_empty() { return .None }
+    .Some((move word, i))
+}
+
+priv fn ps_parse(script: str) -> Option<(Vec<PsStmt>, bool)> {
+    let stmts: Vec<PsStmt> = []
+    let has_env = false
+    let i: u64 = 0
+    while i < script.len() {
+        while i < script.len() {
+            let b = script.byte(i)
+            if b == 32 || b == 9 || b == 10 || b == 13 || b == 59 {
+                i += 1
+            } else { break }
+        }
+        if i >= script.len() { break }
+        if script.byte(i) == 36 {
+            let found = ps_env_ref(script, i)
+            if found is .Some(pair) {
+                let (key, next) = pair
+                let j = next
+                while j < script.len() && (script.byte(j) == 32 || script.byte(j) == 9) {
+                    j += 1
+                }
+                if j < script.len() && script.byte(j) == 61
+                    && (j + 1 >= script.len() || script.byte(j + 1) != 61) {
+                    i = j + 1
+                    while i < script.len() && (script.byte(i) == 32 || script.byte(i) == 9) {
+                        i += 1
+                    }
+                    if i >= script.len() || script.byte(i) == 59 || script.byte(i) == 10
+                        || script.byte(i) == 13 {
+                        return .None
+                    }
+                    let parsed = ps_word(script, i)
+                    let .Some((word, after)) = parsed else { return .None }
+                    let stmt = PsStmt {}
+                    stmt.assign = true
+                    stmt.key = move key
+                    stmt.words.push(move word)
+                    has_env = true
+                    i = after
+                    while i < script.len() && (script.byte(i) == 32 || script.byte(i) == 9) {
+                        i += 1
+                    }
+                    if i < script.len() && script.byte(i) != 59 && script.byte(i) != 10
+                        && script.byte(i) != 13 {
+                        return .None
+                    }
+                    stmts.push(move stmt)
+                    continue
+                }
+            }
+        }
+        let stmt = PsStmt {}
+        let words: Vec<PsWord> = []
+        while i < script.len() {
+            let b = script.byte(i)
+            if b == 32 || b == 9 {
+                i += 1
+                continue
+            }
+            if b == 59 || b == 10 || b == 13 { break }
+            let parsed = ps_word(script, i)
+            let .Some((word, after)) = parsed else { return .None }
+            for k in 0..word.parts.len() {
+                if word.parts[k].env { has_env = true }
+            }
+            words.push(move word)
+            i = after
+        }
+        if words.is_empty() { return .None }
+        stmt.words = move words
+        stmts.push(move stmt)
+    }
+    if stmts.is_empty() { return .None }
+    .Some((move stmts, has_env))
+}
+
+priv fn ps_env_find(env: std.sys.EnvMap, name: str) -> Option<str> {
+    if env.get(name) is .Some(value) {
+        let found = value.clone()
+        return .Some(move found)
+    }
+    let want = std.text.lower(name)
+    for entry in env.entries_bytes() {
+        let key = entry.key.to_str() ?? ""
+        if std.text.lower(key) == want {
+            let value = entry.value.to_str() ?? ""
+            let found = value.clone()
+            return .Some(move found)
+        }
+    }
+    .None
+}
+
+priv fn ps_expand(word: PsWord, env: std.sys.EnvMap) -> str {
+    let out = ""
+    for part in word.parts {
+        if part.env {
+            let value = ps_env_find(env, part.text) ?? ""
+            out.push(value)
+        } else {
+            out.push(part.text)
+        }
+    }
+    out
+}
+
+priv fn ps_expand_opt(word: PsWord, env: std.sys.EnvMap) -> Option<str> {
+    let out = ""
+    for part in word.parts {
+        if part.env {
+            let value = ps_env_find(env, part.text)
+            let .Some(found) = value else { return .None }
+            out.push(found)
+        } else {
+            out.push(part.text)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn ps_file_name(name: str) -> bool {
+    match name {
+        "get-content" | "set-content" | "add-content" | "test-path"
+        | "get-childitem" | "copy-item" => true,
+        _ => false,
+    }
+}
+
+priv fn ps_env_key(env: std.sys.EnvMap, key: str) -> str {
+    let want = std.text.lower(key)
+    for entry in env.entries_bytes() {
+        let existing = entry.key.to_str() ?? ""
+        if std.text.lower(existing) == want { return existing.clone() }
+    }
+    key.clone()
+}
+
+priv fn ps_readonly_native(name: str) -> bool {
+    match name {
+        "cat" | "pwd" | "printenv" | "wc" | "head" | "tail" | "ls" | "stat"
+        | "du" | "basename" | "dirname" | "realpath" | "grep" | "egrep" | "fgrep"
+        | "rg" | "fd" | "md5sum" | "sha1sum" | "sha256sum" | "sha384sum"
+        | "sha512sum" | "jq" | "cut" | "tr" | "slice" | "outline" | "fold"
+        | "nl" | "compact" | "diff" | "seq" | "which" | "hostname" | "whoami"
+        | "test" | "[" | "printf" | "true" | "false" => true,
+        _ => false,
+    }
+}
+
+priv fn ps_eval(env: std.sys.EnvMap, last: PsStmt, standalone: bool, cmd_name: str, file_cmd: bool, cwd: str, ms: u64) -> Option<JobResult>
+    needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    if standalone {
+        let part = last.words[0].parts[0]
+        let found = ps_env_find(env, part.text)
+        if found is .Some(value) { return .Some(ok_text("$value\n")) }
+        if part.quoted { return .Some(ok_text("\n")) }
+        return .Some(ok_text(""))
+    }
+    if cmd_name == "write-output" || cmd_name == "echo" {
+        let out = ""
+        for idx in 1..last.words.len() {
+            let word = last.words[idx]
+            let bare = word.parts.len() == 1 && word.parts[0].env && !word.parts[0].quoted
+            let missing = bare && ps_env_find(env, word.parts[0].text).is_none()
+            if !missing {
+                out.push(ps_expand(word, env))
+                out.push("\n")
+            }
+        }
+        return .Some(ok_text(move out))
+    }
+    let argv: Vec<str> = []
+    argv.push(cmd_name.clone())
+    for idx in 1..last.words.len() {
+        let expanded = ps_expand_opt(last.words[idx], env)
+        let .Some(value) = expanded else { return .None }
+        argv.push(move value)
+    }
+    if file_cmd { return ps_file(argv, cwd) }
+    let stage = Stage { argv: move argv }
+    let root = Workspace.root()
+    if root != "" && !stage_allowed(stage, cwd, root) {
+        return .Some(error_text(1, "fastsh: denied by root fence"))
+    }
+    let result = local_command(env, stage.argv, cwd, "", ms, false)?
+    let .Some(done) = result else { return .None }
+    .Some(move done)
+}
+
+priv fn ps_native(env: std.sys.EnvMap, script: str, cwd: str, ms: u64) -> Option<JobResult>
+    needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let parsed = ps_parse(script)
+    let .Some(info) = parsed else { return .None }
+    let (stmts, has_env) = info
+    for idx in 0..stmts.len() {
+        if idx + 1 < stmts.len() && !stmts[idx].assign { return .None }
+    }
+    let last_idx = stmts.len() - 1
+    let last = stmts[last_idx]
+    let has_command = !last.assign
+    let standalone = false
+    let cmd_name = ""
+    let file_cmd = false
+    let ps_required = has_env
+    if has_command {
+        let first = last.words[0]
+        if last.words.len() == 1 && first.parts.len() == 1 && first.parts[0].env {
+            standalone = true
+            ps_required = true
+        } else {
+            let literal = ""
+            let dynamic = false
+            for k in 0..first.parts.len() {
+                if first.parts[k].env {
+                    dynamic = true
+                } else {
+                    literal.push(first.parts[k].text)
+                }
+            }
+            if dynamic || literal == "" { return .None }
+            cmd_name = std.text.lower(literal)
+            if cmd_name == "write-output" || (cmd_name == "echo" && has_env) {
+                ps_required = true
+            } else if ps_file_name(cmd_name) {
+                file_cmd = true
+                ps_required = true
+            } else if has_env {
+                if !ps_readonly_native(cmd_name) { return .None }
+            }
+        }
+    }
+    if !ps_required { return .None }
+    let has_assign = false
+    for idx in 0..stmts.len() {
+        if stmts[idx].assign { has_assign = true }
+    }
+    if !has_assign {
+        return ps_eval(env, last, standalone, cmd_name, file_cmd, cwd, ms)?
+    }
+    let local_env = env.clone()
+    for idx in 0..stmts.len() {
+        if stmts[idx].assign {
+            let stmt = stmts[idx]
+            let expanded = ps_expand_opt(stmt.words[0], local_env)
+            let .Some(value) = expanded else { return .None }
+            let actual = ps_env_key(local_env, stmt.key)
+            let updated = std.sys.EnvMap.set(move local_env, actual, value) catch {
+                std.Malformed { .. } => { return .None }
+            }
+            local_env = move updated
+        }
+    }
+    if !has_command { return .Some(ok_text("")) }
+    return ps_eval(local_env, last, standalone, cmd_name, file_cmd, cwd, ms)?
+}

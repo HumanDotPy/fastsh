@@ -213,13 +213,9 @@ priv fn classify_section(hdr: [u8], want_branch: str) -> u8 {
 }
 
 /// Loads merged global (`~/.gitconfig`) + repository (`<common_dir>/config`) parity settings.
-pub fn load_repo_config(repo: git.Repo, want_branch: str) -> RepoConfig needs { std.sys.Env, std.sys.Fs } {
+pub fn load_repo_config(repo: git.Repo, want_branch: str, home: str) -> RepoConfig needs { std.sys.Fs } {
     let cfg: RepoConfig = RepoConfig {}
-    let home_opt: Option<str> = match std.sys.Env.var("USERPROFILE") {
-        .Some(v) => .Some(v),
-        .None => std.sys.Env.var("HOME"),
-    }
-    if home_opt is .Some(home) {
+    if home.len() > 0u64 {
         let gpath: str = std.path.join_in(std.path.host_flavor(), home, ".gitconfig")
         let graw: Option<std.bytes.Bytes> = try {
             .Some(std.sys.Fs.read_regular_bounded(gpath, MAX_CONFIG_FILE_BYTES)?)
@@ -294,11 +290,12 @@ pub fn contains_crlf(data: [u8]) -> bool {
 pub fn run_ls_files(
     cwd: str,
     nul_sep: bool,
+    home: str,
     mut out: std.bytes.Bytes,
-) -> bool needs { std.sys.Env, std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError } {
+) -> bool needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError } {
     let repo: git.Repo = git.open(cwd)?
     if repo.bare { return false }
-    let cfg: RepoConfig = load_repo_config(repo, "")
+    let cfg: RepoConfig = load_repo_config(repo, "", home)
     let ix: git.index.Index = read_index_compat(repo, git.index.Options.default())?
     let listed: Vec<git.index.Listed> = ix.list(repo.prefix, git.index.Options.default())
     let slab: [u8] = ix.path_slab()

@@ -326,6 +326,82 @@ def check(home: Path) -> None:
         ("run", dict(cmd="slice @1:1,1-2")), ("run", dict(cmd="cat < @1"))])
     assert output(ok).count("1: inside") == 2 and output(redirect).startswith("inside")
 
+    old_path = env.get("PATH", "")
+    env["FASTSH_NATIVE_ONLY"] = "1"
+    env["PATH"] = ""
+    env.update(FASTSH_PS_NAME="Ada", fastsh_ps_lower="Case",
+               FASTSH_PS_EXISTING="outer")
+    env.pop("FASTSH_PS_SCOPED", None)
+    try:
+        def pwsh(script: str) -> str:
+            return cli("run", script)
+
+        assert pwsh("$env:FASTSH_PS_NAME") == "Ada\n"
+        assert pwsh("Write-Output hello") == "hello\n"
+        assert pwsh("write-output $env:FASTSH_PS_NAME") == "Ada\n"
+        assert pwsh("Write-Output $env:fastsh_ps_name") == "Ada\n"
+        assert pwsh("Write-Output $env:FASTSH_PS_LOWER") == "Case\n"
+        assert pwsh('Write-Output "Hello $env:FASTSH_PS_NAME!"') == "Hello Ada!\n"
+        assert pwsh("Write-Output 'Hello $env:FASTSH_PS_NAME!'") == "Hello $env:FASTSH_PS_NAME!\n"
+        assert pwsh("$env:FASTSH_PS_SCOPED='kept'; echo $env:FASTSH_PS_SCOPED") == "kept\n"
+        assert pwsh('Write-Output "[$env:FASTSH_PS_SCOPED]"') == "[]\n"
+        assert pwsh("$env:fastsh_ps_existing='inner'; echo $env:FASTSH_PS_EXISTING") == "inner\n"
+        assert pwsh("$env:FASTSH_PS_EXISTING") == "outer\n"
+
+        blob = b"\x00\xff\r\nA\x80"
+        (home / "blob.bin").write_bytes(blob)
+        assert pwsh("Copy-Item -LiteralPath blob.bin -Destination copy.bin") == ""
+        assert (home / "copy.bin").read_bytes() == blob
+
+        (home / "raw.txt").write_bytes(b"unterminated")
+        assert pwsh("Get-Content -LiteralPath raw.txt -Raw") == "unterminated"
+        assert pwsh("Set-Content -LiteralPath nonewline.txt -Value exact -NoNewline") == ""
+        assert (home / "nonewline.txt").read_bytes() == b"exact"
+
+        meta = 'a&b|c<d>e; $env:NOPE (x) "q"'
+        assert pwsh(f"Set-Content -LiteralPath meta.txt -Value '{meta}'") == ""
+        assert pwsh("Get-Content -LiteralPath meta.txt") == meta + "\n"
+
+        (home / "ps[1].txt").write_bytes(b"alpha\nbeta\ngamma\n")
+        assert pwsh("Get-Content -LiteralPath 'ps[1].txt'") == "alpha\nbeta\ngamma\n"
+        assert pwsh("get-content -literalpath 'ps[1].txt' -tail 2") == "beta\ngamma\n"
+
+        (home / "leaf.txt").write_bytes(b"leaf\n")
+        (home / "psdir").mkdir()
+        (home / "psdir/a.txt").write_bytes(b"a")
+        (home / "psdir/b.txt").write_bytes(b"b")
+        assert pwsh("Test-Path -LiteralPath leaf.txt -PathType Leaf") == "True\n"
+        assert pwsh("test-path -literalpath psdir -pathtype leaf") == "False\n"
+        assert pwsh("Test-Path -LiteralPath missing.txt -PathType Leaf") == "False\n"
+        assert sorted(pwsh("Get-ChildItem -LiteralPath psdir -Name").splitlines()) == [
+            "a.txt", "b.txt"]
+
+        assert pwsh("Set-Content -LiteralPath out.txt -Value first") == ""
+        assert pwsh("Add-Content -LiteralPath out.txt -Value second") == ""
+        assert pwsh("Get-Content -LiteralPath out.txt") == "first\nsecond\n"
+        assert pwsh("Set-Content -LiteralPath out.txt -Value reset") == ""
+        assert pwsh("Get-Content -LiteralPath out.txt") == "reset\n"
+
+        escapes = [
+            "Get-Content -LiteralPath ../work2/secret",
+            "Get-Content -LiteralPath link/secret",
+            "Set-Content -LiteralPath link/escape -Value denied",
+            "Add-Content -LiteralPath ../work2/secret -Value denied",
+            "Test-Path -LiteralPath ../work2/secret -PathType Leaf",
+            "Get-ChildItem -LiteralPath link -Name",
+        ]
+        denied = rpc("--root", str(root), calls=[
+            ("run", dict(cmd=script)) for script in escapes])
+        assert all(r["isError"] for r in denied), denied
+        assert not (other / "escape").exists() and not (root / "escape").exists()
+        assert (other / "secret").read_text() == "outside"
+    finally:
+        env["PATH"] = old_path
+        del env["FASTSH_NATIVE_ONLY"]
+        for key in ("FASTSH_PS_NAME", "fastsh_ps_lower", "FASTSH_PS_SCOPED",
+                    "FASTSH_PS_EXISTING"):
+            env.pop(key, None)
+
     session = runpy.run_path(str(Path(__file__).with_name("bench-windows.py")))["Session"]
     with ExitStack() as stack:
         server = session(stack, str(exe))

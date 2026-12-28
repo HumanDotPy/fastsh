@@ -2,7 +2,7 @@ namespace fastsh_blood
 
 // The standard library supplies the exact Win32 structures. No intermediate
 // packed records, per-entry stat calls or C marshalling buffer are required.
-pub extern service WinDirScan {
+pub shareable extern service WinDirScan {
     fn first(@ptr path: [u16], level: u32, mut data: std.sys.WinFindDataW, mode: u32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
     fn next(handle: u64, mut data: std.sys.WinFindDataW) -> i32 = "FindNextFileW"
     fn close(handle: u64) -> i32 = "FindClose"

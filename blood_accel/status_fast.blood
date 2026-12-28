@@ -656,8 +656,9 @@ priv fn entry_section_rank(e: git.status.Entry) -> u8 {
 pub fn run_status(
     cwd: str,
     flags: u32,
+    home: str,
     mut out: std.bytes.Bytes,
-) -> bool needs { std.sys.Env, std.sys.Fs, WinDirScan } fails { git.Error, git.index.Error, std.sys.IoError } {
+) -> bool needs { std.sys.Fs, WinDirScan } fails { git.Error, git.index.Error, std.sys.IoError } {
     let repo: git.Repo = git.open(cwd)?
     if repo.bare { return false }
     let short_rel: bool = (flags & ST_FLAG_SHORT_REL) != 0u32
@@ -672,7 +673,7 @@ pub fn run_status(
 
     let branch_opt: Option<str> = git.refs.head_branch(repo)?
     let branch_name: str = match branch_opt { .Some(b) => b.clone(), .None => "" }
-    let cfg: RepoConfig = load_repo_config(repo, branch_name)
+    let cfg: RepoConfig = load_repo_config(repo, branch_name, home)
     // Global core.excludesfile: fall back when untracked/ignored scan is active so global excludes match 100%.
     if cfg.has_excludesfile && (include_untracked || include_ignored) { return false }
 

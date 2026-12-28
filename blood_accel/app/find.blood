@@ -237,10 +237,14 @@ priv fn find_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, ms: u64) -> Job
             } else { argv.push(arg.clone()) }
         }
         if plan.batch && !replaced { for j in pos..end { argv.push(state.paths[j].clone()) } }
-        let row = xargs_invoke(env,argv,cwd,ms-elapsed)
+        let run = xargs_invoke(env,argv,cwd,ms-elapsed)
+        let writes = run.writes
+        let row = move run.result
         result.stdout.push(row.stdout)
         result.stderr.push(row.stderr)
-        Workspace.reset()
+        if writes {
+            Workspace.reset()
+        }
         if row.exit_code != 0 { result.exit_code = row.exit_code }
         if row.timed_out { result.timed_out = true; break }
         pos = end

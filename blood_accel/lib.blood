@@ -41,7 +41,11 @@ pub fn fastsh_blood_git_ls_files(
     let nul_sep: bool = (flags & 1u32) != 0u32
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     let res: Option<bool> = provide { std.sys.Host } {
-        try run_ls_files(cwd_str, nul_sep, mut buf)
+        let home: str = match std.sys.Env.var("USERPROFILE") {
+            .Some(v) => v,
+            .None => std.sys.Env.var("HOME") ?? "",
+        }
+        try run_ls_files(cwd_str, nul_sep, home, mut buf)
     }
     if !(res ?? false) { return -1i32 }
     write_abi_output(buf.view_of(), mut out, mut out_len)
@@ -61,7 +65,11 @@ pub fn fastsh_blood_git_status(
     if cwd_str.len() == 0u64 { return -1i32 }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
     let res: Option<bool> = provide { std.sys.Host, WinDirScan } {
-        try run_status(cwd_str, flags, mut buf)
+        let home: str = match std.sys.Env.var("USERPROFILE") {
+            .Some(v) => v,
+            .None => std.sys.Env.var("HOME") ?? "",
+        }
+        try run_status(cwd_str, flags, home, mut buf)
     }
     if !(res ?? false) { return -1i32 }
     write_abi_output(buf.view_of(), mut out, mut out_len)
@@ -85,7 +93,11 @@ pub fn fastsh_blood_git_diff(
     let .Some(rb_str) = decode_utf8_arg(rev_b) else { return -1i32 }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
     let res: Option<bool> = provide { std.sys.Host, WinDirScan } {
-        try run_diff(cwd_str, ra_str, rb_str, flags, mut buf)
+        let home: str = match std.sys.Env.var("USERPROFILE") {
+            .Some(v) => v,
+            .None => std.sys.Env.var("HOME") ?? "",
+        }
+        try run_diff(cwd_str, ra_str, rb_str, flags, home, mut buf)
     }
     if !(res ?? false) { return -1i32 }
     write_abi_output(buf.view_of(), mut out, mut out_len)

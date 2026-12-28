@@ -81,6 +81,7 @@ priv shareable service Workspace {
     fn set_time(path: str, ticks: u64) -> bool
     fn file_transfer(source: str, dest: str, link: bool, exclusive: bool) -> bool
     fn root() -> str
+    fn git_query(env: std.sys.EnvMap, argv: Vec<str>, cwd: str) -> Option<JobResult>
     fn read(path: str) -> Option<str>
     fn reset()
     fn stats() -> str
@@ -99,7 +100,7 @@ priv fn drop_ledger(move ledger: std.sync.Mutex<Ledger>) {
     let _ = std.sync.Mutex.into_inner(move ledger)
 }
 
-priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Workspace needs { std.sys.Fs, Change, std.sys.Clock, std.sys.Dns, WinHttp, FileApi } {
+priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Workspace needs { std.sys.Fs, Change, std.sys.Clock, std.sys.Dns, WinHttp, FileApi, WinDirScan } {
     let files: std.sync.Mutex<FileStore> = std.sync.Mutex.new(FileStore {})
     let ledger: std.sync.Mutex<Ledger> = std.sync.Mutex.new(Ledger {})
     let pages: std.sync.Mutex<Vec<WebPage>> = std.sync.Mutex.new([])
@@ -210,6 +211,10 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str): Wo
         if src.is_empty() || dst.is_empty() { return false }
         if link { return FileApi.link(dst.view_of(), src.view_of(), 0) != 0 }
         FileApi.copy(src.view_of(), dst.view_of(), if exclusive { 1 } else { 0 }) != 0
+    }
+    fn git_query(env: std.sys.EnvMap, argv: Vec<str>, cwd: str) -> Option<JobResult> {
+        if !fence.is_empty() { return .None }
+        native_git(env,argv,cwd)
     }
     fn root() -> str { fence.clone() }
     fn release(handle: u64) { let _ = Change.close(handle) }

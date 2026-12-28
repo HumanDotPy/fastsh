@@ -111,27 +111,205 @@ priv fn xargs_next(input: str, mut pos: u64, plan: XargsPlan) -> Option<str> {
     .Some(move item)
 }
 
-priv fn xargs_invoke(env: std.sys.EnvMap, argv: Vec<str>, cwd: str, ms: u64) -> JobResult
+priv struct XargsEnv {
+    argv: Vec<str> = []
+    changed: bool = false
+}
+
+priv struct XargsRun {
+    result: JobResult
+    writes: bool = false
+}
+
+priv fn xargs_leaf(name: str) -> str {
+    if name.starts_with("/usr/bin/") { return name[9..name.len()].clone() }
+    if name.starts_with("/bin/") { return name[5..name.len()].clone() }
+    name.clone()
+}
+
+priv fn xargs_leaf_kind(leaf: str) -> u64 {
+    if leaf == "sh" || leaf == "bash" || leaf == "env" { return 2 }
+    if leaf == "echo" || leaf == "cat" || leaf == "printf" { return 1 }
+    0
+}
+
+priv fn xargs_kind(name: str) -> u64 {
+    if name.starts_with("/bin/") { return xargs_leaf_kind(name[5..name.len()]) }
+    if name.starts_with("/usr/bin/") { return xargs_leaf_kind(name[9..name.len()]) }
+    xargs_leaf_kind(name)
+}
+
+priv fn xargs_native_only(env: std.sys.EnvMap) -> bool {
+    let flag = env.get("FASTSH_NATIVE_ONLY") ?? ""
+    flag != "" && flag != "0"
+}
+
+priv fn xargs_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = name.byte(0)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { return false }
+    }
+    true
+}
+
+priv fn xargs_env_argv(argv: Vec<str>) -> Option<XargsEnv> {
+    let i: u64 = 1
+    let changed = false
+    let options = true
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && (arg == "-i" || arg == "--ignore-environment") {
+            changed = true
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") { return .None }
+        let eq = arg.find("=") ?? arg.len()
+        if eq == arg.len() { break }
+        if !xargs_env_name(arg[0..eq]) { return .None }
+        options = false
+        changed = true
+        i += 1
+    }
+    if i >= argv.len() { return .None }
+    let parsed = XargsEnv { argv: argv.slice(i,argv.len()), changed: changed }
+    .Some(move parsed)
+}
+
+priv fn xargs_shell_mode(script: str, prefix: str) -> u64 {
+    if !script.starts_with(prefix) { return 0 }
+    let rest = script[prefix.len()..script.len()]
+    if rest == " \"$@\"" { return 2 }
+    if rest == " \"$1\"" { return 1 }
+    0
+}
+
+priv fn xargs_shell_argv(argv: Vec<str>) -> Option<Vec<str>> {
+    if argv.len() < 3 || argv[1] != "-c" { return .None }
+    let script = argv[2]
+    let cmd = ""
+    let mode: u64 = xargs_shell_mode(script,"echo")
+    if mode != 0 {
+        cmd = "echo"
+    } else {
+        mode = xargs_shell_mode(script,"cat")
+        if mode != 0 {
+            cmd = "cat"
+        } else {
+            mode = xargs_shell_mode(script,"printf '%s\\n'")
+            if mode == 0 {
+                mode = xargs_shell_mode(script,"printf \"%s\\n\"")
+            }
+            if mode != 0 {
+                cmd = "printf"
+            }
+        }
+    }
+    if mode == 0 { return .None }
+    let echo = cmd == "echo"
+    if !echo && argv.len() <= 4 { return .None }
+    let format = cmd == "printf"
+    let out: Vec<str> = []
+    out.push(cmd)
+    if format {
+        out.push("%s\\n")
+    }
+    if mode == 1 {
+        if argv.len() > 4 {
+            out.push(argv[4].clone())
+        }
+    } else {
+        for i in 4..argv.len() {
+            out.push(argv[i].clone())
+        }
+    }
+    .Some(move out)
+}
+
+priv fn xargs_local_argv(argv: Vec<str>) -> Option<Vec<str>> {
+    let current = argv.clone()
+    let depth: u64 = 0
+    while depth < 8 && !current.is_empty() {
+        let name = current[0].clone()
+        let leaf = xargs_leaf(name)
+        if leaf == "env" {
+            let .Some(parsed) = xargs_env_argv(current) else { return .None }
+            if parsed.changed { return .None }
+            current = move parsed.argv
+            depth += 1
+            continue
+        }
+        if leaf == "sh" || leaf == "bash" {
+            let .Some(next) = xargs_shell_argv(current) else { return .None }
+            return .Some(move next)
+        }
+        if (leaf == "echo" || leaf == "cat" || leaf == "printf") && builtin_name(leaf) {
+            let out: Vec<str> = []
+            out.push(leaf)
+            for i in 1..current.len() {
+                out.push(current[i].clone())
+            }
+            return .Some(move out)
+        }
+        if name != "xargs" && !name.contains("/") && !name.contains("\\") && (builtin_name(name) || name == "egrep" || name == "fgrep") {
+            return .Some(move current)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn xargs_invoke(env: std.sys.EnvMap, argv: Vec<str>, cwd: str, ms: u64) -> XargsRun
     needs { Workspace, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let name = argv[0]
     let root = Workspace.root()
     if root != "" && !stage_allowed(Stage { argv: argv.clone() },cwd,root) {
-        return error_text(1,"xargs: denied by root fence")
+        return XargsRun { result: error_text(1,"xargs: denied by root fence"), writes: false }
     }
-    if name == "xargs" { return error_text(1,"xargs: recursive invocation") }
-    if builtin_name(name) || name == "egrep" || name == "fgrep" {
+    if name == "xargs" {
+        return XargsRun { result: error_text(1,"xargs: recursive invocation"), writes: false }
+    }
+    let kind = xargs_kind(name)
+    if kind != 2 && !name.contains("/") && !name.contains("\\") && (builtin_name(name) || name == "egrep" || name == "fgrep") {
+        let writes = name != "echo" && name != "cat" && name != "printf"
         let result = local_leaf(env,argv,cwd,"",ms,false) catch {
-            std.sys.IoError { .. } => { return error_text(1,"xargs: $name: file operation failed") }
+            std.sys.IoError { .. } => { return XargsRun { result: error_text(1,"xargs: $name: file operation failed"), writes: writes } }
         }
-        return result ?? error_text(1,"xargs: $name: invalid arguments")
+        return XargsRun { result: result ?? error_text(1,"xargs: $name: invalid arguments"), writes: writes }
     }
-    if root != "" || name.is_empty() { return error_text(127,"xargs: command unavailable") }
+    if kind != 0 {
+        let native = xargs_local_argv(argv)
+        if native is .Some(local) {
+            if root != "" && !stage_allowed(Stage { argv: local.clone() },cwd,root) {
+                return XargsRun { result: error_text(1,"xargs: denied by root fence"), writes: false }
+            }
+            if local.is_empty() || local[0] == "xargs" {
+                return XargsRun { result: error_text(1,"xargs: recursive invocation"), writes: false }
+            }
+            let writes = local[0] != "echo" && local[0] != "cat" && local[0] != "printf"
+            let result = local_leaf(env,local,cwd,"",ms,false) catch {
+                std.sys.IoError { .. } => { return XargsRun { result: error_text(1,"xargs: $name: file operation failed"), writes: writes } }
+            }
+            return XargsRun { result: result ?? error_text(1,"xargs: $name: invalid arguments"), writes: writes }
+        }
+    }
+    if root != "" || name.is_empty() || (kind == 2 && xargs_native_only(env)) {
+        return XargsRun { result: error_text(127,"xargs: command unavailable"), writes: false }
+    }
     let cmd = std.sys.argv_command(argv)
     cmd.env = .Some(command_env(env))
     cmd.stdout = .Capture
     std.sys.in_dir(mut cmd,cwd)
     std.sys.timeout(mut cmd,std.num.min(ms,86400000)*1000000)
-    child(cmd)
+    return XargsRun { result: child(cmd), writes: true }
 }
 
 priv fn xargs_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, input: str, ms: u64) -> JobResult
@@ -169,19 +347,28 @@ priv fn xargs_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, input: str, ms
         }
         let elapsed = (std.sys.Clock.now()-started)/1000000
         if elapsed >= ms { result.timed_out = true; result.exit_code = 124; break }
-        let rows: Vec<JobResult> = if jobs.len() == 1 { [xargs_invoke(env,jobs[0],cwd,ms-elapsed)] }
+        let rows: Vec<XargsRun> = if jobs.len() == 1 { [xargs_invoke(env,jobs[0],cwd,ms-elapsed)] }
             else { std.tasks.par_map(jobs.view_of()) { argv => xargs_invoke(env,argv,cwd,ms-elapsed) } }
-        for i in 0..rows.len() {
-            let row = rows[i]
-            if plan.trace { result.stderr.push(std.text.join(jobs[i]," ")); result.stderr.push("\n") }
+        let changed = false
+        let index: u64 = 0
+        for run in move rows {
+            let writes = run.writes
+            let row = move run.result
+            if plan.trace { result.stderr.push(std.text.join(jobs[index]," ")); result.stderr.push("\n") }
             result.stdout.push(row.stdout)
             result.stderr.push(row.stderr)
             if row.timed_out { result.timed_out = true }
             if row.exit_code != 0 {
                 result.exit_code = match row.exit_code { 126 | 127 => row.exit_code, 255 => 124, _ => 123 }
             }
+            if writes {
+                changed = true
+            }
+            index += 1
         }
-        Workspace.reset()
+        if changed {
+            Workspace.reset()
+        }
         if result.timed_out { result.exit_code = 124; break }
         if plan.width == 1 && result.exit_code >= 124 { break }
     }

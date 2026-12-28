@@ -68,9 +68,28 @@ priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str,
     if ms == 0 { return JobResult { exit_code: 124, timed_out: true } }
     let root = Workspace.root()
     if root != "" && !file_allowed(root, cwd, ".") { return error_text(1, "fastsh: cwd outside root") }
-    if root == "" && script.trim() == "git rev-parse HEAD" {
-        if git_head(env, cwd) is .Some(text) {
-            return JobResult { stdout: move text, elapsed_ms: (std.sys.Clock.now()-start)/1000000 }
+    // Only a complete, unredirected query can bypass the pipeline runner.
+    if root == "" && script.starts_with("git ") && parse_stages(script) is .Some(stages) &&
+        stages.len() == 1 && stages[0].input.is_empty() && !stages[0].discard_errors {
+        let a = stages[0].argv
+        let answer: Option<JobResult> = if a.len() == 3 && a[1] == "rev-parse" && a[2] == "HEAD" {
+            if git_head(env,cwd) is .Some(text) { .Some(ok_text(move text)) } else { .None }
+        } else { Workspace.git_query(env,a,cwd) }
+        if answer is .Some(hit) {
+            hit.elapsed_ms = (std.sys.Clock.now()-start)/1000000
+            return move hit
+        }
+    }
+    if input.is_empty() && (script.contains(":") || script.contains("-")) {
+        let verb = script.find(" ") ?? script.len()
+        if (script.contains("\u{24}") && script.contains(":")) || script[0..verb].contains("-") {
+            let ps = ps_native(env,script,cwd,ms) catch {
+                std.sys.IoError { .. } => .Some(error_text(1,"fastsh: file operation failed"))
+            }
+            if ps is .Some(row) {
+                row.elapsed_ms = (std.sys.Clock.now()-start)/1000000
+                return move row
+            }
         }
     }
     let local = native_run(env, script, cwd, ms, input, has_input) catch {
@@ -151,7 +170,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { Desktop, std.sys.Random, std.sys.Net, 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Change, WinHttp, FileApi, Desktop } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinDirScan, Change, WinHttp, FileApi, Desktop } {
         let args = std.os.args()
         let fence = std.sys.Env.var("FASTSH_ROOT") ?? ""
         if arg_at(args, 0) == "mcp" && args.len() > 1 {

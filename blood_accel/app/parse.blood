@@ -122,3 +122,34 @@ test "lexer rejects unsupported syntax before execution" {
     assert parts.len() == 2 && parts[0].argv.len() == 3
     assert parts[0].argv[1] == "a|b" && parts[1].input == "file"
 }
+
+test "find exec and xargs replacement parse without a shell" {
+    let .Some(found) = parse_stages("find . -type f -exec echo {} \\;") else { assert false; return }
+    assert found.len() == 1 && found[0].argv.len() == 8
+    assert found[0].argv[6] == "{}" && found[0].argv[7] == ";"
+    let .Some(batch) = parse_stages("find . -type f -exec echo {} +") else { assert false; return }
+    assert batch[0].argv[6] == "{}" && batch[0].argv[7] == "+"
+    let .Some(replace) = parse_stages("xargs -I{} sh -c 'echo \"\u{24}1\"' _ {}") else { assert false; return }
+    assert replace[0].argv[1] == "-I{}" && replace[0].argv[4] == "echo \"\u{24}1\""
+    assert replace[0].argv[6] == "{}"
+    let .Some(pipe) = parse_stages("find . -type f -exec echo {} \\; | xargs -I{} sh -c 'echo \"\u{24}1\"' _ {}") else { assert false; return }
+    assert pipe.len() == 2 && pipe[0].argv[7] == ";" && pipe[1].argv[6] == "{}"
+    let .Some(plan) = plan_list("find . -type f -exec echo {} \\;", false) else { assert false; return }
+    assert plan[0].args[6] == "{}" && plan[0].args[7] == ";"
+    let .Some(planned) = plan_list("xargs -I{} sh -c 'echo \"\u{24}1\"' _ {}", false) else { assert false; return }
+    assert planned[0].args[1] == "-I{}" && planned[0].args[4] == "'echo \"\u{24}1\"'"
+    assert plan_list("find . -type f -exec echo {} +", false).is_some()
+    assert plan_list("find . -type f -exec echo {} \\; | xargs -I{} sh -c 'echo \"\u{24}1\"' _ {}", false).is_some()
+}
+
+test "find exec and xargs unsafe syntax stays declined" {
+    assert parse_stages("find . -type f -exec echo {} ;").is_none()
+    assert parse_stages("find . -type f -exec echo {} \\; && echo y").is_none()
+    assert parse_stages("find . -type f -exec echo {a,b} \\;").is_none()
+    assert parse_stages("xargs -I{} sh -c \"echo \u{24}1\" _ {}").is_none()
+    assert parse_stages("xargs -I{} sh -c 'echo \"\u{24}1\"' _ {} |").is_none()
+    assert plan_list("find . -type f -exec echo {a,b} \\;", false).is_none()
+    assert plan_list("find . -type f -exec echo {} \u{24}(echo x)", false).is_none()
+    assert plan_list("find . -type f -exec echo * \\;", false).is_none()
+    assert plan_list("xargs -I{} sh -c 'echo \"\u{24}1\"' _ {", false).is_none()
+}

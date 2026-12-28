@@ -16,12 +16,17 @@ $exe = (Resolve-Path target/blood/fastsh.exe).Path
 & $exe run 'rg -l "pub fn " src | wc -l'
 ./scripts/verify-release.ps1 -ExePath $exe -ExpectedArch amd64
 python scripts/test-blood.py $exe
+python scripts/test-native-dispatch.py $exe
 python scripts/parity-blood.py $exe
 ```
 
 For a side-by-side build use `./scripts/build-blood.ps1 -OutputDirectory target/blood-head`. The output path is relative to the repository root. Set `FASTSH_NATIVE_ONLY=1` and run `python scripts/compare-builtins.py --baseline target/base.exe --exe target/blood-head/fastsh.exe` with a Rust 3.2.0 reference. This checks 66 command examples and 144 additional cases covering date formats, predicates, temporary paths, recursive removal, echo escapes, unified diffs, grouped find expressions, parallel xargs output, byte delimiters, sorting, AWK aggregation, jq projections, fixed-point sequences, printf diagnostics, environment isolation, directory listings and pipeline status.
 
-The native `git rev-parse HEAD` path accepts a restricted set of injected transport keys. Other Git options and unrecognized overrides still use Git. The [benchmark notes](../docs/blood-benchmarks.md) describe the comparison.
+The native `git rev-parse HEAD` path accepts a restricted set of injected transport keys. Standalone queries can also run `ls-files`, porcelain and short status, name-only and name-status diffs, short HEAD revisions and a single oneline log entry in process. Unsupported options and configuration overrides fall back to Git. Automatic short IDs currently require a loose-object repository. The dispatch tests compare a disposable repository with Git and then isolate PATH to verify native execution.
+
+Direct commands accept a limited PowerShell subset including `$env:NAME`, request-local assignments, `Write-Output`, `Get-Content`, `Test-Path`, `Get-ChildItem -Name`, `Set-Content`, `Add-Content` and file-only `Copy-Item`. Prefer `-LiteralPath` for bracketed names. This parser does not implement general PowerShell pipelines or scripts.
+
+For `find -exec` and `xargs`, simple positional wrappers such as `sh -c 'echo "$1"' _` and `sh -c 'cat "$@"' _` pass arguments directly to native commands. Other shell bodies can still require an external program. The [benchmark notes](../docs/blood-benchmarks.md) describe the comparison.
 
 The build links the Blood compiler's LLVM output with the static CRT, icon and manifest. The executable runs without Cargo, a Rust host or an accelerator DLL. Git for Windows supplies Git and Bash for commands outside the native grammar. Set `FASTSH_NATIVE_ONLY=1` to disable Bash fallback. Set `FASTSH_NO_CACHE=1` to bypass the file and search caches.
 
