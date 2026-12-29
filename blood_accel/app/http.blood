@@ -236,7 +236,7 @@ priv fn web_send(req: WebRequest, addr: WebAddress, ip: str, proxy: str, validat
     meta.ttl = 3600
     let t = std.num.clamp(req.timeout, 1, 120000).to_i32()
     let start = std.sys.Clock.now()
-    let agent = std.sys.utf8_to_utf16_nul("fastsh/3.2.0")
+    let agent = std.sys.utf8_to_utf16_nul("fastsh/4.0.0")
     let via_proxy = !proxy.is_empty()
     let proxy_wide = std.sys.utf8_to_utf16_nul(proxy)
     let access: u32 = if via_proxy { 3 } else { 1 }

@@ -2,7 +2,7 @@
 
 All notable changes to the Windows Blood-accelerated `HumanDotPy/fastsh` edition are documented here.
 
-## [Unreleased] — 100% Pure Blood `v0.0.26` (Rust & Cargo Removed)
+## [4.0.0] - 2026-12-29 — 100% Pure Blood `v0.0.26` (Rust & Cargo Removed)
 
 ### Changed — Complete Rust & Cargo Removal + Blood `v0.0.26` Upgrade
 - **Upgraded toolchain and locked packages to Blood `v0.0.26`** (`blood_accel/package.blood`, `blood_accel/package.lock`, `diff`, `git`, `git.config`, `regex`, `walk`).

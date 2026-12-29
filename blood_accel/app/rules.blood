@@ -32,13 +32,14 @@ priv fn rule_text(agent: Agent) -> str {
         _ => "",
     }
     let text = "<!-- fastsh:start -->\n## Fastsh on Windows\n\n"
-    text.push("Use the fastsh MCP tool ${prefix}run for local file reads, searches and shell commands. ")
+    text.push("Use the fastsh MCP tool ${prefix}run for local file reads, searches, Git commands, build/test commands, and simple PowerShell file/env operations (`\u{24}env:NAME`, `Get-Content`, `Set-Content`, `Add-Content`, `Test-Path`, `Get-ChildItem -Name`, `Copy-Item`, `Write-Output`). ")
     text.push("Use POSIX quoting and pass the working directory in cwd. ")
     text.push("Batch independent commands with ${prefix}run_batch and cmds. For dependencies, use jobs with id and after.\n\n")
     text.push("Use ${prefix}session for background commands and interactive input. ")
     text.push("Wait for a readiness pattern, port:3000 or @exit. ")
     text.push("Use rg to search, slice file:1-80 to read a range and which to locate a program. ")
-    text.push("For a capped result, read the saved output with slice @1:1-80 using the handle in that result.\n")
+    text.push("For a capped result, read the saved output with slice @1:1-80 using the handle in that result. ")
+    text.push("Reserve native PowerShell for Windows-only `.NET`/`Add-Type`, COM/WMI (`Get-CimInstance`), Registry, `Get-Process`, or GUI `Start-Process` calls.\n")
     text.push("<!-- fastsh:end -->\n")
     text
 }

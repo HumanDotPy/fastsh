@@ -1,7 +1,7 @@
 namespace fastsh_blood
 
 priv const STANDALONE_ASSET: str = "fastsh-windows-x86_64.exe"
-priv const STANDALONE_VERSION: str = "3.2.0"
+priv const STANDALONE_VERSION: str = "4.0.0"
 priv const RELEASE_REPO: str = "https://github.com/HumanDotPy/fastsh/releases"
 
 priv fn release_host(addr: WebAddress) -> bool {
