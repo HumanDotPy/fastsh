@@ -28,6 +28,63 @@ priv fn git_native_pack_objects(size: u64) -> Option<u64> {
     .None
 }
 
+priv fn git_native_be_u32(b: [u8], pos: u64) -> u32 {
+    (b[pos].to_u32() << 24u32) | (b[pos + 1u64].to_u32() << 16u32) | (b[pos + 2u64].to_u32() << 8u32) | b[pos + 3u64].to_u32()
+}
+
+priv fn git_native_be_u64(b: [u8], pos: u64) -> u64 {
+    (git_native_be_u32(b, pos).to_u64() << 32u64) | git_native_be_u32(b, pos + 4u64).to_u64()
+}
+
+/// Reads packed object count from a v1 `multi-pack-index` (`MIDX`) and populates `covered` with its `.idx` names.
+priv fn git_native_midx_objects(midx_path: str, mut covered: Set<str>) -> Option<u64> needs { std.sys.Fs } {
+    let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(midx_path, 33_554_432u64)
+    let .Some(raw) = raw_opt else { return .None }
+    let b = raw.view_of()
+    if b.len < 24u64 { return .None }
+    if b[0] != 0x4Du8 || b[1] != 0x49u8 || b[2] != 0x44u8 || b[3] != 0x58u8 { return .None }
+    if b[4] != 1u8 || b[5] != 1u8 || b[7] != 0u8 { return .None }
+    let num_chunks: u64 = b[6].to_u64()
+    let num_packs: u64 = git_native_be_u32(b, 8u64).to_u64()
+    let tbl_end: u64 = 12u64 + (num_chunks + 1u64) * 12u64
+    if tbl_end > b.len { return .None }
+    let oidf_count: Option<u64> = .None
+    let pnam_lo: u64 = 0u64
+    let pnam_hi: u64 = 0u64
+    for ci in 0u64..num_chunks {
+        let off: u64 = 12u64 + ci * 12u64
+        let next_off: u64 = 12u64 + (ci + 1u64) * 12u64
+        let c_lo: u64 = git_native_be_u64(b, off + 4u64)
+        let c_hi: u64 = git_native_be_u64(b, next_off + 4u64)
+        if c_lo > c_hi || c_hi > b.len { return .None }
+        // "OIDF"
+        if b[off] == 0x4Fu8 && b[off + 1u64] == 0x49u8 && b[off + 2u64] == 0x44u8 && b[off + 3u64] == 0x46u8 {
+            if c_lo + 1024u64 > c_hi { return .None }
+            oidf_count = .Some(git_native_be_u32(b, c_lo + 1020u64).to_u64())
+        }
+        // "PNAM"
+        if b[off] == 0x50u8 && b[off + 1u64] == 0x4Eu8 && b[off + 2u64] == 0x41u8 && b[off + 3u64] == 0x4Du8 {
+            pnam_lo = c_lo
+            pnam_hi = c_hi
+        }
+    }
+    let .Some(total) = oidf_count else { return .None }
+    if pnam_hi <= pnam_lo { return .None }
+    let pos: u64 = pnam_lo
+    let parsed: u64 = 0u64
+    while pos < pnam_hi && parsed < num_packs {
+        let start = pos
+        while pos < pnam_hi && b[pos] != 0u8 { pos += 1u64 }
+        if pos >= pnam_hi || pos == start { break }
+        let name = std.text.from_utf8_slice(b[start..pos]) catch { std.Malformed { .. } => { return .None } }
+        let _ = covered.insert(move name)
+        parsed += 1u64
+        pos += 1u64
+    }
+    if parsed != num_packs { return .None }
+    .Some(total)
+}
+
 priv fn git_native_auto_abbrev(cwd: str) -> Option<u32> needs { std.sys.Fs } {
     let opened: Option<git.Repo> = try git.open(cwd)
     let .Some(repo) = opened else { return .None }
@@ -39,19 +96,26 @@ priv fn git_native_auto_abbrev(cwd: str) -> Option<u32> needs { std.sys.Fs } {
     let pack_dir: str = full_path(objects_dir, "pack")
     let count: u64 = 0u64
     if git_native_dir_exists(pack_dir) {
-        if git_native_path_exists(full_path(pack_dir, "multi-pack-index")) { return .None }
         let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(pack_dir)
         let .Some(items) = entries else { return .None }
+        let covered: Set<str> = Set.new()
+        let midx_path: str = full_path(pack_dir, "multi-pack-index")
+        if git_native_path_exists(midx_path) {
+            let midx_n = git_native_midx_objects(midx_path, mut covered)
+            let .Some(n) = midx_n else { return .None }
+            count = n
+        }
         for entry in items {
             let name: str = entry.name
             if !name.ends_with(".idx") { continue }
+            if covered.contains(name) { continue }
             let pack_name: str = name.replace(".idx", ".pack")
             let pack_info: Option<std.sys.Stat> = try std.sys.Fs.stat(full_path(pack_dir, pack_name))
             if pack_info.is_none() { continue }
             let .Some(pack_st) = pack_info else { continue }
             if pack_st.len >= 2147483648u64 { return .None }
             let idx_info: Option<std.sys.Stat> = try std.sys.Fs.stat(full_path(pack_dir, name))
-            let .Some(idx_st) = idx_info else { return .None }
+            let .Some(idx_st) = idx_info else { continue }
             let n_opt: Option<u64> = git_native_pack_objects(idx_st.len)
             let .Some(n) = n_opt else { return .None }
             count = count + n
@@ -104,12 +168,52 @@ priv fn git_native_limit_flag(tok: str) -> Option<u32> {
     .None
 }
 
-priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.Fs,WinDirScan } {
+priv fn native_git_verb(a: Vec<str>) -> str {
+    if a.len() < 2 || a[0] != "git" { return "" }
+    match a[1] {
+        "branch" | "ls-files" | "status" | "diff" | "rev-parse" | "log" => a[1].clone(),
+        _ => "",
+    }
+}
+
+priv fn native_git_needs_wt(a: Vec<str>) -> bool {
+    if a.len() < 2 { return true }
+    let sub = a[1]
+    if sub == "status" { return true }
+    if sub == "diff" {
+        let rev_cnt: u64 = 0u64
+        for i in 2u64..a.len() {
+            let t = a[i]
+            if t == "--cached" || t == "--staged" { return false }
+            if !t.starts_with("-") { rev_cnt += 1u64 }
+        }
+        return rev_cnt < 2u64
+    }
+    false
+}
+
+priv fn native_git_with_cache(mut pcache: GitProfileCache, env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.Fs,WinDirScan } {
     if a.len() < 2 || a[0] != "git" { return .None }
     let sub = a[1]
-    if !git_profile_ok(env, cwd, sub) { return .None }
+    if !git_profile_ok_cached(mut pcache, env, cwd, sub) { return .None }
     let home_raw: str = env.get("HOME") ?? ""
     let home: str = if home_raw.is_empty() { env.get("USERPROFILE") ?? "" } else { home_raw }
+    if sub == "branch" {
+        if a.len() != 3 || a[2] != "--show-current" { return .None }
+        let opened: Option<git.Repo> = try git.open(cwd)
+        let .Some(repo) = opened else { return .None }
+        let head_opt: Option<str> = try std.sys.Fs.read_text(full_path(repo.git_dir, "HEAD"))
+        let .Some(head_txt) = head_opt else { return .None }
+        let trimmed = head_txt.trim()
+        if trimmed.starts_with("ref: refs/heads/") {
+            let br = trimmed[16..trimmed.len()].clone()
+            return .Some(JobResult { stdout: "$br\n" })
+        }
+        if trimmed.len() == 40u64 || trimmed.len() == 64u64 {
+            return .Some(JobResult { stdout: "" })
+        }
+        return .None
+    }
     if sub == "ls-files" {
         let nul = false
         for i in 2u64..a.len() {
@@ -130,6 +234,10 @@ priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResu
         let machine = false
         let porcelain = false
         let short_fmt = false
+        let branch = false
+        let nul = false
+        let untracked_no = false
+        let untracked_all = false
         for i in 2u64..a.len() {
             let tok = a[i]
             if tok == "--porcelain" || tok == "--porcelain=v1" {
@@ -138,13 +246,29 @@ priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResu
             } else if tok == "-s" || tok == "--short" {
                 machine = true
                 short_fmt = true
+            } else if tok == "-sb" || tok == "-bs" {
+                machine = true
+                short_fmt = true
+                branch = true
+            } else if tok == "-b" || tok == "--branch" {
+                branch = true
+            } else if tok == "-z" {
+                nul = true
+            } else if tok == "-uno" || tok == "--untracked-files=no" {
+                untracked_no = true
+            } else if tok == "-uall" || tok == "--untracked-files=all" {
+                untracked_all = true
             } else {
                 return .None
             }
         }
         if !machine { return .None }
-        let flags: u32 = 0
-        if short_fmt && !porcelain { flags = ST_FLAG_SHORT_REL }
+        let flags: u32 = 0u32
+        if branch { flags = flags | ST_FLAG_BRANCH }
+        if short_fmt && !porcelain { flags = flags | ST_FLAG_SHORT_REL }
+        if untracked_no { flags = flags | ST_FLAG_UNTRACKED_NO }
+        if untracked_all { flags = flags | ST_FLAG_UNTRACKED_ALL }
+        if nul { flags = flags | ST_FLAG_NUL }
         let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
         let res: Option<bool> = try run_status(cwd, flags, home, mut buf)
         if !(res ?? false) { return .None }
@@ -152,9 +276,10 @@ priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResu
         return .Some(JobResult { stdout: move text })
     }
     if sub == "diff" {
-        let mode: u32 = 0
+        let mode: u32 = DF_MODE_PATCH
         let has_mode = false
         let cached = false
+        let revs: Vec<str> = []
         for i in 2u64..a.len() {
             let tok = a[i]
             if tok == "--name-only" {
@@ -165,22 +290,48 @@ priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResu
                 if has_mode && mode != DF_MODE_NAME_STATUS { return .None }
                 mode = DF_MODE_NAME_STATUS
                 has_mode = true
-            } else if tok == "--cached" {
+            } else if tok == "--stat" {
+                if has_mode && mode != DF_MODE_STAT { return .None }
+                mode = DF_MODE_STAT
+                has_mode = true
+            } else if tok == "--cached" || tok == "--staged" {
                 cached = true
-            } else {
+            } else if tok.starts_with("-") || tok.contains("..") || tok == "--" {
                 return .None
+            } else {
+                revs.push(tok.clone())
             }
         }
-        if !has_mode { return .None }
+        if revs.len() > 2u64 { return .None }
         let flags: u32 = mode
-        if cached { flags = flags | DF_TARGET_CACHED }
+        let rev_a: str = ""
+        let rev_b: str = ""
+        if revs.len() == 2u64 {
+            if cached { return .None }
+            flags = flags | DF_TARGET_TREES
+            rev_a = revs[0].clone()
+            rev_b = revs[1].clone()
+        } else if revs.len() == 1u64 {
+            if !cached { return .None }
+            flags = flags | DF_TARGET_CACHED
+            rev_a = revs[0].clone()
+        } else if cached {
+            flags = flags | DF_TARGET_CACHED
+        }
         let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
-        let res: Option<bool> = try run_diff(cwd, "", "", flags, home, mut buf)
+        let res: Option<bool> = try run_diff(cwd, rev_a, rev_b, flags, home, mut buf)
         if !(res ?? false) { return .None }
         let text = std.text.from_utf8_lossy(buf.view_of())
         return .Some(JobResult { stdout: move text })
     }
     if sub == "rev-parse" {
+        if a.len() == 3 && a[2] == "HEAD" {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            let res: Option<bool> = try run_rev_parse(cwd, "HEAD", 0u32, mut buf)
+            if !(res ?? false) { return .None }
+            let text = std.text.from_utf8_lossy(buf.view_of())
+            return .Some(JobResult { stdout: move text })
+        }
         if a.len() != 4 || a[3] != "HEAD" { return .None }
         let short_tok = a[2]
         let short_len: u32 = 0u32
@@ -258,4 +409,9 @@ priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResu
         return .Some(JobResult { stdout: move text })
     }
     .None
+}
+
+priv fn native_git(env: std.sys.EnvMap, a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.Fs,WinDirScan } {
+    let pcache = GitProfileCache {}
+    native_git_with_cache(mut pcache, env, a, cwd)
 }

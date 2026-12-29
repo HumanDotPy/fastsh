@@ -8,6 +8,7 @@ priv struct FindTest {
     lhs: u64 = 0
     rhs: u64 = 0
     value: str = ""
+    suffix: str = ""
     since: i64 = 0
     glob: Option<walk.Glob> = .None
 }
@@ -22,6 +23,17 @@ priv struct FindPlan {
     command: Vec<str> = []
     top_or: bool = false
     metadata: bool = false
+    uses_path: bool = false
+}
+
+priv fn find_plain_suffix(pat: str) -> str {
+    if pat.len() < 2 || pat.byte(0) != 42u8 { return "" }
+    let s = pat[1..pat.len()]
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 42u8 || b == 63u8 || b == 91u8 || b == 93u8 || b == 92u8 { return "" }
+    }
+    s.clone()
 }
 
 priv fn find_size(value: str) -> FindTest fails { FindError } {
@@ -83,6 +95,8 @@ priv fn find_expr(mut plan: FindPlan, a: Vec<str>, prec: u8, depth: u64) -> u64
                 term.op = "true"
             },
             "-name" | "-iname" | "-path" => {
+                if op == "-path" { plan.uses_path = true }
+                if op == "-name" { term.suffix = find_plain_suffix(v) }
                 let pattern = if op == "-path" { v.replace("/","\u{1f}") } else { v.clone() }
                 let literal = if pattern.starts_with("!") { "\\$pattern" } else { pattern.clone() }
                 term.glob = .Some(if op == "-iname" { walk.Glob.parse_case_insensitive(literal) } else { walk.Glob.parse(literal) })
@@ -130,6 +144,7 @@ priv fn find_matches(plan: FindPlan, id: u64, path: str, name: str, kind: str, b
         },
         "-newermt" => modified > t.since,
         "-name" | "-iname" | "-path" => {
+            if t.op == "-name" && !t.suffix.is_empty() { return name.ends_with(t.suffix) }
             let .Some(glob) = t.glob else { return false }
             let k = if kind == "d" { walk.EntryKind.Dir } else { walk.EntryKind.File }
             if t.op == "-path" { glob.matches(path.replace("/","\u{1f}"),k) }
@@ -147,37 +162,122 @@ priv struct FindWalk {
     test_id: u64
 }
 
-priv fn find_visit(plan: FindPlan, mut state: FindWalk, label: str, leaf: str, kind: str, depth: u64)
-    needs { std.sys.Fs } {
+priv fn find_visit(plan: FindPlan, mut state: FindWalk, label: str, leaf: str, kind: str, size: u64, modified: i64, depth: u64)
+    needs { Workspace, std.sys.Fs } {
     if !state.root.is_empty() && !file_allowed(state.root,state.cwd,label) {
         state.errors.push("find: '$label': denied by root fence\n")
         return
     }
-    let path = full_path(state.cwd,label)
     if depth >= plan.min {
-        let size: u64 = 0
-        let time: i64 = 0
-        if plan.metadata {
-            let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
-            let .Some(st) = info else { state.errors.push("find: '$label': cannot stat\n"); return }
-            size = st.len
-            time = st.modified.ns
-        }
-        if find_matches(plan,state.test_id,label,leaf,kind,size,time) { state.paths.push(label.clone()) }
+        if find_matches(plan,state.test_id,label,leaf,kind,size,modified) { state.paths.push(label.clone()) }
     }
     if kind != "d" || depth >= plan.max { return }
+    let path = full_path(state.cwd,label)
+    let sep = if label.ends_with("/") { "" } else { "/" }
+    if Workspace.scan_dir(path) is .Some(entries) {
+        let next_depth = depth + 1
+        let need_child_label = !state.root.is_empty() || plan.uses_path
+        for e in entries {
+            let k = if e.kind == 1u8 { "d" } else if e.kind == 2u8 { "l" } else { "f" }
+            let mod_ns = if plan.metadata { e.mtime_s * 1000000000 + e.mtime_ns.to_i64() } else { 0 }
+            if e.kind == 1u8 {
+                find_visit(plan,mut state,"$label$sep${e.name}",e.name,k,e.size,mod_ns,next_depth)
+            } else if next_depth >= plan.min {
+                if need_child_label {
+                    let child_label = "$label$sep${e.name}"
+                    if !state.root.is_empty() && !file_allowed(state.root,state.cwd,child_label) {
+                        state.errors.push("find: '$child_label': denied by root fence\n")
+                        continue
+                    }
+                    if find_matches(plan,state.test_id,child_label,e.name,k,e.size,mod_ns) {
+                        state.paths.push(move child_label)
+                    }
+                } else if find_matches(plan,state.test_id,"",e.name,k,e.size,mod_ns) {
+                    state.paths.push("$label$sep${e.name}")
+                }
+            }
+        }
+        return
+    }
     let entries = std.sys.Fs.list(path) catch {
         std.sys.IoError { .. } => { state.errors.push("find: '$label': cannot read directory\n"); return }
     }
-    let sep = if label.ends_with("/") { "" } else { "/" }
     for e in entries {
         let k = if e.kind == .Dir { "d" } else if e.kind == .Symlink { "l" } else { "f" }
-        find_visit(plan,mut state,"$label$sep${e.name}",e.name,k,depth+1)
+        let child_label = "$label$sep${e.name}"
+        let csize: u64 = 0
+        let ctime: i64 = 0
+        if plan.metadata {
+            let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(full_path(state.cwd, child_label))
+            if info is .Some(st) { csize = st.len; ctime = st.modified.ns }
+        }
+        find_visit(plan,mut state,child_label,e.name,k,csize,ctime,depth+1)
     }
 }
 
+priv struct FindSeed {
+    label: str
+    leaf: str
+    size: u64
+    modified: i64
+    depth: u64
+}
+
+priv struct FindSubResult {
+    paths: Vec<str>
+    errors: str
+}
+
+priv fn find_expand_dir(plan: FindPlan, mut state: FindWalk, seed: FindSeed, mut next_dirs: Vec<FindSeed>)
+    needs { Workspace, std.sys.Fs } {
+    if !state.root.is_empty() && !file_allowed(state.root, state.cwd, seed.label) {
+        state.errors.push("find: '${seed.label}': denied by root fence\n")
+        return
+    }
+    if seed.depth >= plan.min {
+        if find_matches(plan, state.test_id, seed.label, seed.leaf, "d", seed.size, seed.modified) {
+            state.paths.push(seed.label.clone())
+        }
+    }
+    if seed.depth >= plan.max { return }
+    let path = full_path(state.cwd, seed.label)
+    let sep = if seed.label.ends_with("/") { "" } else { "/" }
+    let next_depth = seed.depth + 1
+    let need_child_label = !state.root.is_empty() || plan.uses_path
+    if Workspace.scan_dir(path) is .Some(entries) {
+        for e in entries {
+            let k = if e.kind == 1u8 { "d" } else if e.kind == 2u8 { "l" } else { "f" }
+            let mod_ns = if plan.metadata { e.mtime_s * 1000000000 + e.mtime_ns.to_i64() } else { 0 }
+            if e.kind == 1u8 {
+                next_dirs.push(FindSeed {
+                    label: "${seed.label}$sep${e.name}",
+                    leaf: e.name.clone(),
+                    size: e.size,
+                    modified: mod_ns,
+                    depth: next_depth
+                })
+            } else if next_depth >= plan.min {
+                if need_child_label {
+                    let child_label = "${seed.label}$sep${e.name}"
+                    if !state.root.is_empty() && !file_allowed(state.root, state.cwd, child_label) {
+                        state.errors.push("find: '$child_label': denied by root fence\n")
+                        continue
+                    }
+                    if find_matches(plan, state.test_id, child_label, e.name, k, e.size, mod_ns) {
+                        state.paths.push(move child_label)
+                    }
+                } else if find_matches(plan, state.test_id, "", e.name, k, e.size, mod_ns) {
+                    state.paths.push("${seed.label}$sep${e.name}")
+                }
+            }
+        }
+        return
+    }
+    find_visit(plan, mut state, seed.label, seed.leaf, "d", seed.size, seed.modified, seed.depth)
+}
+
 priv fn find_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, ms: u64) -> JobResult
-    needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    needs { Workspace, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let start = std.sys.Clock.now()
     let plan = FindPlan {}
     let roots: Vec<str> = []
@@ -195,6 +295,32 @@ priv fn find_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, ms: u64) -> Job
         if plan.pos != a.len() { return error_text(1,"find: unexpected closing parenthesis") }
     }
     let state = FindWalk { root: Workspace.root(), cwd: cwd.clone(), test_id: id }
+    let watch: u64 = 0
+    let stamp: Option<std.sys.Stat> = .None
+    let cache_key: str = ""
+    defer { if watch != 0 { Workspace.release(watch) } }
+    if plan.command.is_empty() && state.root.is_empty() {
+        let can_cache = for r in roots { if r.contains("..") { break false } } else { true }
+        if can_cache {
+            let cwd_meta: Option<std.sys.Stat> = try std.sys.Fs.stat(cwd)
+            if cwd_meta is .Some(cst) && cst.kind == .Dir {
+                cache_key = "find\u{0}$cwd\u{0}${std.json.encode(a)}"
+                if Workspace.tree(cache_key, cst) is .Some(hit) { return hit }
+                let base_c = canonical_path(cwd)
+                let all_in = for r in roots {
+                    let res_opt: Option<str> = try std.sys.Fs.resolve(full_path(cwd, r))
+                    if res_opt is .Some(rp) {
+                        if !inside(base_c, rp) { break false }
+                    } else { break false }
+                } else { true }
+                if all_in {
+                    watch = Workspace.watch(cwd)
+                    stamp = .Some(cst)
+                }
+            }
+        }
+    }
+    let seeds: Vec<FindSeed> = []
     for label in roots {
         if !state.root.is_empty() && !file_allowed(state.root,cwd,label) { return error_text(1,"find: denied by root fence") }
         let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(full_path(cwd,label))
@@ -203,13 +329,48 @@ priv fn find_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, ms: u64) -> Job
             continue
         }
         let kind = if st.kind == .Dir { "d" } else if st.kind == .Symlink { "l" } else { "f" }
-        find_visit(plan,mut state,label,std.path.file_name(label) ?? label.clone(),kind,0)
+        let leaf = std.path.file_name(label) ?? label.clone()
+        if kind == "d" && plan.max > 0 {
+            seeds.push(FindSeed { label: label.clone(), leaf: move leaf, size: st.len, modified: st.modified.ns, depth: 0 })
+        } else {
+            find_visit(plan,mut state,label,leaf,kind,st.len,st.modified.ns,0)
+        }
+    }
+    let wave: u64 = 0
+    while !seeds.is_empty() && seeds.len() < 64 && wave < 5 {
+        let next_dirs: Vec<FindSeed> = []
+        for s in seeds {
+            find_expand_dir(plan, mut state, s, mut next_dirs)
+        }
+        seeds = move next_dirs
+        wave += 1
+    }
+    if seeds.len() >= 2 {
+        let root_copy = state.root.clone()
+        let cwd_copy = state.cwd.clone()
+        let tid = state.test_id
+        let subs = std.tasks.par_map(seeds.view_of()) { seed =>
+            let local = FindWalk { root: root_copy.clone(), cwd: cwd_copy.clone(), test_id: tid }
+            find_visit(plan, mut local, seed.label, seed.leaf, "d", seed.size, seed.modified, seed.depth)
+            FindSubResult { paths: move local.paths, errors: move local.errors }
+        }
+        for sub in subs {
+            for p in sub.paths { state.paths.push(p.clone()) }
+            state.errors.push(sub.errors)
+        }
+    } else {
+        for s in seeds {
+            find_visit(plan, mut state, s.label, s.leaf, "d", s.size, s.modified, s.depth)
+        }
     }
     state.paths.sort()
     let result = JobResult { exit_code: if state.errors.is_empty() { 0 } else { 1 }, stderr: move state.errors }
     if plan.command.is_empty() {
         let sep = if plan.zero { "\u{0}" } else { "\n" }
         for p in state.paths { result.stdout.push(p); result.stdout.push(sep) }
+        if watch != 0 && result.exit_code == 0 && stamp is .Some(cst) && Workspace.save_tree(cache_key, cst, watch, result) {
+            watch = 0
+        }
         return result
     }
     let overhead = plan.command[0].len()+16

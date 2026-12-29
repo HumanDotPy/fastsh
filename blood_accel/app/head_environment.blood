@@ -39,7 +39,9 @@ priv fn head_environment(env: std.sys.EnvMap) -> bool {
         if raw.len() < 4 || raw.byte(3) != 95 { continue }
         let key = std.text.ascii_upper_str(raw)
         if !key.starts_with("GIT_") { continue }
-        if key == "GIT_PAGER" { continue }
+        if key == "GIT_PAGER" || key == "GIT_EDITOR" || key == "GIT_TERMINAL_PROMPT" ||
+           key == "GIT_OPTIONAL_LOCKS" || key == "GIT_SSH" || key == "GIT_SSH_COMMAND" ||
+           key == "GIT_ASKPASS" { continue }
         if key == "GIT_CONFIG_COUNT" {
             if counted { return false }
             counted = true
@@ -72,4 +74,11 @@ test "only locally irrelevant Git transport keys qualify for HEAD" {
     assert !head_transport("core.worktree")
     assert !head_transport("include.path")
     assert !head_transport("credential.unknown")
+    let e = std.sys.EnvMap.empty()
+    let e1 = std.sys.EnvMap.set(move e, "GIT_EDITOR", "false") catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    let e2 = std.sys.EnvMap.set(move e1, "GIT_PAGER", "cat") catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    let e3 = std.sys.EnvMap.set(move e2, "GIT_TERMINAL_PROMPT", "0") catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    assert head_environment(e3)
+    let e4 = std.sys.EnvMap.set(move e3, "GIT_DIR", "C:/other") catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    assert !head_environment(e4)
 }

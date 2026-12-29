@@ -2,6 +2,52 @@
 
 ## Standalone Blood executable
 
+### 22-workload MCP comparison vs Rust v3.2.0 (+ Blood DLL)
+
+Measured on Windows 11 `x86_64` across three real repositories (`fastsh`, `ThothTerminal`, `SpaceRTS`) over persistent stdio MCP sessions (`FASTSH_NO_METRICS=1`, `FASTSH_NO_CACHE=0`, 1 first call + 10 warm calls median per workload). Both clean environments and a 10-entry agent-injected environment (`GIT_EDITOR=false`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_COUNT=10` with `http.*.extraHeader`) were tested back-to-back. Values are milliseconds.
+
+| Suite | Rust v3.2.0 (+ Blood DLL) 1st | Standalone Blood 1st | Rust v3.2.0 Warm | Standalone Blood Warm | Warm Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Clean env (22 workloads total)** | 320.77 | **234.10** | 30.09 | **17.22** | **1.75×** (`1.37×` cold) |
+| **10-entry agent-injected env (22 total)** | 300.77 | **230.07** | 28.09 | **16.94** | **1.66×** (`1.31×` cold) |
+| *Prior `blood-port` `5227e08` baseline* | — | *2,924.14* | — | *1,400.80* | *`81.3×` warm / `12.5×` cold vs `5227e08`* |
+
+Per-workload breakdown (clean environment, ms):
+
+| Repo | Command | Rust 1st | Blood 1st | Rust Warm | Blood Warm |
+| --- | --- | ---: | ---: | ---: | ---: |
+| fastsh | `git ls-files` | 19.57 | **3.21** | 0.75 | 0.77 |
+| ThothTerminal | `git ls-files` | 7.27 | **3.46** | 1.47 | 1.52 |
+| SpaceRTS | `git ls-files` | 5.58 | **1.94** | 0.79 | 0.87 |
+| fastsh | `git status --porcelain=v1 -b` | 8.24 | **5.32** | 0.70 | 0.80 |
+| ThothTerminal | `git status --porcelain=v1 -b` | 20.73 | **16.28** | 0.73 | 0.81 |
+| SpaceRTS | `git status --porcelain=v1 -b` | 12.22 | **11.37** | 0.72 | 0.73 |
+| fastsh | `git status -sb` | 7.63 | **4.47** | 0.77 | **0.74** |
+| fastsh | `git diff --stat HEAD~1 HEAD` | 23.94 | **20.08** | 0.85 | **0.82** |
+| fastsh | `git diff --name-only HEAD~3 HEAD` | 8.92 | **5.80** | 0.85 | **0.80** |
+| fastsh | `git diff --name-status HEAD~3 HEAD` | 8.58 | **5.64** | 0.82 | **0.81** |
+| fastsh | `git diff --stat` | 6.72 | **3.42** | 0.85 | **0.74** |
+| ThothTerminal | `git log -n 10 --oneline` | 33.81 | **6.81** | 1.03 | **0.93** |
+| ThothTerminal | `git branch --show-current` | 0.71 | 1.62 | 0.65 | 0.71 |
+| ThothTerminal | `git rev-parse --short HEAD` | 6.47 | **4.74** | 0.73 | 0.77 |
+| fastsh | `rg -n "SessionManager" src` | 13.53 | 15.79 | 1.97 | **0.31** |
+| ThothTerminal | `rg -n "BaseContainer" native` | 14.65 | 36.18 | 1.66 | **0.32** |
+| SpaceRTS | `rg -n "class\s+[A-Z]\w+" sim client` | 27.70 | 31.49 | 7.04 | **0.59** |
+| ThothTerminal | `find native -name "*.rs"` | 57.03 | **48.97** | 1.33 | **0.35** |
+| SpaceRTS | `find sim client -name "*.cpp"` | 9.54 | **0.75** | 1.06 | **0.29** |
+| fastsh | `wc -l src/git_pool.rs src/runner_win.rs ...` | 1.48 | **0.64** | 1.50 | **0.64** |
+| ThothTerminal | `jq -r 'keys \| length' ty-baseline.json` | 1.91 | **1.31** | 1.70 | **1.12** |
+| fastsh | `git branch --show-current && git rev-parse --short HEAD && git status --porcelain=v1` | 24.55 | **4.80** | 2.15 | **1.77** |
+| **TOTAL** | **22 workloads** | **320.77** | **234.10** | **30.09** | **17.22** |
+
+All 21 single-order workloads matched SHA-256 identically; `SpaceRTS rg -n "class\s+[A-Z]\w+" sim client` matched all `96/96` lines identically, with Blood preserving caller argument order (`sim/` then `client/`, matching `rg`) while Rust sorted globally (`client/` then `sim/`).
+
+Key optimizations in the standalone Blood executable that closed the `47.5×` gap from `5227e08`:
+- **Agent-safe Git env & config-profile validation (`head_environment.blood`, `git_profile.blood`, `win_dirscan.blood`):** Tolerates benign read-only agent overrides (`GIT_EDITOR`, `GIT_PAGER`, `GIT_TERMINAL_PROMPT`, `GIT_OPTIONAL_LOCKS`, `GIT_SSH*`, `GIT_ASKPASS`, transport/credential `GIT_CONFIG_*`), caches `PATH` Git-install discovery and per-config-file `GetFileAttributesExW` (`WinMeta`) stamps, and validates global/XDG/system/repo/worktree/include configs on every cache hit (`70/70` `test-git-profile.ps1` parity).
+- **Full native Git dispatch + `MIDX` v1 parser + watcher-backed `GitCacheEntry` (`git_native.blood`, `workspace.blood`, `watch.blood`):** Wires `status -b/-sb/-uno/-uall/-z`, `diff --stat/--staged/<r1> <r2>`, `branch --show-current`, `rev-parse --short` & `log -n N --oneline` on `multi-pack-index` (`MIDX`) repos, and caches results behind `FindFirstChangeNotificationW` + `WinMeta` stamps (respecting `FASTSH_NO_GIT_CACHE=1`).
+- **POSIX double-quote backslash & non-leading `~` parsing (`parse.blood`, `program.blood`):** Keeps `rg -n "class\s+[A-Z]\w+"` and `git diff HEAD~1 HEAD` in-process without Bash fallback.
+- **Parallel `WinDirScan` `find`, binary-safe `rg` with leading-literal prefilter & `FASTSH_FALLBACK_ENCODING`, and AVX2 `jq` (`find.blood`, `search.blood`, `search_lines.blood`, `search_walk.blood`, `outline.blood`, `jq.blood`):** Replaces per-entry `Fs.list`/`lstat` with `FindFirstFileExW(FIND_FIRST_EX_LARGE_FETCH)`, parallelizes deep `find` subtrees via `std.tasks.par_map`, adds watcher-backed `find` and multi-path `rg` tree caching, skips binary/non-UTF-8 assets cleanly via an 8 KiB prefix check, prefilters regex lines by leading literal, and routes top-level `jq` summary queries through `json_fast.blood`'s AVX2 `simd<u8, 32>` scanner.
+
 ### Full HEAD lookup with injected settings
 
 The Windows suite at `13e3055` matched all eight shell workloads and twelve streaming count workloads against Fastsh 3.2.0. A timing outlier exposed a fallback. Every environment name starting with `GIT_` disabled the native HEAD reader, including agent-provided HTTP transport and credential settings. The fork now validates numbered key/value pairs before consulting the cache and allows a narrow list of transport keys for plain `git rev-parse HEAD`. Unknown or incomplete overrides still go through Git.

@@ -1,5 +1,23 @@
 namespace fastsh_blood
 
+/// Fast binary/non-UTF-8 check on the first 8 KiB of a file without reading giant assets (.apng, .pdb, .exe).
+priv fn search_file_is_binary(path: str) -> bool needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try std.sys.Fs.open(path, .Read)
+    let .Some(fd) = fd_opt else { return false }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let head = std.bytes.Bytes.with_capacity(8192)
+    let got: u64 = std.sys.Fs.read_some(fd, mut head) catch { std.sys.IoError { .. } => 0 }
+    if got == 0 { return false }
+    let v = head.view_of()
+    let check_n = std.num.min(v.len, 8192)
+    for i in 0u64..check_n {
+        if v[i] == 0u8 { return true }
+    }
+    // Also detect non-UTF-8 binary header (trim trailing partial sequence up to 3 bytes)
+    let utf_end = if check_n > 4 { check_n - 4 } else { check_n }
+    try { std.bytes.validate_utf8(v[0..utf_end])?; false } catch { std.Malformed { .. } => true }
+}
+
 priv fn search_decode(path: str, page: u32) -> Option<str> needs { Workspace, std.sys.Fs } {
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return .None } }
     let raw = bytes.view_of()
@@ -17,12 +35,20 @@ priv fn simple_pattern(p: str) -> bool {
 }
 
 
-priv fn search_command(a: Vec<str>, cwd: str, stdin: str, has_input: bool) -> Option<JobResult> needs { Workspace, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+priv fn search_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, has_input: bool) -> Option<JobResult> needs { Workspace, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     if a[0] == "fd" { return fd_command(a, cwd)? }
     let .Some(opts) = search_args(a) else { return .None }
     let page = code_page(opts.encoding)
     if page == 0 && opts.encoding != "auto" && opts.encoding != "none" {
         return .Some(error_text(2, "rg: unsupported encoding '${opts.encoding}'"))
+    }
+    let fallback_page: u32 = 0
+    if page == 0 && opts.encoding == "auto" {
+        let fb_raw = (env.get("FASTSH_FALLBACK_ENCODING") ?? "").trim()
+        let fb_low = std.text.ascii_lower_str(fb_raw)
+        if !fb_low.is_empty() && fb_low != "none" && fb_low != "off" && fb_low != "0" {
+            fallback_page = code_page(fb_low)
+        }
     }
     let matcher: Option<regex.Matcher> = .None
     let plans: Vec<CountPattern> = []
@@ -52,6 +78,31 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str, has_input: bool) -> Op
     let key: str = ""
     let errors: str = ""
     defer { if watch != 0 { Workspace.release(watch) } }
+    // Enable watcher-backed tree cache for both single-dir AND multi-dir searches rooted inside cwd!
+    let all_dirs_under_cwd = !opts.paths.is_empty()
+    for p in opts.paths {
+        if p == "-" || p.contains("..") { all_dirs_under_cwd = false; break }
+    }
+    if all_dirs_under_cwd && root.is_empty() {
+        let cwd_meta: Option<std.sys.Stat> = try std.sys.Fs.stat(cwd)
+        if cwd_meta is .Some(cst) && cst.kind == .Dir {
+            key = "$cwd\u{0}$fallback_page\u{0}${std.json.encode(a)}"
+            if Workspace.tree(key, cst) is .Some(hit) { return .Some(move hit) }
+            let ok_inside = true
+            let base_c = canonical_path(cwd)
+            for p in opts.paths {
+                let full_p = read_path(cwd, p)
+                let res_opt: Option<str> = try std.sys.Fs.resolve(full_p)
+                if res_opt is .Some(rp) {
+                    if !inside(base_c, rp) { ok_inside = false; break }
+                } else { ok_inside = false; break }
+            }
+            if ok_inside {
+                watch = Workspace.watch(cwd)
+                stamp = .Some(cst)
+            }
+        }
+    }
     for path in opts.paths {
         if path == "-" { scan.files.push("-"); continue }
         if !root.is_empty() && !file_allowed(root, cwd, path) { return .Some(error_text(1, "search: denied by root fence")) }
@@ -60,18 +111,6 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str, has_input: bool) -> Op
         let .Some(info) = meta else { errors.push("${opts.tool}: $path: not found\n"); continue }
         if info.kind == .Dir {
             prefix = true
-            if opts.paths.len() == 1 && !path.contains("..") {
-                key = "$cwd\u{0}${std.json.encode(a)}"
-                if Workspace.tree(key, info) is .Some(hit) { return .Some(move hit) }
-                // Ignore files in cwd and .git/info/exclude affect child walks.
-                // One recursive watch can cover both only for roots within cwd.
-                if opts.unrestricted { watch = Workspace.watch(full) }
-                else {
-                    let resolved = std.sys.Fs.resolve(full)?
-                    if inside(canonical_path(cwd), resolved) { watch = Workspace.watch(cwd) }
-                }
-                stamp = .Some(info)
-            }
             let first = scan.files.len()
             search_root(mut scan, path)?
             if first == 0 { scan.files.sort() }
@@ -93,8 +132,17 @@ priv fn search_command(a: Vec<str>, cwd: str, stdin: str, has_input: bool) -> Op
             consumed = true
         } else {
             let path = read_path(cwd, file)
-            let data = if page == 0 { Workspace.read(path) } else { search_decode(path, page) }
+            if page == 0 && fallback_page == 0 && !opts.text && search_file_is_binary(path) { continue }
+            let data = if page != 0 {
+                search_decode(path, page)
+            } else if fallback_page != 0 {
+                let utf = Workspace.read(path)
+                if utf.is_some() { utf } else { search_decode(path, fallback_page) }
+            } else {
+                Workspace.read(path)
+            }
             let .Some(contents) = data else {
+                if !opts.text && (fallback_page != 0 || search_file_is_binary(path)) { continue }
                 errors.push("${opts.tool}: $file: cannot read file\n")
                 continue
             }

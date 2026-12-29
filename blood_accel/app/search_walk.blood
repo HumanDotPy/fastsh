@@ -26,12 +26,28 @@ priv fn search_ignores(dir: str, rel: str, finder: bool, mut ig: walk.Ignore) ne
 }
 
 priv fn search_walk(mut scan: SearchWalk, rel: str, depth: u64, mut ig: walk.Ignore)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
     if depth >= scan.depth || depth >= 128 { return }
     let dir = if rel.is_empty() { scan.cwd.clone() } else { full_path(scan.cwd, rel) }
     let mark = ig.mark()
     defer ig.rewind(mark)
     if !scan.unrestricted { search_ignores(dir, rel, scan.finder, mut ig) }
+    if Workspace.scan_dir(dir) is .Some(entries) {
+        for e in entries {
+            if e.kind != 1u8 && e.kind != 0u8 { continue }
+            if !scan.hidden && (e.hidden || e.name.starts_with(".")) { continue }
+            let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+            let kind = if e.kind == 1u8 { walk.EntryKind.Dir } else { walk.EntryKind.File }
+            if !scan.unrestricted && ig.ignored_bytes(path, kind) { continue }
+            if !scan.root.is_empty() && !file_allowed(scan.root, scan.cwd, path) { continue }
+            if e.kind == 1u8 {
+                if walk.excluded(scan.globs, path, kind) { continue }
+                if scan.directories && walk.allowed(scan.globs, path, kind) { scan.dirs.push(path.clone()) }
+                search_walk(mut scan, path, depth+1, mut ig)?
+            } else if scan.regular && walk.allowed(scan.globs, path, kind) { scan.files.push(move path) }
+        }
+        return
+    }
     for e in std.sys.Fs.list(dir)? {
         if e.kind != .Dir && e.kind != .File { continue }
         if !scan.hidden && (e.hidden || e.name.starts_with(".")) { continue }
@@ -47,7 +63,7 @@ priv fn search_walk(mut scan: SearchWalk, rel: str, depth: u64, mut ig: walk.Ign
     }
 }
 
-priv fn search_root(mut scan: SearchWalk, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn search_root(mut scan: SearchWalk, target: str) needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
     let ig = walk.Ignore.empty()
     let rel = if target == "." { "" } else { target.replace("\\", "/") }
     while rel.len() > 1 && rel.ends_with("/") && !rel.ends_with(":/") { rel = rel[0..rel.len()-1].clone() }

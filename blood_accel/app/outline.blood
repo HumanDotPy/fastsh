@@ -22,11 +22,27 @@ priv fn outline_add(mut set: OutlineSet, path: str, cwd: str, explicit: bool) {
 }
 
 priv fn outline_dir(cwd: str, dir: str, rel: str, depth: u64, root: str, mut ig: walk.Ignore, mut set: OutlineSet)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { Workspace, std.sys.Fs } fails { std.sys.IoError } {
     if depth >= 128 { return }
     let mark = ig.mark()
     defer ig.rewind(mark)
     search_ignores(dir, rel, false, mut ig)
+    if Workspace.scan_dir(dir) is .Some(entries) {
+        for e in entries {
+            if e.hidden || e.name.starts_with(".") || (e.kind != 0u8 && e.kind != 1u8) {
+                set.skipped += 1
+                continue
+            }
+            let sub = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+            let kind = if e.kind == 1u8 { walk.EntryKind.Dir } else { walk.EntryKind.File }
+            if ig.ignored_bytes(sub, kind) { set.skipped += 1; continue }
+            let path = full_path(dir, e.name)
+            if !root.is_empty() && !file_allowed(root, cwd, path) { set.skipped += 1; continue }
+            if e.kind == 1u8 { outline_dir(cwd, path, sub, depth+1, root, mut ig, mut set)? }
+            else { outline_add(mut set, path, cwd, false) }
+        }
+        return
+    }
     for e in std.sys.Fs.list(dir)? {
         if e.hidden || e.name.starts_with(".") || (e.kind != .File && e.kind != .Dir) {
             set.skipped += 1

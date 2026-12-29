@@ -38,3 +38,29 @@ test "awk distinguishes an empty body from a line break" {
     assert q.nodes[q.rules[0].action].children.len() == 1
     assert awk_general(1.0/3.0,6) == "0.333333"
 }
+
+test "double-quoted regex escapes and non-leading tildes stay native" {
+    let .Some(s1) = parse_stages("rg -n \"class\\s+[A-Z]\\w+\" sim client") else { assert false; return }
+    assert s1.len() == 1
+    assert s1[0].argv.len() == 5
+    assert s1[0].argv[2] == "class\\s+[A-Z]\\w+"
+    let .Some(s2) = parse_stages("git diff --stat HEAD~1 HEAD") else { assert false; return }
+    assert s2.len() == 1
+    assert s2[0].argv[3] == "HEAD~1"
+    assert parse_stages("cat ~/secret").is_none()
+}
+
+test "find suffix fast path and regex leading literal prefilter" {
+    assert find_plain_suffix("*.rs") == ".rs"
+    assert find_plain_suffix("*.cpp") == ".cpp"
+    assert find_plain_suffix("*a?b") == ""
+    assert find_plain_suffix("exact") == ""
+    let o1 = SearchOptions { tool: "rg", patterns: ["class\\s+[A-Z]\\w+"] }
+    assert regex_required_literal(o1) == "class"
+    let o2 = SearchOptions { tool: "rg", patterns: ["foo|bar"] }
+    assert regex_required_literal(o2) == ""
+    let o3 = SearchOptions { tool: "rg", patterns: ["a*b"] }
+    assert regex_required_literal(o3) == ""
+    assert native_git_verb(["git", "branch", "--show-current"]) == "branch"
+    assert native_git_verb(["git", "push"]) == ""
+}

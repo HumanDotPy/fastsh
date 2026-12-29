@@ -137,6 +137,27 @@ priv fn jq_cli(a: Vec<str>, cwd: str, stdin: str, mut out: JqOutput)
             }
         }
     }
+    // Fast path: AVX2 zero-DOM streaming evaluator (`json_fast.blood`) for `length`, `keys | length`, `type`!
+    if !opts.null_input && !opts.slurp && !opts.lines && !opts.status && !opts.join && prog.args.is_empty() && files.len() == 1 && files[0] != "-" {
+        let trimmed = filter.trim()
+        let fast_mode: u32 = if trimmed == "length" { JSON_Q_LENGTH }
+            else if trimmed == "keys | length" || trimmed == "keys|length" || trimmed == "keys_unsorted | length" || trimmed == "keys_unsorted|length" { JSON_Q_KEYS_LENGTH }
+            else if trimmed == "type" { JSON_Q_TYPE }
+            else { 0u32 }
+        if fast_mode != 0u32 {
+            let root = Workspace.root()
+            if root.is_empty() || file_allowed(root, cwd, files[0]) {
+                let flags: u32 = fast_mode | (if opts.raw { JSON_FLAG_RAW } else { 0u32 })
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                let ok_opt: Option<bool> = try run_json_query_file(read_path(cwd, files[0]), flags, mut buf)
+                if ok_opt ?? false {
+                    out.text = std.text.from_utf8_lossy(buf.view_of())
+                    out.status = 0
+                    return
+                }
+            }
+        }
+    }
     let p = JqParser { words: jq_tokens(filter)? }
     prog.root = jq_expr(mut p, 1, 0)?
     if p.words[p.pos] != "" { fail JqError {} }

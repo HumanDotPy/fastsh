@@ -129,7 +129,17 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
             if c == 34 || c == 39 {
                 i += 1
                 while i < script.len() && script.byte(i) != c {
-                    if c == 34 && (script.byte(i) == 92 || script.byte(i) == 96) { return .None }
+                    if c == 34 {
+                        let ch = script.byte(i)
+                        if ch == 96 { return .None }
+                        if ch == 92 {
+                            if i + 1 >= script.len() { return .None }
+                            let nx = script.byte(i + 1)
+                            if nx == 36 || nx == 96 || nx == 34 || nx == 92 || nx == 10 { return .None }
+                            i += 2
+                            continue
+                        }
+                    }
                     i += 1
                 }
                 if i == script.len() { return .None }
@@ -149,7 +159,8 @@ priv fn plan_list(script: str, streaming: bool) -> Option<Vec<Instruction>> {
                         if b == 126 { i += 1; continue }
                     }
                     if b < 32 || b == 34 || b == 39 || b == 36 || b == 92 || b == 96 || b == '|'
-                        || b == '<' || b == '(' || b == ')' || b == '{' || b == '}' || b == '#' || b == '~' { return .None }
+                        || b == '<' || b == '(' || b == ')' || b == '{' || b == '}' || b == '#'
+                        || (b == '~' && i == start) { return .None }
                     i += 1
                 }
             }

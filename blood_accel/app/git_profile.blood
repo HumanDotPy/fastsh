@@ -106,6 +106,7 @@ priv fn git_profile_key_blocks(section: str, has_sub: bool, key: str, v: str, na
     let log = short || section == "log" || section == "notes" || (plain && ((section == "i18n" && key == "logoutputencoding") ||
         (section == "format" && key == "pretty") || (section == "color" && key == "ui")))
     if v == "LS-FILES" { return paths }
+    if v == "BRANCH" { return false }
     if v == "STATUS" { return status }
     if v == "DIFF" { return diff }
     if v == "LOG" || v == "LOG --ONELINE" { return log }
@@ -174,10 +175,8 @@ priv fn git_profile_scan_file(path: str, v: str, native: bool) -> bool needs { s
     return git_profile_scan_text(text, v, native)
 }
 
-priv fn git_profile_exists(path: str) -> bool needs { std.sys.Fs } {
-    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
-    if meta is .Some(_) { return true }
-    false
+priv fn git_profile_exists(path: str) -> bool needs { WinDirScan } {
+    scan_meta(path).exists
 }
 
 priv fn git_profile_root_key(root: str) -> str {
@@ -187,7 +186,7 @@ priv fn git_profile_root_key(root: str) -> str {
     slashed
 }
 
-priv fn git_profile_path_root(path: str) -> str needs { std.sys.Fs } {
+priv fn git_profile_path_root(path: str) -> str needs { WinDirScan } {
     let off: u64 = 0
     while off < path.len() {
         let suffix = path[off..path.len()].clone()
@@ -198,8 +197,7 @@ priv fn git_profile_path_root(path: str) -> str needs { std.sys.Fs } {
         let entry = if seg.len() > 1 && seg.ends_with("/") { seg[0..seg.len()-1].clone() } else { seg }
         let low = std.text.ascii_lower_str(entry).clone()
         if !entry.is_empty() && git_profile_abs_path(entry) && (low.ends_with("/cmd") || low.ends_with("/bin")) {
-            let exe_meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(full_path(entry, "git.exe"))
-            if exe_meta is .Some(_) {
+            if scan_meta(full_path(entry, "git.exe")).exists {
                 if low.ends_with("/mingw64/bin") { return entry[0..entry.len()-12].clone() }
                 if low.ends_with("/mingw32/bin") { return entry[0..entry.len()-12].clone() }
                 if low.ends_with("/ucrt64/bin") { return entry[0..entry.len()-11].clone() }
@@ -225,38 +223,92 @@ priv fn git_profile_scan_install(root: str, v: str) -> bool needs { std.sys.Fs }
     true
 }
 
-priv fn git_profile_ok(env: std.sys.EnvMap,cwd: str,verb: str) -> bool needs { std.sys.Fs } {
+priv struct GitProfileCache {
+    path_env: str = ""
+    path_root: str = ""
+    has_path_root: bool = false
+    file_stats: Map<str, WinMeta> = Map.new()
+    file_ok: Map<str, bool> = Map.new()
+}
+
+priv struct GitRepoCtx {
+    cwd: str
+    common_dir: str
+    git_dir: str
+}
+
+priv fn git_profile_scan_file_cached(mut cache: GitProfileCache, path: str, v: str, native: bool) -> bool needs { std.sys.Fs, WinDirScan } {
+    let meta = scan_meta(path)
+    if !meta.exists { return true }
+    if meta.kind == 2u8 || meta.kind == 255u8 { return false }
+    let nflag = if native { "1" } else { "0" }
+    let ckey = "$path\u{0}$v\u{0}$nflag"
+    if cache.file_stats.lookup(ckey) is .Some(prev) && win_meta_eq(prev, meta) {
+        if cache.file_ok.lookup(ckey) is .Some(ok) { return ok }
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else { return false }
+    let ok = git_profile_scan_text(text, v, native)
+    if cache.file_ok.len() >= 256 {
+        cache.file_stats = Map.new()
+        cache.file_ok = Map.new()
+    }
+    cache.file_stats.insert(ckey.clone(), meta)
+    cache.file_ok.insert(move ckey, ok)
+    ok
+}
+
+priv fn git_profile_scan_install_cached(mut cache: GitProfileCache, root: str, v: str) -> bool needs { std.sys.Fs, WinDirScan } {
+    if root.is_empty() { return true }
+    if !git_profile_abs_path(root) { return false }
+    let root_meta = scan_meta(root)
+    if !root_meta.exists { return true }
+    if root_meta.kind == 2u8 || root_meta.kind == 255u8 { return false }
+    for sub in ["etc/gitconfig", "mingw64/etc/gitconfig", "mingw32/etc/gitconfig", "ucrt64/etc/gitconfig", "clangarm64/etc/gitconfig", "usr/etc/gitconfig"] {
+        if !git_profile_scan_file_cached(mut cache, full_path(root, sub), v, false) { return false }
+    }
+    true
+}
+
+priv fn git_profile_ok_for_repo(mut cache: GitProfileCache, env: std.sys.EnvMap, ctx: GitRepoCtx, verb: str) -> bool needs { std.sys.Fs, WinDirScan } {
     if !git_profile_env_ok(env) { return false }
     let v = std.text.ascii_upper_str(verb)
-    if v != "LS-FILES" && v != "STATUS" && v != "DIFF" && v != "LOG" && v != "LOG --ONELINE" &&
+    if v != "LS-FILES" && v != "BRANCH" && v != "STATUS" && v != "DIFF" && v != "LOG" && v != "LOG --ONELINE" &&
         v != "REV-PARSE" && v != "REV-PARSE --SHORT" { return false }
     let home_raw = env.get("HOME") ?? ""
     let home = if home_raw.is_empty() { env.get("USERPROFILE") ?? "" } else { home_raw }
     if !git_profile_abs_path(home) { return false }
     let xdg_raw = env.get("XDG_CONFIG_HOME") ?? ""
     let xdg = if xdg_raw.is_empty() { full_path(home, ".config") } else { xdg_raw }
-    if !git_profile_abs_path(xdg) || !git_profile_abs_path(cwd) { return false }
-    let marker = full_path(cwd, ".git")
-    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(marker)
-    if meta is .Some(st) && st.kind == .Symlink { return false }
-    let opened: Option<git.Repo> = try git.open(cwd)
-    let .Some(repo) = opened else { return false }
-    let wt_path = full_path(repo.git_dir, "config.worktree")
+    if !git_profile_abs_path(xdg) || !git_profile_abs_path(ctx.cwd) { return false }
+    let wt_path = full_path(ctx.git_dir, "config.worktree")
     if (v == "STATUS" || v == "DIFF") && git_profile_exists(wt_path) { return false }
-    if !git_profile_scan_file(full_path(home, ".gitconfig"), v, true) { return false }
-    if !git_profile_scan_file(full_path(xdg, "git/config"), v, false) { return false }
-    if !git_profile_scan_file(full_path(repo.common_dir, "config"), v, true) { return false }
-    if !git_profile_scan_file(wt_path, v, true) { return false }
+    if !git_profile_scan_file_cached(mut cache, full_path(home, ".gitconfig"), v, true) { return false }
+    if !git_profile_scan_file_cached(mut cache, full_path(xdg, "git/config"), v, false) { return false }
+    if !git_profile_scan_file_cached(mut cache, full_path(ctx.common_dir, "config"), v, true) { return false }
+    if !git_profile_scan_file_cached(mut cache, wt_path, v, true) { return false }
     if v == "STATUS" || v == "DIFF" {
-        if git_profile_exists(full_path(repo.common_dir, "info/attributes")) { return false }
-        if repo.git_dir != repo.common_dir && git_profile_exists(full_path(repo.git_dir, "info/attributes")) { return false }
+        if git_profile_exists(full_path(ctx.common_dir, "info/attributes")) { return false }
+        if ctx.git_dir != ctx.common_dir && git_profile_exists(full_path(ctx.git_dir, "info/attributes")) { return false }
     }
     let pd = env.get("ProgramData") ?? ""
+    let pd_cfg = if pd.is_empty() { "" } else { full_path(pd, "Git/config") }
     if !pd.is_empty() {
-        if !git_profile_abs_path(pd) || !git_profile_scan_file(full_path(pd, "Git/config"), v, false) { return false }
+        if !git_profile_abs_path(pd) || !git_profile_scan_file_cached(mut cache, pd_cfg, v, false) { return false }
     }
-    if !git_profile_scan_file("C:/ProgramData/Git/config", v, false) { return false }
-    let path_root = git_profile_path_root(env.get("PATH") ?? "")
+    if git_profile_root_key(pd_cfg) != "c:/programdata/git/config" {
+        if !git_profile_scan_file_cached(mut cache, "C:/ProgramData/Git/config", v, false) { return false }
+    }
+    let path_str = env.get("PATH") ?? ""
+    let path_root = if cache.has_path_root && cache.path_env == path_str {
+        cache.path_root.clone()
+    } else {
+        let found = git_profile_path_root(path_str)
+        cache.path_env = path_str.clone()
+        cache.path_root = found.clone()
+        cache.has_path_root = true
+        found
+    }
     let pf = env.get("ProgramFiles") ?? ""
     let pf86 = env.get("ProgramFiles(x86)") ?? ""
     let pw = env.get("ProgramW6432") ?? ""
@@ -279,7 +331,21 @@ priv fn git_profile_ok(env: std.sys.EnvMap,cwd: str,verb: str) -> bool needs { s
         let key = git_profile_root_key(root)
         if seen_roots.contains(key) { continue }
         seen_roots.insert(move key, true)
-        if !git_profile_scan_install(root, v) { return false }
+        if !git_profile_scan_install_cached(mut cache, root, v) { return false }
     }
     true
+}
+
+priv fn git_profile_ok_cached(mut cache: GitProfileCache, env: std.sys.EnvMap, cwd: str, verb: str) -> bool needs { std.sys.Fs, WinDirScan } {
+    let marker = full_path(cwd, ".git")
+    let meta = scan_meta(marker)
+    if meta.exists && (meta.kind == 2u8 || meta.kind == 255u8) { return false }
+    let opened: Option<git.Repo> = try git.open(cwd)
+    let .Some(repo) = opened else { return false }
+    git_profile_ok_for_repo(mut cache, env, GitRepoCtx { cwd: cwd.clone(), common_dir: repo.common_dir.clone(), git_dir: repo.git_dir.clone() }, verb)
+}
+
+priv fn git_profile_ok(env: std.sys.EnvMap, cwd: str, verb: str) -> bool needs { std.sys.Fs, WinDirScan } {
+    let tmp = GitProfileCache {}
+    git_profile_ok_cached(mut tmp, env, cwd, verb)
 }

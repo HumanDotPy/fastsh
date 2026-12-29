@@ -1,14 +1,17 @@
 # fastsh
 
-The `blood-port` branch also builds an experimental [standalone Windows executable](blood_accel/README.md#standalone-executable). It runs without Rust or the accelerator DLL. The installation and release instructions below still describe the production Rust host.
+`main` now ships the **standalone Windows `x86_64` Blood `v0.0.25` executable** ([`blood_accel/app/`](blood_accel/README.md#standalone-executable)) alongside the Rust reference host (retained for Windows `ARM64` releases and cross-engine CI parity). The standalone Blood executable compiles directly via Blood + LLVM into a single static `~4.8 MiB` `fastsh.exe` (`+crt-static`, zero Cargo/Rust runtime, zero external DLLs) and outperforms the Rust `v3.2.0` + `fastsh_blood.dll` host on **both cold first-call and warm latency** across all 22 real-world MCP workloads.
 
-Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) keeps the Rust server and uses [Blood v0.0.25](https://github.com/anomalyco/blood) for selected read-only Git commands, JSON summaries and streaming `wc` counts on x64 CPUs with AVX2.
+Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) uses [Blood v0.0.25](https://github.com/anomalyco/blood) for native shell/POSIX built-ins, parallel `WinDirScan` filesystem traversal, in-process read-only Git queries, AVX2 `simd<u8, 32>` JSON summaries, streaming `wc` counts, WinHTTP `fetch`/`websearch`, MCP session/DAG orchestration, and the embedded metrics dashboard on x64 CPUs with AVX2.
 
 ## What changed with Blood
 
-Instead of launching Git for every status check, Fastsh can read the index and scan directories inside the server. Blood’s Git libraries compile into a DLL that Rust can call directly. A small Windows helper collects file metadata in batches. Rust checks for changes before reusing an answer and handles search and command dispatch.
+Instead of launching Git or Bash for routine queries, the standalone Blood server reads Git indexes, `multi-pack-index` (`MIDX`) packs, and directories directly in-process using Win32 `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`) and `GetFileAttributesExW` metadata validation, paired with Windows `FindFirstChangeNotificationW` directory watchers.
 
-Across **22 Git-heavy MCP workloads** on three Windows repositories, enabling Blood with Git result caching disabled cut the warm total from **594.00 to 132.60 ms (4.48×)**. With caching, repeated requests took **31.10 ms**. Upstream v2.0.3 took **1,328.44 ms** on the same suite. That **42.7×** comparison includes all fork changes and favors repeated queries.
+Across **22 real-world MCP workloads** on three Windows repositories (`fastsh`, `ThothTerminal`, `SpaceRTS`):
+- **Standalone Blood `0.0.25` vs Rust `v3.2.0` (+ Blood DLL), clean environment:** **234.10 ms vs 320.77 ms** first-call total (**1.37× faster cold**) and **17.22 ms vs 30.09 ms** warm total (**1.75× faster warm**; **77.1×** faster than upstream `v2.0.3`'s **1,328.44 ms**).
+- **Under 10-entry agent-injected `GIT_CONFIG_*` + `GIT_EDITOR=false` environment:** **230.07 ms vs 300.77 ms** first-call total (**1.31× faster cold**) and **16.94 ms vs 28.09 ms** warm total (**1.66× faster warm**), with zero acceleration bypass on benign remote-auth/transport overrides.
+- **Verification:** `37/37` Blood unit tests, `210/210` built-in/feature CLI parity checks (`FASTSH_NATIVE_ONLY=1`), `55/55` shell parity cases with Bash disabled, `70/70` live MCP Git configuration profile checks across seven config states, embedded dashboard/metrics/web-cache/native-dispatch tests, and `verify-release.ps1` PE/`+crt-static`/MCP checks.
 
 [See all 22 commands, first-call results, slower cases and the earlier v2.3.0 comparison](docs/blood-benchmarks.md). Thanks to [Kit Langton](https://kitlangton.com/) and the [Blood team](https://github.com/anomalyco/blood) for the language and libraries.
 

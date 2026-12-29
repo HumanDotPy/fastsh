@@ -16,6 +16,7 @@ pub struct DirStatEntry {
     pub size: u64
     pub mtime_s: i64
     pub mtime_ns: u32
+    pub hidden: bool = false
 }
 
 priv fn scan_kind(attrs: u32) -> u8 {
@@ -35,6 +36,41 @@ priv fn scan_path(path: str, wildcard: bool) -> Vec<u16> {
         p.push("*")
     }
     std.sys.utf8_to_utf16_nul(p)
+}
+
+@derive(Copy)
+pub struct WinMeta {
+    pub exists: bool
+    pub kind: u8
+    pub size: u64
+    pub mtime_s: i64
+    pub mtime_ns: u32
+}
+
+pub fn win_meta_eq(a: WinMeta, b: WinMeta) -> bool {
+    a.exists == b.exists && a.kind == b.kind && a.size == b.size && a.mtime_s == b.mtime_s && a.mtime_ns == b.mtime_ns
+}
+
+pub fn scan_meta(path: str) -> WinMeta needs { WinDirScan } {
+    let wide = scan_path(path, false)
+    if wide.is_empty() { return WinMeta { exists: true, kind: 255u8, size: 0, mtime_s: 0, mtime_ns: 0 } }
+    let data = std.sys.WinFileAttrData { attrs: 0, creation_lo: 0, creation_hi: 0, access_lo: 0,
+        access_hi: 0, write_lo: 0, write_hi: 0, size_hi: 0, size_lo: 0 }
+    if WinDirScan.attributes(wide.view_of(), 0, mut data) == 0 {
+        let err = WinDirScan.last_error()
+        if err == 2u32 || err == 3u32 {
+            return WinMeta { exists: false, kind: 0u8, size: 0, mtime_s: 0, mtime_ns: 0 }
+        }
+        return WinMeta { exists: true, kind: 255u8, size: 0, mtime_s: 0, mtime_ns: 0 }
+    }
+    let (sec, ns) = std.sys.win_filetime_to_timespec(data.write_lo, data.write_hi)
+    WinMeta {
+        exists: true,
+        kind: scan_kind(data.attrs),
+        size: (data.size_hi.to_u64() << 32) | data.size_lo.to_u64(),
+        mtime_s: sec,
+        mtime_ns: ns.to_u32()
+    }
 }
 
 priv fn scan_stat(path: str, mut kind: u8, mut size: u64, mut seconds: i64, mut nanos: u32) -> i32 needs { WinDirScan } {
@@ -73,7 +109,7 @@ pub fn scan_dir_entries(abs_dir: str, mut out: Vec<DirStatEntry>) -> i32 needs {
             let (sec, ns) = std.sys.win_filetime_to_timespec(data.write_lo, data.write_hi)
             out.push(DirStatEntry { name: move name, kind: scan_kind(data.attrs),
                 size: (data.size_hi.to_u64() << 32) | data.size_lo.to_u64(),
-                mtime_s: sec, mtime_ns: ns.to_u32() })
+                mtime_s: sec, mtime_ns: ns.to_u32(), hidden: (data.attrs & 2u32) != 0u32 })
         }
         if WinDirScan.next(handle, mut data) == 0 {
             let error = WinDirScan.last_error()

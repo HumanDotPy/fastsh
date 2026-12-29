@@ -33,6 +33,28 @@ priv fn arm_watch(dir: str) -> u64 needs { Change } {
     if h == std.u64.MAX { 0 } else { h }
 }
 
+priv struct GitCacheEntry {
+    key: str
+    common_dir: str
+    git_dir: str
+    verb: str
+    marker_path: str
+    marker_stat: WinMeta
+    head_path: str
+    head_stat: WinMeta
+    index_path: str
+    index_stat: WinMeta
+    git_watch: u64
+    wt_watch: u64
+    value: JobResult
+}
+
+priv fn discard_git_entry(mut entries: Vec<GitCacheEntry>, i: u64) needs { Change } {
+    let old = entries.swap_remove(i) catch { std.NotFound => { return } }
+    if old.git_watch != 0 { let _ = Change.close(old.git_watch) }
+    if old.wt_watch != 0 { let _ = Change.close(old.wt_watch) }
+}
+
 priv fn cached_tree(mut trees: Vec<TreeResult>, key: str, stamp: std.sys.Stat) -> Option<JobResult> needs { Change } {
     let i = trees.len()
     while i > 0 {

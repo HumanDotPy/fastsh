@@ -10,6 +10,8 @@ priv struct Snapshot {
 }
 priv struct FileStore {
     trees: Vec<TreeResult> = []
+    git_entries: Vec<GitCacheEntry> = []
+    git_profile: GitProfileCache = GitProfileCache {}
     slots: Vec<Snapshot> = []
     index: Map<str, u64> = Map.new()
     bytes: u64 = 0
@@ -96,6 +98,8 @@ priv shareable service Workspace {
     fn set_time(path: str, ticks: u64) -> bool
     fn file_transfer(source: str, dest: str, link: bool, exclusive: bool) -> bool
     fn root() -> str
+    fn scan_dir(path: str) -> Option<Vec<DirStatEntry>>
+    fn git_profile_check(env: std.sys.EnvMap, cwd: str, verb: str) -> bool
     fn git_query(env: std.sys.EnvMap, argv: Vec<str>, cwd: str) -> Option<JobResult>
     fn read(path: str) -> Option<str>
     fn reset()
@@ -128,9 +132,40 @@ priv fn forget_memory(mut store: Vec<WebPage>, url: str, strict: bool) {
     if index < store.len() { let _ = store.swap_remove(index) ?? WebPage { url: "", text: "", strict: true, loaded: 0 } }
 }
 
+priv fn cached_git_lookup(mut store: FileStore, env: std.sys.EnvMap, cwd: str, key: str) -> Option<JobResult> needs { Change, std.sys.Fs, WinDirScan } {
+    let i = store.git_entries.len()
+    while i > 0 {
+        i -= 1
+        if store.git_entries[i].key != key { continue }
+        let gw_ok = store.git_entries[i].git_watch != 0 && quiet(store.git_entries[i].git_watch)
+        let ww_ok = store.git_entries[i].wt_watch == 0 || quiet(store.git_entries[i].wt_watch)
+        if gw_ok && ww_ok {
+            let ms = scan_meta(store.git_entries[i].marker_path)
+            let hs = scan_meta(store.git_entries[i].head_path)
+            let is_ = scan_meta(store.git_entries[i].index_path)
+            if win_meta_eq(ms, store.git_entries[i].marker_stat) &&
+               win_meta_eq(hs, store.git_entries[i].head_stat) &&
+               win_meta_eq(is_, store.git_entries[i].index_stat) {
+                let ctx = GitRepoCtx {
+                    cwd: cwd.clone(),
+                    common_dir: store.git_entries[i].common_dir.clone(),
+                    git_dir: store.git_entries[i].git_dir.clone()
+                }
+                let verb = store.git_entries[i].verb.clone()
+                if git_profile_ok_for_repo(mut store.git_profile, env, ctx, verb) {
+                    return .Some(store.git_entries[i].value.clone())
+                }
+            }
+        }
+        discard_git_entry(mut store.git_entries, i)
+    }
+    .None
+}
+
 priv fn drop_store(move files: std.sync.Mutex<FileStore>) needs { Change } {
     let store = std.sync.Mutex.into_inner(move files)
     while !store.trees.is_empty() { discard_tree(mut store.trees, 0) }
+    while !store.git_entries.is_empty() { discard_git_entry(mut store.git_entries, 0) }
 }
 
 priv fn drop_ledger(move ledger: std.sync.Mutex<Ledger>) {
@@ -295,9 +330,90 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str, mov
         if link { return FileApi.link(dst.view_of(), src.view_of(), 0) != 0 }
         FileApi.copy(src.view_of(), dst.view_of(), if exclusive { 1 } else { 0 }) != 0
     }
+    fn scan_dir(path: str) -> Option<Vec<DirStatEntry>> {
+        let entries: Vec<DirStatEntry> = []
+        if scan_dir_entries(path, mut entries) == 0 { .Some(move entries) } else { .None }
+    }
+    fn git_profile_check(env: std.sys.EnvMap, cwd: str, verb: str) -> bool {
+        git_profile_ok(env, cwd, verb)
+    }
     fn git_query(env: std.sys.EnvMap, argv: Vec<str>, cwd: str) -> Option<JobResult> {
         if !fence.is_empty() { return .None }
-        native_git(env,argv,cwd)
+        let verb = native_git_verb(argv)
+        if verb.is_empty() { return .None }
+        if !head_environment(env) { return .None }
+        let use_cache = enabled && !enabled_flag(env.get("FASTSH_NO_GIT_CACHE"))
+        let gkey = if use_cache { "$cwd\u{0}${std.json.encode(argv)}" } else { "" }
+        if use_cache {
+            let hit: Option<JobResult> = files.with { mut store => cached_git_lookup(mut store, env, cwd, gkey) }
+            if hit.is_some() { return hit }
+        }
+        let git_watch: u64 = 0
+        let wt_watch: u64 = 0
+        let common_dir = ""
+        let git_dir = ""
+        let marker_path = full_path(cwd, ".git")
+        let head_path = ""
+        let index_path = ""
+        let zero_meta = WinMeta { exists: false, kind: 0u8, size: 0, mtime_s: 0, mtime_ns: 0 }
+        let marker_stat = zero_meta
+        let head_stat = zero_meta
+        let index_stat = zero_meta
+        defer {
+            if git_watch != 0 { let _ = Change.close(git_watch) }
+            if wt_watch != 0 { let _ = Change.close(wt_watch) }
+        }
+        if use_cache {
+            let opened: Option<git.Repo> = try git.open(cwd)
+            if opened is .Some(repo) {
+                common_dir = repo.common_dir.clone()
+                git_dir = repo.git_dir.clone()
+                marker_stat = scan_meta(marker_path)
+                head_path = full_path(repo.git_dir, "HEAD")
+                index_path = full_path(repo.git_dir, "index")
+                head_stat = scan_meta(head_path)
+                index_stat = scan_meta(index_path)
+                git_watch = arm_watch(repo.common_dir)
+                if native_git_needs_wt(argv) { wt_watch = arm_watch(cwd) }
+            }
+        }
+        let pcache = files.with { mut store => std.mem.replace(mut store.git_profile, GitProfileCache {}) }
+        let out = native_git_with_cache(mut pcache, env, argv, cwd)
+        files.with { mut store => store.git_profile = move pcache }
+        if use_cache && git_watch != 0 && !common_dir.is_empty() && out is .Some(res) && res.stdout.len() <= 524288 {
+            let gw_ok = quiet(git_watch)
+            let ww_ok = wt_watch == 0 || quiet(wt_watch)
+            if gw_ok && ww_ok {
+                let ms2 = scan_meta(marker_path)
+                let hs2 = scan_meta(head_path)
+                let is2 = scan_meta(index_path)
+                if win_meta_eq(ms2, marker_stat) && win_meta_eq(hs2, head_stat) && win_meta_eq(is2, index_stat) {
+                    let gw = git_watch
+                    let ww = wt_watch
+                    git_watch = 0
+                    wt_watch = 0
+                    files.with { mut store =>
+                        if store.git_entries.len() >= 32 { discard_git_entry(mut store.git_entries, 0) }
+                        store.git_entries.push(GitCacheEntry {
+                            key: gkey.clone(),
+                            common_dir: common_dir.clone(),
+                            git_dir: git_dir.clone(),
+                            verb: verb.clone(),
+                            marker_path: marker_path.clone(),
+                            marker_stat: marker_stat,
+                            head_path: head_path.clone(),
+                            head_stat: head_stat,
+                            index_path: index_path.clone(),
+                            index_stat: index_stat,
+                            git_watch: gw,
+                            wt_watch: ww,
+                            value: res.clone()
+                        })
+                    }
+                }
+            }
+        }
+        move out
     }
     fn root() -> str { fence.clone() }
     fn release(handle: u64) { let _ = Change.close(handle) }
@@ -308,9 +424,9 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str, mov
         files.with { mut store => cached_tree(mut store.trees, key, stamp) }
     }
     fn save_tree(key: str, stamp: std.sys.Stat, handle: u64, result: JobResult) -> bool {
-        if result.stdout.len() > 131072 || key.len() > 8192 || !quiet(handle) { return false }
+        if result.stdout.len() > 524288 || key.len() > 8192 || !quiet(handle) { return false }
         files.with { mut store =>
-            if store.trees.len() >= 8 { discard_tree(mut store.trees, 0) }
+            if store.trees.len() >= 16 { discard_tree(mut store.trees, 0) }
             store.trees.push(TreeResult { key: key.clone(), stamp: stamp, handle: handle, value: result.clone() })
         }
         true
@@ -332,6 +448,7 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str, mov
     fn reset() {
         files.with { mut store =>
             while !store.trees.is_empty() { discard_tree(mut store.trees, 0) }
+            while !store.git_entries.is_empty() { discard_git_entry(mut store.git_entries, 0) }
             store = FileStore {}
         }
     }

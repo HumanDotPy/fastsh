@@ -62,7 +62,17 @@ priv fn parse_stages(s: str) -> Option<Vec<Stage>> {
                 let start = i
                 while i < s.len() && s.byte(i) != c {
                     let d = s.byte(i)
-                    if c == 34 && (d == 36 || d == 96 || d == 92) { return .None }
+                    if c == 34 {
+                        if d == 36 || d == 96 { return .None }
+                        if d == 92 {
+                            if i + 1 >= s.len() { return .None }
+                            let nx = s.byte(i + 1)
+                            // POSIX double-quote backslash only escapes $, `, ", \, \n; preserve \s, \w, etc. verbatim!
+                            if nx == 36 || nx == 96 || nx == 34 || nx == 92 || nx == 10 { return .None }
+                            i += 2
+                            continue
+                        }
+                    }
                     i += 1
                 }
                 if i == s.len() { return .None }
@@ -75,7 +85,8 @@ priv fn parse_stages(s: str) -> Option<Vec<Stage>> {
                     if d == 32 || d == 9 || d == '|' || d == '<' || d == 39 || d == 34 { break }
                     if d == 123 && i+1 < s.len() && s.byte(i+1) == 125 { break }
                     if d <= 13 || d == ';' || d == '&' || d == '>' || d == 36 || d == 96
-                        || d == 92 || d == '*' || d == '?' || d == '(' || d == ')' || d == '~'
+                        || d == 92 || d == '*' || d == '?' || d == '(' || d == ')'
+                        || (d == '~' && i == start && word.is_empty())
                         || (d == '#' && i == start && word.is_empty()) || d == '{' || d == '}' { return .None }
                     i += 1
                 }

@@ -44,13 +44,23 @@ priv fn doctor(json: bool) -> u8 needs { Workspace, std.sys.Fs, std.sys.Env, std
     let batch_ok = batch.len() == 4
     for r in batch { if r.result.stdout != "ready\n" || r.result.exit_code != 0 || r.external { batch_ok = false } }
     let git_ok = git_head(env, cwd).is_some()
+    let env_ok = head_environment(env)
+    let prof_ok = Workspace.git_profile_check(env, cwd, "status")
+    let git_env_cnt: u64 = 0
+    for entry in env.entries_bytes() {
+        let raw = entry.key.to_str() ?? ""
+        if raw.len() >= 4 && raw.byte(3) == 95 && std.text.ascii_upper_str(raw).starts_with("GIT_") {
+            git_env_cnt += 1
+        }
+    }
     let elapsed = (std.sys.Clock.now()-started)/1000000
     if json {
-        let report = "{\"version\":\"3.2.0\",\"os\":\"windows\",\"implementation\":\"blood\",\"checks\":{\"builtin_echo\":{\"ok\":$echo_ok},\"piped_rg\":{\"ok\":$pipe_ok},\"builtin_parallel_burst\":{\"ok\":$batch_ok}},\"git_acceleration\":{\"blood_git_active\":$git_ok},\"workspace_cache\":${Workspace.stats()},\"total_ms\":$elapsed}"
+        let report = "{\"version\":\"3.2.0\",\"os\":\"windows\",\"implementation\":\"blood\",\"blood_accelerator\":{\"active\":true,\"mode\":\"standalone-blood\",\"blood_version\":\"0.0.25\"},\"checks\":{\"builtin_echo\":{\"ok\":$echo_ok},\"piped_rg\":{\"ok\":$pipe_ok},\"builtin_parallel_burst\":{\"ok\":$batch_ok}},\"git_acceleration\":{\"blood_git_active\":$git_ok,\"head_env_ok\":$env_ok,\"git_profile_status_ok\":$prof_ok,\"git_env_vars\":$git_env_cnt},\"workspace_cache\":${Workspace.stats()},\"total_ms\":$elapsed}"
         std.sys.Stdio.write_out("$report\n")?
     } else {
         let status = if pipe_ok { "PASS" } else { "FAIL" }
-        std.sys.Stdio.write_out("fastsh doctor (Blood)\npiped `| rg` self-test: $status\nnative echo: $echo_ok\nparallel batch: $batch_ok\nelapsed: ${elapsed}ms\n")?
+        let git_state = if git_ok && prof_ok { "active (standalone Blood)" } else if git_ok { "partial (HEAD native, config fallback)" } else if !env_ok { "fallback (custom GIT_* env)" } else { "inactive (not in git repo)" }
+        std.sys.Stdio.write_out("fastsh doctor (Blood 0.0.25 standalone)\npiped `| rg` self-test: $status\nnative echo: $echo_ok\nparallel batch: $batch_ok\ngit acceleration: $git_state (GIT_* vars: $git_env_cnt)\nelapsed: ${elapsed}ms\n")?
     }
     if pipe_ok && batch_ok && echo_ok { 0 } else { 1 }
 }

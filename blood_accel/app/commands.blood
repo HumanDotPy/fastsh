@@ -96,7 +96,12 @@ priv fn local_leaf_ext(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, m
         "diff" => { return compare_files(a, cwd, stdin) },
         "pwd" => out.push("$cwd\n"),
         "date" => { return .Some(date_with_reference(a,cwd)) },
-        "hostname" => { out.push(env.get("HOSTNAME") ?? "unknown"); out.push("\n") },
+        "hostname" => {
+            let host = env.get("COMPUTERNAME") ?? ""
+            if !host.is_empty() { out.push(host) }
+            else { out.push(env.get("HOSTNAME") ?? "unknown") }
+            out.push("\n")
+        },
         "whoami" => {
             let domain = env.get("USERDOMAIN") ?? ""
             let user = env.get("USERNAME") ?? ""
@@ -132,9 +137,9 @@ priv fn local_leaf_ext(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, m
         "egrep" | "fgrep" => {
             let argv: Vec<str> = ["grep", if name == "egrep" { "-E" } else { "-F" }]
             for i in 1..a.len() { argv.push(a[i].clone()) }
-            return search_command(argv, cwd, stdin, has_input)?
+            return search_command(env, argv, cwd, stdin, has_input)?
         },
-        "fd" | "rg" | "grep" => { return search_command(a, cwd, stdin, has_input)? },
+        "fd" | "rg" | "grep" => { return search_command(env, a, cwd, stdin, has_input)? },
         "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => { return hash_command(a, cwd, stdin)? },
         "jq" => { return .Some(jq_command(a, cwd, stdin)) },
         "sed" => { return .Some(sed_command(a, cwd, stdin)) },

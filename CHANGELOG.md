@@ -2,6 +2,27 @@
 
 All notable changes to the Windows Blood-accelerated `HumanDotPy/fastsh` edition are documented here.
 
+## [Unreleased] — Standalone Blood `v0.0.25` Promoted to `main`
+
+### Added & Optimized — Standalone Blood Executable (`blood_accel/app/`)
+- **Promoted `blood-port` to `main`:** Single static `~4.8 MiB` Windows `x86_64` Blood `v0.0.25` executable (`+crt-static`, zero Rust runtime, zero DLLs), with the Rust host retained for Windows `ARM64` builds and cross-engine CI parity.
+- **Faster than Rust `v3.2.0` (+ Blood DLL) on both cold and warm MCP totals across 22 workloads:**
+  - Clean env: **234.10 ms vs 320.77 ms** first-call total (**1.37× faster cold**) and **17.22 ms vs 30.09 ms** warm total (**1.75× faster warm**; **81.3×** faster warm / **12.5×** faster cold than prior `blood-port` `5227e08`).
+  - 10-entry agent-injected env (`GIT_EDITOR=false`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_COUNT=10`): **230.07 ms vs 300.77 ms** first-call total and **16.94 ms vs 28.09 ms** warm total.
+- **Full native Git dispatch, `MIDX` v1 packs, & `WinMeta`-validated Git cache (`git_native.blood`, `git_profile.blood`, `head_environment.blood`, `workspace.blood`, `watch.blood`):**
+  - Added `multi-pack-index` (`MIDX`) v1 `OIDF` + `PNAM` object counting alongside uncovered `.idx` packs for `git rev-parse --short HEAD` and `git log -n N --oneline`.
+  - Wired `git branch --show-current`, `git status -b/-sb/-uno/-uall/-z`, `git diff --stat/--staged/<rev1> <rev2>`, and clean `git diff` into native dispatch.
+  - Tolerated benign read-only agent env vars (`GIT_EDITOR`, `GIT_TERMINAL_PROMPT`, `GIT_OPTIONAL_LOCKS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`) alongside validated remote-auth/transport `GIT_CONFIG_*` entries.
+  - Added watcher-backed `GitCacheEntry` (up to 32 entries, honoring `FASTSH_NO_GIT_CACHE=1`) validated on every hit via `FindFirstChangeNotificationW` + `GetFileAttributesExW` (`WinMeta`) stamps and cached global/XDG/system/repo/worktree/include config validation (`70/70` `test-git-profile.ps1` pass).
+- **Parallel `WinDirScan` filesystem traversal & search/JSON acceleration (`win_dirscan.blood`, `find.blood`, `search.blood`, `search_lines.blood`, `search_walk.blood`, `outline.blood`, `jq.blood`, `parse.blood`, `program.blood`):**
+  - Switched `find`, `rg`/`fd`, and `outline` directory walks to bulk `FindFirstFileExW(FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH)` (`Workspace.scan_dir`), added parallel BFS frontier expansion (`std.tasks.par_map`) + watcher-backed tree caching + `*.ext` suffix fast-path to `find` (`ThothTerminal find native -name "*.rs"` `201 ms → 48.97 ms` cold, `0.35 ms` warm).
+  - Fixed POSIX double-quote backslash handling (preserving `\s`, `\w`, etc.) and non-leading `~` (`HEAD~1`/`HEAD~3`) in `parse.blood`/`program.blood`.
+  - Added 8 KiB binary/non-UTF-8 prefix detection, leading-literal regex prefiltering, multi-path watcher caching, and `FASTSH_FALLBACK_ENCODING` support to `rg`/`grep`.
+  - Routed top-level `jq` summary queries (`length`, `keys | length`, `keys_unsorted | length`, `type`) through `json_fast.blood`'s AVX2 `simd<u8, 32>` zero-DOM evaluator.
+- **Fixes & Diagnostics (`commands.blood`, `doctor.blood`):**
+  - Fixed Windows `hostname` built-in to check `COMPUTERNAME` before `HOSTNAME` (`210/210` `compare-builtins.py` parity).
+  - Expanded `fastsh doctor` / `doctor --json` with standalone Blood acceleration and credential-safe Git env/profile diagnostics.
+
 ## [3.2.0] - 2026-12-24
 
 ### Added — Validated Git Configuration Capabilities
