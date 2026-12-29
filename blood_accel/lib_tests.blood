@@ -1,9 +1,5 @@
 namespace fastsh_blood
 
-test "abi version constant matches handshake" {
-    assert fastsh_blood_abi_version() == 30002u32
-}
-
 test "path quoting detection catches control, quotes, backslashes, and non-ascii" {
     assert !path_needs_quoting("src/git_pool.rs", true)
     assert !path_needs_quoting("a/b-c_1.2.txt", true)
@@ -20,19 +16,6 @@ test "crlf detector distinguishes lf and crlf" {
     assert contains_crlf("hello\r\nworld\n")
     assert contains_crlf("\r\n")
     assert !contains_crlf("trailing\r")
-}
-
-test "abi output buffer reports -2 with required length on small buffer" {
-    let out: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
-    let written: u64 = 0u64
-    let rc: i32 = write_abi_output("hello world", mut out.items.slice_mut(0u64, 4u64), mut written)
-    assert rc == -2i32
-    assert written == 11u64
-    let big: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
-    let rc2: i32 = write_abi_output("hello world", mut big.items.slice_mut(0u64, 16u64), mut written)
-    assert rc2 == 0i32
-    assert written == 11u64
-    assert std.bytes.eq(big.view_of()[0u64..11u64], b"hello world")
 }
 
 test "git diff stat scaling matches upstream git diff.c exactly" {

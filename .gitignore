@@ -1,13 +1,17 @@
-# Rust build output
+# Build outputs
 /target
 /dist
 
-# Blood accelerator build outputs & local package cache
+# Blood build outputs & local package cache
 /blood_accel/.blood/
 /blood_accel/*.dll
 /blood_accel/*.lib
 /blood_accel/*.exp
 /blood_accel/*.exe
+
+# Python cache
+__pycache__/
+*.pyc
 
 # Binaries, symbols, and backups
 *.exe

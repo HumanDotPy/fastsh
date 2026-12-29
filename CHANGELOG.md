@@ -2,7 +2,13 @@
 
 All notable changes to the Windows Blood-accelerated `HumanDotPy/fastsh` edition are documented here.
 
-## [Unreleased] — Standalone Blood `v0.0.25` Promoted to `main`
+## [Unreleased] — 100% Pure Blood `v0.0.26` (Rust & Cargo Removed)
+
+### Changed — Complete Rust & Cargo Removal + Blood `v0.0.26` Upgrade
+- **Upgraded toolchain and locked packages to Blood `v0.0.26`** (`blood_accel/package.blood`, `blood_accel/package.lock`, `diff`, `git`, `git.config`, `regex`, `walk`).
+- **Removed Rust, Cargo, and the C-ABI DLL bridge completely:** Deleted `src/`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml`, `.cargo/`, `blood_accel/lib.blood`, and `blood_accel/fastsh_blood.h`. Moved the embedded dashboard template to `assets/ui.html` and extracted the 55 shell parity fixtures to `tests/parity_fixtures.json`.
+- **Pure-Blood CI & Release pipelines (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):** Removed `dtolnay/rust-toolchain`, Cargo builds/tests/clippy, and `fastsh_blood.dll` packaging; CI and releases now run exclusively on SHA-256-verified Blood `v0.0.26` and publish the single static `fastsh-windows-x86_64.exe` (`+crt-static`, `~4.8 MiB`) with `SHA256SUMS.txt` and `THIRD_PARTY_LICENSES.txt`.
+- **Decoupled verification, benchmark, and updater scripts:** Updated `verify-release.ps1`, `parity-blood.py`, `compare-builtins.py`, `test-blood-metrics.py`, `bench-windows.py`, `update-fork.ps1`, `test-update-fork.ps1`, and `blood_accel/app/update.blood` to operate standalone against `blood_accel/package.blood` and `fastsh-windows-x86_64.exe` with zero Rust dependency.
 
 ### Added & Optimized — Standalone Blood Executable (`blood_accel/app/`)
 - **Promoted `blood-port` to `main`:** Single static `~4.8 MiB` Windows `x86_64` Blood `v0.0.25` executable (`+crt-static`, zero Rust runtime, zero DLLs), with the Rust host retained for Windows `ARM64` builds and cross-engine CI parity.

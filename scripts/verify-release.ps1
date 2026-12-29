@@ -24,27 +24,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-function Get-CargoPackageVersion {
-    param([string]$CargoTomlPath)
-    $text = [System.IO.File]::ReadAllText($CargoTomlPath, [System.Text.Encoding]::UTF8)
-    $inPackage = $false
-    foreach ($rawLine in ($text -split "\r?\n")) {
-        $line = $rawLine.Trim()
-        if ($line -match '^\[([^\]]+)\]') {
-            $inPackage = ($Matches[1].Trim() -eq 'package')
-            continue
-        }
-        if ($inPackage -and $line -match '^version\s*=\s*"([^"]+)"') {
-            return $Matches[1]
-        }
+function Get-BloodPackageVersion {
+    param([string]$PackageBloodPath)
+    $text = [System.IO.File]::ReadAllText($PackageBloodPath, [System.Text.Encoding]::UTF8)
+    if ($text -match 'version:\s*"([^"]+)"') {
+        return $Matches[1]
     }
-    throw "Failed to parse [package] version from $CargoTomlPath"
+    throw "Failed to parse version from $PackageBloodPath"
 }
 
-function Find-RepoCargoToml {
+function Find-RepoPackageBlood {
     $candidates = @(
-        (Join-Path (Get-Location).Path 'Cargo.toml'),
-        (Join-Path (Split-Path -Parent $PSScriptRoot) 'Cargo.toml')
+        (Join-Path (Get-Location).Path 'blood_accel\package.blood'),
+        (Join-Path (Split-Path -Parent $PSScriptRoot) 'blood_accel\package.blood')
     )
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
@@ -305,15 +297,15 @@ function Invoke-ProcessWithTimeout {
 
 # 1. Resolve binary path and expected version
 $resolvedExe = (Resolve-Path -LiteralPath $ExePath).Path
-$cargoToml = Find-RepoCargoToml
-$cargoVersion = $null
-if ($cargoToml) {
-    $cargoVersion = Get-CargoPackageVersion -CargoTomlPath $cargoToml
+$pkgBlood = Find-RepoPackageBlood
+$pkgVersion = $null
+if ($pkgBlood) {
+    $pkgVersion = Get-BloodPackageVersion -PackageBloodPath $pkgBlood
 }
 
 $targetVersion = $ExpectedVersion.Trim()
-if (-not $targetVersion -and $cargoVersion) {
-    $targetVersion = $cargoVersion
+if (-not $targetVersion -and $pkgVersion) {
+    $targetVersion = $pkgVersion
 }
 
 if ($CheckTag) {
@@ -324,17 +316,17 @@ if ($CheckTag) {
     if ($normalizedTag.StartsWith('v')) {
         $normalizedTag = $normalizedTag.Substring(1)
     }
-    if (-not $cargoVersion) {
-        throw "Cannot verify tag '$CheckTag' because Cargo.toml was not found"
+    if (-not $pkgVersion) {
+        throw "Cannot verify tag '$CheckTag' because blood_accel/package.blood was not found"
     }
-    if ($normalizedTag -ne $cargoVersion) {
-        throw "Tag version '$normalizedTag' (from '$CheckTag') does not match Cargo.toml version '$cargoVersion'"
+    if ($normalizedTag -ne $pkgVersion) {
+        throw "Tag version '$normalizedTag' (from '$CheckTag') does not match package.blood version '$pkgVersion'"
     }
     if ($targetVersion -and $normalizedTag -ne $targetVersion) {
         throw "Tag version '$normalizedTag' does not match ExpectedVersion '$targetVersion'"
     }
-    $targetVersion = $cargoVersion
-    Write-Host "[OK] Tag '$CheckTag' matches Cargo.toml version '$cargoVersion'"
+    $targetVersion = $pkgVersion
+    Write-Host "[OK] Tag '$CheckTag' matches package.blood version '$pkgVersion'"
 }
 
 # 2. Verify --version
@@ -438,24 +430,21 @@ if ($docRes.Stdout -notmatch 'fastsh doctor' -or $docRes.Stdout -notmatch 'piped
 Write-Host "[OK] fastsh doctor passed"
 
 if ($ExpectBlood) {
-    if ($docRes.Stdout -notmatch 'Blood:\s+active \(ABI 30002,') {
-        throw "Expected active Blood accelerator (ABI 30002) in fastsh doctor output:`n$($docRes.Stdout)"
-    }
-    if ($docRes.Stdout -notmatch 'Git accel:\s+active \(Blood ABI 30002') {
-        throw "Expected active Git acceleration (Blood ABI 30002) in fastsh doctor output:`n$($docRes.Stdout)"
+    if ($docRes.Stdout -notmatch 'fastsh doctor \(Blood') {
+        throw "Expected standalone Blood banner in fastsh doctor output:`n$($docRes.Stdout)"
     }
     $docJsonRes = Invoke-ProcessWithTimeout -FilePath $resolvedExe -Arguments 'doctor --json' -TimeoutMs $doctorTimeout -EnvOverrides @{ FASTSH_NO_METRICS = '1' }
     if ($docJsonRes.ExitCode -ne 0) {
         throw "fastsh doctor --json failed (exit $($docJsonRes.ExitCode)): $($docJsonRes.Stderr)"
     }
     $docJson = $docJsonRes.Stdout | ConvertFrom-Json
-    if (-not $docJson.blood_accelerator.active -or $docJson.blood_accelerator.abi_version -ne 30002) {
-        throw "fastsh doctor --json reported inactive Blood accelerator: $($docJsonRes.Stdout)"
+    if ($docJson.implementation -ne 'blood' -or -not $docJson.blood_accelerator.active) {
+        throw "fastsh doctor --json did not report active standalone Blood implementation: $($docJsonRes.Stdout)"
     }
     if (-not $docJson.git_acceleration.blood_git_active) {
         throw "fastsh doctor --json reported inactive blood_git_active: $($docJsonRes.Stdout)"
     }
-    Write-Host "[OK] Blood v0.0.25 accelerator & Git accel verified active (ABI 30002)"
+    Write-Host "[OK] Standalone Blood ($($docJson.blood_accelerator.blood_version)) & native Git acceleration verified active"
 }
 
 # 5. Verify live MCP tools/list & tools/call (run + run_batch) with drained stderr and timeouts

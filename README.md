@@ -1,25 +1,25 @@
 # fastsh
 
-`main` now ships the **standalone Windows `x86_64` Blood `v0.0.25` executable** ([`blood_accel/app/`](blood_accel/README.md#standalone-executable)) alongside the Rust reference host (retained for Windows `ARM64` releases and cross-engine CI parity). The standalone Blood executable compiles directly via Blood + LLVM into a single static `~4.8 MiB` `fastsh.exe` (`+crt-static`, zero Cargo/Rust runtime, zero external DLLs) and outperforms the Rust `v3.2.0` + `fastsh_blood.dll` host on **both cold first-call and warm latency** across all 22 real-world MCP workloads.
+`fastsh` is now a **100% pure [Blood `v0.0.26`](https://github.com/anomalyco/blood)** Windows `x86_64` executable ([`blood_accel/`](blood_accel/README.md)) — zero Rust, zero Cargo, zero external DLLs. It compiles directly via Blood + LLVM into a single static `~4.8 MiB` `fastsh.exe` (`+crt-static`) and outperforms the former Rust `v3.2.0` + `fastsh_blood.dll` host on **both cold first-call and warm latency** across all 22 real-world MCP workloads.
 
-Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) uses [Blood v0.0.25](https://github.com/anomalyco/blood) for native shell/POSIX built-ins, parallel `WinDirScan` filesystem traversal, in-process read-only Git queries, AVX2 `simd<u8, 32>` JSON summaries, streaming `wc` counts, WinHTTP `fetch`/`websearch`, MCP session/DAG orchestration, and the embedded metrics dashboard on x64 CPUs with AVX2.
+Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) implements native shell/POSIX built-ins, parallel `WinDirScan` filesystem traversal, in-process read-only Git queries, AVX2 `simd<u8, 32>` JSON summaries, streaming `wc` counts, WinHTTP `fetch`/`websearch`, MCP session/DAG orchestration, 24-agent installation, and the embedded metrics dashboard natively in Blood on x64 CPUs with AVX2.
 
 ## What changed with Blood
 
-Instead of launching Git or Bash for routine queries, the standalone Blood server reads Git indexes, `multi-pack-index` (`MIDX`) packs, and directories directly in-process using Win32 `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`) and `GetFileAttributesExW` metadata validation, paired with Windows `FindFirstChangeNotificationW` directory watchers.
+Instead of launching Git or Bash for routine queries, the Blood server reads Git indexes, `multi-pack-index` (`MIDX`) packs, and directories directly in-process using Win32 `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`) and `GetFileAttributesExW` metadata validation, paired with Windows `FindFirstChangeNotificationW` directory watchers.
 
 Across **22 real-world MCP workloads** on three Windows repositories (`fastsh`, `ThothTerminal`, `SpaceRTS`):
-- **Standalone Blood `0.0.25` vs Rust `v3.2.0` (+ Blood DLL), clean environment:** **234.10 ms vs 320.77 ms** first-call total (**1.37× faster cold**) and **17.22 ms vs 30.09 ms** warm total (**1.75× faster warm**; **77.1×** faster than upstream `v2.0.3`'s **1,328.44 ms**).
+- **Pure Blood vs former Rust `v3.2.0` (+ Blood DLL), clean environment:** **234.10 ms vs 320.77 ms** first-call total (**1.37× faster cold**) and **17.22 ms vs 30.09 ms** warm total (**1.75× faster warm**; **77.1×** faster than upstream `v2.0.3`'s **1,328.44 ms**).
 - **Under 10-entry agent-injected `GIT_CONFIG_*` + `GIT_EDITOR=false` environment:** **230.07 ms vs 300.77 ms** first-call total (**1.31× faster cold**) and **16.94 ms vs 28.09 ms** warm total (**1.66× faster warm**), with zero acceleration bypass on benign remote-auth/transport overrides.
-- **Verification:** `37/37` Blood unit tests, `210/210` built-in/feature CLI parity checks (`FASTSH_NATIVE_ONLY=1`), `55/55` shell parity cases with Bash disabled, `70/70` live MCP Git configuration profile checks across seven config states, embedded dashboard/metrics/web-cache/native-dispatch tests, and `verify-release.ps1` PE/`+crt-static`/MCP checks.
+- **Verification:** `35/35` Blood unit tests, `210/210` built-in/feature CLI checks (`FASTSH_NATIVE_ONLY=1`), `55/55` shell parity fixtures with Bash disabled, `70/70` live MCP Git configuration profile checks across seven config states, embedded dashboard/metrics/web-cache/native-dispatch/updater tests, and `verify-release.ps1` PE/`+crt-static`/MCP checks.
 
 [See all 22 commands, first-call results, slower cases and the earlier v2.3.0 comparison](docs/blood-benchmarks.md). Thanks to [Kit Langton](https://kitlangton.com/) and the [Blood team](https://github.com/anomalyco/blood) for the language and libraries.
 
 ## Install on Windows x64
 
-- **Single-command turnkey install (Windows `x86_64`):** Download `fastsh-windows-x86_64.exe` (or `fastsh-windows-x86_64.zip`) from [GitHub Releases](../../releases) and run `.\fastsh-windows-x86_64.exe install --with-rules`. `fastsh install` automatically installs **both** `fastsh.exe` and `fastsh_blood.dll` to `%LOCALAPPDATA%\fastsh\` — zero Blood/LLVM runtime dependencies required. Run `fastsh doctor` to verify both `Blood: active (ABI 30002, ...)` and `Git accel: active (...)` (tolerating benign agent-injected remote-auth `GIT_CONFIG_*` entries while failing closed on repo/output-affecting config).
-- **Self-updates:** `fastsh update [--check]` and `./scripts/update-fork.ps1` track `HumanDotPy/fastsh` releases, verify SHA-256 checksums, and atomically update both `fastsh.exe` and `fastsh_blood.dll` (with rollback).
-- **Kill-switches & changelog:** Set `FASTSH_NO_BLOOD=1` to disable the Blood accelerator, or `FASTSH_NO_GIT_CACHE=1` to bypass Git result caching while keeping fresh Blood execution. See [`CHANGELOG.md`](CHANGELOG.md) and [`blood_accel/README.md`](blood_accel/README.md).
+- **Single-command turnkey install (Windows `x86_64`):** Download `fastsh-windows-x86_64.exe` from [GitHub Releases](../../releases) and run `.\fastsh-windows-x86_64.exe install --with-rules`. `fastsh install` copies the single static `fastsh.exe` to `%LOCALAPPDATA%\fastsh\` and wires MCP configs — zero Blood, Rust, or LLVM runtime dependencies required. Run `fastsh doctor` to verify `fastsh doctor (Blood 0.0.26 standalone)` and `git acceleration: active (standalone Blood)`.
+- **Self-updates:** `fastsh update [--check]` and `./scripts/update-fork.ps1` track `HumanDotPy/fastsh` releases, verify SHA-256 checksums, and atomically update `fastsh.exe` (with rollback).
+- **Kill-switches & changelog:** Set `FASTSH_NO_CACHE=1` to bypass all caches, `FASTSH_NO_GIT_CACHE=1` to bypass Git result caching while keeping fresh in-process Git execution, or `FASTSH_NATIVE_ONLY=1` to forbid Git Bash fallback. See [`CHANGELOG.md`](CHANGELOG.md) and [`blood_accel/README.md`](blood_accel/README.md).
 
 See [Windows measurements](docs/windows-benchmark.md) for the earlier comparison with PowerShell and the original release.
 
@@ -35,9 +35,9 @@ Fastsh defers to Git for includes, populated worktree overrides, unsupported rep
 
 ### Automatic updates on Windows x64
 
-Use PowerShell 7.2+ with the installed copy at `%LOCALAPPDATA%\fastsh\fastsh.exe`. Run `./scripts/update-fork.ps1` manually or schedule it as a regular user (or run `fastsh update`). Keep `verify-release.ps1` alongside `update-fork.ps1`. Use `./scripts/update-fork.ps1 -Rollback` to restore both the previous `fastsh.exe` and `fastsh_blood.dll` and hold that release until a newer version is available.
+Use PowerShell 7.2+ with the installed copy at `%LOCALAPPDATA%\fastsh\fastsh.exe`. Run `./scripts/update-fork.ps1` manually or schedule it as a regular user (or run `fastsh update`). Keep `verify-release.ps1` alongside `update-fork.ps1`. Use `./scripts/update-fork.ps1 -Rollback` to restore the previous `fastsh.exe` and hold that release until a newer version is available.
 
-The updater accepts newer stable `vX.Y.Z` releases from `HumanDotPy/fastsh`. It checks GitHub asset digests and `SHA256SUMS.txt` for both `fastsh-windows-x86_64.exe` and `fastsh_blood-windows-x86_64.dll`, then runs the release verifier (including live `Blood: active` checks) before and after replacement. A failed activation restores the previous files. Existing MCP processes keep their running image until they reconnect. The log is at `%LOCALAPPDATA%\fastsh\update.log`.
+The updater accepts newer stable `vX.Y.Z` releases from `HumanDotPy/fastsh`. It checks GitHub asset digests and `SHA256SUMS.txt` for `fastsh-windows-x86_64.exe`, then runs the release verifier before and after replacement. A failed activation restores the previous executable. Existing MCP processes keep their running image until they reconnect. The log is at `%LOCALAPPDATA%\fastsh\update.log`.
 
 ## Why AI Agents Are Slow on Windows
 

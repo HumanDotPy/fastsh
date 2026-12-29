@@ -15,13 +15,13 @@ from pathlib import Path
 # Commands are fixed, read-only, and must agree on their actual output.
 CASES = {
     "dispatch": ("echo ready", "'ready'"),
-    "head": ("head -n 30 src/main.rs", "Get-Content src/main.rs -TotalCount 30"),
-    "tail": ("tail -n 30 src/shell/mod.rs", "Get-Content src/shell/mod.rs -Tail 30"),
-    "select-string": ("rg -c 'fn ' src/shell/mod.rs",
-                      "(Select-String -SimpleMatch -CaseSensitive 'fn ' src/shell/mod.rs).Count"),
-    "search": ("rg -c 'fn ' src/shell/mod.rs", "rg -c 'fn ' src/shell/mod.rs"),
-    "tree": ("rg -l 'pub fn ' src | wc -l", "(rg -l 'pub fn ' src).Count"),
-    "hash": ("sha256sum Cargo.lock", "(Get-FileHash Cargo.lock).Hash.ToLowerInvariant()"),
+    "head": ("head -n 30 blood_accel/app/main.blood", "Get-Content blood_accel/app/main.blood -TotalCount 30"),
+    "tail": ("tail -n 30 blood_accel/app/commands.blood", "Get-Content blood_accel/app/commands.blood -Tail 30"),
+    "select-string": ("rg -c 'fn ' blood_accel/app/commands.blood",
+                      "(Select-String -SimpleMatch -CaseSensitive 'fn ' blood_accel/app/commands.blood).Count"),
+    "search": ("rg -c 'fn ' blood_accel/app/commands.blood", "rg -c 'fn ' blood_accel/app/commands.blood"),
+    "tree": ("rg -l 'priv fn ' blood_accel/app | wc -l", "(rg -l 'priv fn ' blood_accel/app).Count"),
+    "hash": ("sha256sum blood_accel/package.lock", "(Get-FileHash blood_accel/package.lock).Hash.ToLowerInvariant()"),
     "git": ("git rev-parse HEAD", "git rev-parse HEAD"),
 }
 PWSH = ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
@@ -147,7 +147,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--wc", action="store_true", help="Compare wc against a baseline fastsh build")
-    parser.add_argument("--exe", type=Path, default=Path("target/release/fastsh.exe"))
+    parser.add_argument("--exe", type=Path, default=Path("target/blood/fastsh.exe"))
     parser.add_argument("--warm", type=int, default=60)
     parser.add_argument("--fresh", type=int, default=11)
     parser.add_argument("--rg-exe", type=Path, help="Also measure PowerShell bypassing PATH shims")
@@ -157,7 +157,7 @@ if __name__ == "__main__":
         parser.error("--wc requires --baseline")
     if opts.rg_exe:
         direct = opts.rg_exe.resolve(strict=True).as_posix().replace("'", "''")
-        CASES["direct-rg"] = (CASES["search"][0], f"& '{direct}' -c 'fn ' src/shell/mod.rs")
+        CASES["direct-rg"] = (CASES["search"][0], f"& '{direct}' -c 'fn ' blood_accel/app/commands.blood")
     engines = {"pwsh": None, "fork": str(opts.exe.resolve())}
     if opts.baseline:
         engines["upstream"] = str(opts.baseline.resolve())

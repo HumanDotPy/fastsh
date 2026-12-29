@@ -1,4 +1,4 @@
-"""Replay the original shell fixtures without building a Rust test binary.
+"""Replay the 55 shell parity fixtures directly against the Blood executable.
 
 Run without --allow-bash to measure native coverage. A fallback request
 counts as a failure. A fixture format change must never silently lose cases.
@@ -7,33 +7,20 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
 
-def fixtures(source: str) -> list[tuple[str, str, str, int]]:
-    groups = re.findall(r"async fn (\w+)_match_bash\(\) \{(.*?)    check\(", source, re.S)
-    cases: list[tuple[str, str, str, int]] = []
-    case = re.compile(r'^\s*\(\s*r#"(.*?)"#,\s*(?:r#"(.*?)"#|("(?:\\.|[^"\\])*")),\s*(-?\d+),\s*\),',
-                      re.M | re.S)
-    for topic, block in groups:
-        count = 0
-        for match in case.finditer(block):
-            cmd, raw, quoted, status = match.groups()
-            expected = raw if raw is not None else json.loads(quoted)
-            cases.append((topic, cmd, expected, int(status)))
-            count += 1
-        if not count or count != block.count("\n        (\n"):
-            raise ValueError(f"unparsed fixtures in {topic}")
-    if len(groups) != source.count("_match_bash()") or len(cases) < 55:
-        raise ValueError("check the fixture format before replaying")
-    return cases
+def fixtures(path: Path) -> list[tuple[str, str, str, int]]:
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or len(rows) < 55:
+        raise ValueError(f"expected at least 55 parity fixtures in {path}")
+    return [(row["group"], row["cmd"], row["stdout"], int(row["exit_code"])) for row in rows]
 
 
 def replay(exe: Path, allow_bash: bool, group: str | None = None) -> int:
-    src = Path(__file__).resolve().parents[1] / "src/shell/parity_tests.rs"
-    cases = fixtures(src.read_text(encoding="utf-8"))
+    src = Path(__file__).resolve().parents[1] / "tests/parity_fixtures.json"
+    cases = fixtures(src)
     if group is not None:
         cases = [case for case in cases if case[0] == group]
         if not cases:
@@ -68,6 +55,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("--allow-bash", action="store_true")
-    parser.add_argument("--group", help="Replay one named Rust fixture group")
+    parser.add_argument("--group", help="Replay one named fixture group")
     options = parser.parse_args()
     raise SystemExit(replay(options.exe.resolve(strict=True), options.allow_bash, options.group))

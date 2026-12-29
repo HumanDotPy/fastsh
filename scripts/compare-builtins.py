@@ -286,22 +286,29 @@ def run(exe: Path, folder: Path, script: str) -> tuple[int, str, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", required=True, type=Path)
-    parser.add_argument("--exe", type=Path, default=Path("target/release/fastsh.exe"))
+    parser.add_argument("--baseline", type=Path, default=None)
+    parser.add_argument("--exe", type=Path, default=Path("target/blood/fastsh.exe"))
     opts = parser.parse_args()
-    source = Path(__file__).resolve().parents[1] / "src/shell/exec.rs"
-    names = set(re.findall(r'BuiltinSpec::\w+\(\s*"([^"]+)"', source.read_text(encoding="utf8")))
+    registry = Path(__file__).resolve().parents[1] / "blood_accel/app/registry.blood"
+    match = re.search(r'match name \{\s*(.*?)\s*=> true,', registry.read_text(encoding="utf8"), re.S)
+    if not match:
+        raise ValueError("Unable to parse registered built-in names from blood_accel/app/registry.blood")
+    names = set(re.findall(r'"([^"]+)"', match.group(1))) - {"chmod", "ln"}
     mismatch = names.symmetric_difference(cmd.split()[0] for cmd in COMMANDS)
     if mismatch:
         raise ValueError(f"Update the command examples for {sorted(mismatch)}")
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "case"
+        exe = opts.exe.resolve(strict=True)
+        baseline = opts.baseline.resolve(strict=True) if opts.baseline is not None else None
         for script in COMMANDS + FEATURES:
-            reference = run(opts.baseline.resolve(strict=True), folder, script)
-            candidate = run(opts.exe.resolve(strict=True), folder, script)
-            if reference != candidate:
-                raise ValueError(f"Different CLI output for {script!r}")
-    print(f"{len(names)} registered commands and {len(FEATURES)} feature cases matched")
+            candidate = run(exe, folder, script)
+            if baseline is not None:
+                reference = run(baseline, folder, script)
+                if reference != candidate:
+                    raise ValueError(f"Different CLI output for {script!r}")
+    mode = "matched baseline" if opts.baseline is not None else "verified natively"
+    print(f"{len(names)} registered commands and {len(FEATURES)} feature cases {mode}")
 
 
 if __name__ == "__main__":

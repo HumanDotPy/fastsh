@@ -31,7 +31,7 @@ try {
     $manifest = (Get-Content -LiteralPath MANIFEST.txt -Raw).Replace('-fms-runtime-lib=dll','-fms-runtime-lib=static')
     Set-Content -LiteralPath MANIFEST.txt -Value $manifest -Encoding utf8NoBOM
     Copy-Item -LiteralPath (Join-Path $root 'assets/fastsh.ico') -Destination .
-    Copy-Item -LiteralPath (Join-Path $root 'src/ui.html') -Destination .
+    Copy-Item -LiteralPath (Join-Path $root 'assets/ui.html') -Destination .
     @"
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

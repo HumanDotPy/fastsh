@@ -1,6 +1,6 @@
 namespace fastsh_blood
 
-priv const STANDALONE_ASSET: str = "fastsh-blood-windows-x86_64.exe"
+priv const STANDALONE_ASSET: str = "fastsh-windows-x86_64.exe"
 priv const STANDALONE_VERSION: str = "3.2.0"
 priv const RELEASE_REPO: str = "https://github.com/HumanDotPy/fastsh/releases"
 
@@ -112,7 +112,7 @@ test "standalone upgrades require a stable version and an unambiguous checksum" 
     assert stable_version("v4.0.0-rc1").is_none()
     assert stable_version("v3.2.1/other").is_none()
     let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    assert asset_digest("$hash  fastsh-windows-x86_64.exe", STANDALONE_ASSET).is_none()
+    assert asset_digest("$hash  fastsh-windows-arm64.exe", STANDALONE_ASSET).is_none()
     assert asset_digest("$hash *$STANDALONE_ASSET", STANDALONE_ASSET).is_some()
     assert asset_digest("$hash  a\n$hash  a", "a").is_none()
     assert asset_digest("abcdef a", "a").is_none()
