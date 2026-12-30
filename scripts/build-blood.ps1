@@ -14,6 +14,7 @@ $version = $Matches[1]
 $tuple = $version.Replace('.', ',')
 Push-Location $package
 try {
+    & "$PSScriptRoot/Assert-Blood.ps1"
     blood build fastsh_blood.main --release --emit ir -o $ir
     if ($LASTEXITCODE) { throw 'Blood compilation failed' }
     Set-Location -LiteralPath $ir
