@@ -53,7 +53,9 @@ priv fn run_many(items: Vec<Request>, width: u64) -> Vec<Finished>
         let end = std.num.min(items.len(), pos + chunk)
         let jobs = items.view_of()
         let group = std.tasks.par_map(jobs[pos..end]) { req => run_one(env, req) }
-        for row in group { results.push(row.clone()) }
+        for k in 0..group.len() {
+            results.push(std.mem.replace(mut group[k], Finished { result: JobResult {}, external: false }))
+        }
         pos = end
     }
     results
@@ -77,33 +79,49 @@ priv fn render_job(item: Finished) -> str {
     out
 }
 
-priv fn render_batch(items: Vec<Request>, results: Vec<Finished>, elapsed: u64, json: bool) -> str {
+@derive(Copy)
+priv struct JobSpan {
+    start: u64
+    end: u64
+}
+
+priv fn render_batch_with_spans(items: Vec<Request>, results: Vec<Finished>, elapsed: u64) -> (str, Vec<JobSpan>) {
     let out: str = ""
+    let spans = Vec.with_capacity<JobSpan>(results.len())
     let failures: u64 = 0
     let external: u64 = 0
-    if json { out.push("{\"elapsed_ms\":$elapsed,\"jobs\":[") }
     for i in 0..results.len() {
         let r = results[i].result
         if r.exit_code != 0 { failures += 1 }
         if results[i].external { external += 1 }
-        if json {
-            if i != 0 { out.push(",") }
-            let obj = std.json.encode(r)
-            out.push("{\"cmd\":${std.json.encode(items[i].cmd)},")
-            out.push(obj[1..obj.len()])
-        } else {
-            let label = if items[i].id == "" { "" } else { " · ${items[i].id}" }
-            out.push("=== [${i+1}$label] ${items[i].cmd} ===\n")
-            out.push(render_job(results[i]))
-            out.push("\n\n")
-        }
+        let start = out.len()
+        let label = if items[i].id == "" { "" } else { " · ${items[i].id}" }
+        out.push("=== [${i+1}$label] ${items[i].cmd} ===\n")
+        out.push(render_job(results[i]))
+        out.push("\n\n")
+        spans.push(JobSpan { start, end: out.len() })
     }
-    if json { out.push("]}"); return out }
     out.push("[${elapsed}ms · ${items.len()} jobs")
     if external < items.len() { out.push(" · ${items.len()-external} built-in") }
     if external != 0 { out.push(" · $external external") }
     if failures != 0 { out.push(" · $failures failed") }
     out.push("]")
+    (move out, move spans)
+}
+
+priv fn render_batch(items: Vec<Request>, results: Vec<Finished>, elapsed: u64, json: bool) -> str {
+    if !json {
+        let (text, _) = render_batch_with_spans(items, results, elapsed)
+        return move text
+    }
+    let out: str = "{\"elapsed_ms\":$elapsed,\"jobs\":["
+    for i in 0..results.len() {
+        if i != 0 { out.push(",") }
+        let obj = std.json.encode(results[i].result)
+        out.push("{\"cmd\":${std.json.encode(items[i].cmd)},")
+        out.push(obj[1..obj.len()])
+    }
+    out.push("]}")
     out
 }
 
