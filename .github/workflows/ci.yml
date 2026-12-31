@@ -11,12 +11,12 @@ permissions:
 
 jobs:
   windows-blood-ci:
-    name: Windows x86_64 Pure Blood v0.0.26 Build, Test & Parity
+    name: Windows x86_64 Pure Blood Build, Test & Parity
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+      - name: Install pinned Blood (SHA-256 verified)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -28,19 +28,26 @@ jobs:
           Invoke-WebRequest -Uri $bloodUrl -OutFile $zipPath -TimeoutSec 240
           $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actualSha -ne $expectedSha) {
-            throw "Blood v0.0.26 SHA-256 mismatch: expected $expectedSha, got $actualSha"
+            throw "Blood v$pin SHA-256 mismatch: expected $expectedSha, got $actualSha"
           }
           Expand-Archive -LiteralPath $zipPath -DestinationPath $bloodRoot -Force
           $bloodExe = Get-ChildItem -LiteralPath $bloodRoot -Recurse -Filter 'blood.exe' | Select-Object -First 1
           if (-not $bloodExe) { throw "blood.exe not found inside $bloodRoot" }
           ./scripts/Assert-Blood.ps1 -Compiler $bloodExe.FullName
-          "BLOOD_PKG_CACHE=$env:RUNNER_TEMP/blood-pkg-$pin" | Out-File $env:GITHUB_ENV -Append
-          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP/blood-cache-$pin" | Out-File $env:GITHUB_ENV -Append
+          "BLOOD_PKG_CACHE=$env:RUNNER_TEMP/blood-pkg" | Out-File $env:GITHUB_ENV -Append
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP/blood-cache" | Out-File $env:GITHUB_ENV -Append
           $bloodBin = $bloodExe.DirectoryName
           $llvmBin = 'C:\Program Files\LLVM\bin'
           Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
           Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
 
+      - name: Cache Blood build inputs outside the checkout
+        uses: actions/cache@v4
+        with:
+          key: blood-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ hashFiles('**/workspace.blood', '**/package.blood', '**/package.lock') }}
+          path: |
+            ${{ runner.temp }}/blood-pkg
+            ${{ runner.temp }}/blood-cache/objs
       - name: Check, test, and lint Blood package
         shell: pwsh
         run: |
