@@ -49,12 +49,12 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
         for i in 0..rows.len() {
             clean_job(mut rows[i].result,compact,exact_read(plan.items[i].cmd))
         }
-        let raw = render_batch(plan.items, rows, elapsed, false)
+        let (raw, spans) = render_batch_with_spans(plan.items, rows, elapsed)
         if lift && raw.len() > cap && !plan.items.is_empty() {
             let all = for item in plan.items { if !exact_read(item.cmd) { break false } } else { true }
             if all { cap *= 2 }
         }
-        let text = bounded_output(raw, cap, plan.items, rows)
+        let text = bounded_output(raw, cap, plan.items, spans)
         pending = record_batch(client_id, plan.items, rows, elapsed, text.len(), raw.len() > text.len() && text.contains("fastsh-out-"))
         return rpc_text(id, text, false, cap)
     }

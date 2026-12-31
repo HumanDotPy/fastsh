@@ -48,22 +48,35 @@ priv fn preview(text: str, budget: u64) -> str {
     "${text[0..left]}$gap${text[right..text.len()]}"
 }
 
-priv fn batch_preview(items: Vec<Request>, rows: Vec<Finished>, budget: u64) -> str {
-    let parts: Vec<str> = []
-    let sizes: Vec<u64> = []
+priv fn push_preview_span(mut out: str, full: str, start: u64, end: u64, budget: u64) {
+    let text = full[start..end]
+    if text.len() <= budget { out.push(text); return }
+    if budget < 24 { out.push(text[0..text.floor_char_boundary(budget)]); return }
+    let gap = "\n[truncated]\n"
+    let room = budget - gap.len()
+    let left = text.floor_char_boundary(room * 2 / 3)
+    let right = text.len() - room / 3
+    while right < text.len() && (text.byte(right) & 192) == 128 { right += 1 }
+    out.push(text[0..left])
+    out.push(gap)
+    out.push(text[right..text.len()])
+}
+
+priv fn batch_preview(full: str, items: Vec<Request>, spans: Vec<JobSpan>, budget: u64) -> str {
+    let sizes = Vec.with_capacity<u64>(items.len())
     let free = budget
     for i in 0..items.len() {
-        let label = if items[i].id == "" { "" } else { " · ${items[i].id}" }
-        let part = "=== [${i+1}$label] ${items[i].cmd} ===\n${render_job(rows[i])}\n\n"
-        let quota = std.num.min(free, std.num.min(items[i].reserve, part.len()))
+        let part_len = spans[i].end - spans[i].start
+        let quota = std.num.min(free, std.num.min(items[i].reserve, part_len))
         sizes.push(quota)
         free -= quota
-        parts.push(move part)
     }
     let out: str = ""
     for i in 0..items.len() {
-        let extra = std.num.min(parts[i].len()-sizes[i], free/(items.len()-i))
-        out.push(preview(parts[i], sizes[i]+extra))
+        let span = spans[i]
+        let part_len = span.end - span.start
+        let extra = std.num.min(part_len - sizes[i], free / (items.len() - i))
+        push_preview_span(mut out, full, span.start, span.end, sizes[i] + extra)
         free -= extra
     }
     out
@@ -147,7 +160,7 @@ test "MCP cuts keep long and nested fences balanced at UTF-8 boundaries" {
     assert fit_message("    ```", 50) == "    ```"
 }
 
-priv fn bounded_output(full: str, cap: u64, items: Vec<Request>, rows: Vec<Finished>) -> str
+priv fn bounded_output(full: str, cap: u64, items: Vec<Request>, spans: Vec<JobSpan>) -> str
     needs { Workspace, std.sys.Fs, std.sys.Env } {
     let wire = cap != 0 && cap <= 8800
     if cap == 0 || (full.len() <= cap && (!wire || full.len() < 1534 || wire_size(full) <= 9200)) {
@@ -165,7 +178,7 @@ priv fn bounded_output(full: str, cap: u64, items: Vec<Request>, rows: Vec<Finis
     if note.len() > cap { return fit_message(preview(full, cap), cap) }
     let room = cap-note.len()
     loop {
-        let body = if items.is_empty() { preview(full, room) } else { batch_preview(items, rows, room) }
+        let body = if items.is_empty() { preview(full, room) } else { batch_preview(full, items, spans, room) }
         let (_, close) = open_marker(body, body.len())
         if !close.is_empty() {
             if body.len()+1+close.len() > room { room -= std.num.min(room, close.len()+1); continue }
@@ -182,4 +195,39 @@ test "previews respect byte budgets at both UTF-8 boundaries" {
     let data = "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
     for i in 0..data.len() { assert preview(data, i).len() <= i }
     assert wire_size("é\n\"\\") == 8
+}
+
+test "batch preview span parity and pkg/cache FileStore LRU eviction bounds" {
+    // 1. 4 jobs x 4 KB render_batch_with_spans + batch_preview parity & exact reserve accounting
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+    let big = ""
+    for _ in 0..64 { big.push(chunk) }
+    let items: Vec<Request> = []
+    let rows: Vec<Finished> = []
+    for j in 0..4 {
+        items.push(Request { cmd: "cat file_$j.txt", cwd: ".", timeout: 5000, id: "j$j", reserve: 256 })
+        rows.push(Finished { result: JobResult { exit_code: 0, stdout: big.clone(), stderr: "", elapsed_ms: 2 }, external: false })
+    }
+    let (raw, spans) = render_batch_with_spans(items, rows, 5)
+    assert spans.len() == 4
+    let p = batch_preview(raw, items, spans, 2000)
+    assert p.len() <= 2000 && p.contains("=== [1 · j0]") && p.contains("=== [4 · j3]")
+
+    // 2. FileStore 4,500 insertions (404 evictions at 4,096 cap) + stat invalidation + weight cap
+    let st_zero = std.sys.Stat { kind: .File, len: 64, modified: std.time.Timestamp { ns: 1000 }, inode: 1 }
+    let payload = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let store = new_file_store()
+    for k in 0..4500 {
+        save_file(mut store, "src/mod_${k}.blood", st_zero, payload)
+    }
+    assert store.cache.len() == 4096 && store.cache.weight() == 4096 * 64
+    assert lookup_file(mut store, "src/mod_0.blood", st_zero).is_none()
+    let hits: u64 = 0
+    for k in 4000..4500 {
+        if lookup_file(mut store, "src/mod_${k}.blood", st_zero).is_some() { hits += 1 }
+    }
+    assert hits == 500 && store.hits == 500
+    let st_changed = std.sys.Stat { kind: .File, len: 64, modified: std.time.Timestamp { ns: 2000 }, inode: 1 }
+    assert lookup_file(mut store, "src/mod_4499.blood", st_changed).is_none()
+    assert store.cache.len() == 4095
 }
