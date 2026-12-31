@@ -22,10 +22,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $bloodUrl = 'https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip'
+          $pin = ./scripts/Assert-Blood.ps1 -PinOnly
+          $bloodUrl = "https://github.com/anomalyco/blood/releases/download/v$pin/blood-$pin-windows-x86_64.zip"
           $expectedSha = '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb'
-          $zipPath = Join-Path $env:RUNNER_TEMP 'blood-0.0.26-windows-x86_64.zip'
-          $bloodRoot = Join-Path $env:RUNNER_TEMP 'blood-0.0.26'
+          $zipPath = Join-Path $env:RUNNER_TEMP "blood-$pin-windows-x86_64.zip"
+          $bloodRoot = Join-Path $env:RUNNER_TEMP "blood-$pin"
           Invoke-WebRequest -Uri $bloodUrl -OutFile $zipPath -TimeoutSec 240
           $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actualSha -ne $expectedSha) {
@@ -34,12 +35,13 @@ jobs:
           Expand-Archive -LiteralPath $zipPath -DestinationPath $bloodRoot -Force
           $bloodExe = Get-ChildItem -LiteralPath $bloodRoot -Recurse -Filter 'blood.exe' | Select-Object -First 1
           if (-not $bloodExe) { throw "blood.exe not found inside $bloodRoot" }
+          ./scripts/Assert-Blood.ps1 -Compiler $bloodExe.FullName
+          "BLOOD_PKG_CACHE=$env:RUNNER_TEMP/blood-pkg-$pin" | Out-File $env:GITHUB_ENV -Append
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP/blood-cache-$pin" | Out-File $env:GITHUB_ENV -Append
           $bloodBin = $bloodExe.DirectoryName
           $llvmBin = 'C:\Program Files\LLVM\bin'
           Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
           Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
-          $env:BLOOD_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'blood-cache'
-          "BLOOD_CACHE_DIR=$env:BLOOD_CACHE_DIR" >> $env:GITHUB_ENV
 
       - name: Check, test, lint, and build Blood executable
         shell: pwsh
@@ -47,12 +49,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Push-Location blood_accel
           try {
-            if (!(Select-String -Path package.blood -SimpleMatch 'toolchain: "0.0.26"' -Quiet)) { throw 'Blood pin mismatch' }
-            blood --version
+            ../scripts/Assert-Blood.ps1
             blood pkg fetch; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            blood check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            blood test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            blood lint app index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood wc.blood wc_tests.blood
+            blood --frozen check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood --frozen test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood --frozen lint app index_util.blood status_fast.blood diff_fast.blood rev_fast.blood json_fast.blood win_dirscan.blood lib_tests.blood wc.blood wc_tests.blood
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
