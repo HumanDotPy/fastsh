@@ -80,7 +80,7 @@ priv fn sed_regex(pattern: str, extended: bool, insensitive: bool, mut prior: st
         i += 1
     }
     expr.push(prior[start..prior.len()])
-    try regex.Matcher.compile(expr, regex.CompileOptions { budget: .Runtime })
+    try regex.Matcher.compile(expr, pattern_options(false))
 }
 
 priv fn sed_point(s: str, mut i: u64, extended: bool, mut prior: str) -> Option<SedPoint> {

@@ -6,15 +6,19 @@ priv fn search_file_is_binary(path: str) -> bool needs { std.sys.Fs } {
     let .Some(fd) = fd_opt else { return false }
     defer { std.sys.Fs.close_quiet(move fd) }
     let head = std.bytes.Bytes.with_capacity(8192)
-    let got: u64 = std.sys.Fs.read_some(fd, mut head) catch { std.sys.IoError { .. } => 0 }
+    let got: u64 = std.sys.Fs.read_some_max(fd, mut head, 8192) catch { std.sys.IoError { .. } => 0 }
     if got == 0 { return false }
     let v = head.view_of()
     let check_n = std.num.min(v.len, 8192)
     for i in 0u64..check_n {
         if v[i] == 0u8 { return true }
     }
-    // Also detect non-UTF-8 binary header (trim trailing partial sequence up to 3 bytes)
-    let utf_end = if check_n > 4 { check_n - 4 } else { check_n }
+    // Do not reject a valid UTF-8 character split across the header boundary.
+    let utf_end = check_n
+    if got == 8192 {
+        utf_end -= 1
+        while utf_end > 8188 && (v[utf_end] & 192) == 128 { utf_end -= 1 }
+    }
     try { std.bytes.validate_utf8(v[0..utf_end])?; false } catch { std.Malformed { .. } => true }
 }
 
@@ -61,7 +65,7 @@ priv fn search_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, h
             || opts.word || opts.whole || opts.only {
             let parts: Vec<str> = []
             for pattern in opts.patterns { parts.push(search_expr(pattern, opts)) }
-            matcher = try regex.Matcher.compile(std.text.join(parts, "|"), regex.CompileOptions { budget: .Runtime, word: opts.word })
+            matcher = try regex.Matcher.compile(std.text.join(parts, "|"), pattern_options(opts.word))
             if matcher.is_none() { return .Some(error_text(2, "invalid search pattern")) }
         }
     }
@@ -124,6 +128,10 @@ priv fn search_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, h
     let out: str = ""
     let found = false
     let consumed = false
+    let scratch = regex.Scratch.new()
+    let buffers = Vec.with_capacity<regex.Scratch>(plans.len())
+    for _ in plans { buffers.push(regex.Scratch.new()) }
+    let required = if matcher.is_some() { regex_required_literal(opts) } else { "" }
     for file in scan.files {
         if opts.files { out.push("$file\n"); found = true; continue }
         let loaded: str = ""
@@ -150,9 +158,9 @@ priv fn search_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, h
         }
         let text = if file == "-" { stdin } else { loaded }
         if !opts.text && text[0..text.floor_char_boundary(std.num.min(text.len(), 8192))].contains("\u{0}") { continue }
-        if opts.counts { add_counts(text, mut plans); continue }
+        if opts.counts { add_counts(text, mut plans, mut buffers); continue }
         let label = if prefix && !opts.no_file { file.clone() } else { "" }
-        if search_lines(opts, matcher, text, file, label, mut out) {
+        if search_lines(opts, matcher, text, file, label, required, mut scratch, mut out) {
             found = true
             if opts.quiet { return .Some(JobResult {}) }
         }
@@ -169,18 +177,53 @@ priv fn search_command(env: std.sys.EnvMap, a: Vec<str>, cwd: str, stdin: str, h
     .Some(move result)
 }
 
+// Reuse scratch storage across file operands. Blood exposes streaming SHA
+// states, while MD5 is one-shot. stdin already resides in the shell buffer.
+priv fn hash_chunks(path: str, stdin: [u8], mut scratch: std.bytes.Bytes, feed: [u8] -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { feed(stdin); return }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    scratch.clear()
+    scratch.reserve(262144)
+    loop {
+        if std.sys.Fs.read_some_max(fd, mut scratch, 262144)? == 0 { break }
+        feed(scratch.view_of())
+        scratch.clear()
+    }
+}
+
 priv fn hash_command(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: str = ""
+    let scratch = std.bytes.Bytes.new()
     for i in 1..std.num.max(a.len(), 2) {
         let name = if a.len() == 1 { "-" } else { a[i].clone() }
         if name.starts_with("-") && name != "-" { return .None }
-        let data = if name == "-" { std.bytes.of_str(stdin) } else { std.sys.Fs.read(full_path(cwd, name))? }
+        let path = if name == "-" { "" } else { full_path(cwd, name) }
         match a[0] {
-            "md5sum" => std.enc.push_hex(mut out, std.crypto.md5(data.view_of()), 16),
-            "sha1sum" => std.enc.push_hex(mut out, std.crypto.sha1(data.view_of()), 20),
-            "sha256sum" => std.enc.push_hex(mut out, std.crypto.sha256(data.view_of()), 32),
-            "sha384sum" => std.enc.push_hex(mut out, std.crypto.sha384(data.view_of()), 48),
-            "sha512sum" => std.enc.push_hex(mut out, std.crypto.sha512(data.view_of()), 64),
+            "md5sum" => {
+                if path.is_empty() { std.enc.push_hex(mut out, std.crypto.md5(stdin), 16) }
+                else { std.enc.push_hex(mut out, std.crypto.md5(std.sys.Fs.read(path)?.view_of()), 16) }
+            },
+            "sha1sum" => {
+                let h = std.crypto.Sha1.new()
+                hash_chunks(path, stdin, mut scratch, { chunk => h.update(chunk) })?
+                std.enc.push_hex(mut out, h.finish(), 20)
+            },
+            "sha256sum" => {
+                let h = std.crypto.Sha256.new()
+                hash_chunks(path, stdin, mut scratch, { chunk => h.update(chunk) })?
+                std.enc.push_hex(mut out, h.finish(), 32)
+            },
+            "sha384sum" => {
+                let h = std.crypto.Sha384.new()
+                hash_chunks(path, stdin, mut scratch, { chunk => h.update(chunk) })?
+                std.enc.push_hex(mut out, h.finish(), 48)
+            },
+            "sha512sum" => {
+                let h = std.crypto.Sha512.new()
+                hash_chunks(path, stdin, mut scratch, { chunk => h.update(chunk) })?
+                std.enc.push_hex(mut out, h.finish(), 64)
+            },
             _ => { return .None },
         }
         out.push("  $name\n")

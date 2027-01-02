@@ -55,12 +55,12 @@ priv fn doctor(json: bool) -> u8 needs { Workspace, std.sys.Fs, std.sys.Env, std
     }
     let elapsed = (std.sys.Clock.now()-started)/1000000
     if json {
-        let report = "{\"version\":\"4.0.0\",\"os\":\"windows\",\"implementation\":\"blood\",\"blood_accelerator\":{\"active\":true,\"mode\":\"standalone-blood\",\"blood_version\":\"0.0.26\"},\"checks\":{\"builtin_echo\":{\"ok\":$echo_ok},\"piped_rg\":{\"ok\":$pipe_ok},\"builtin_parallel_burst\":{\"ok\":$batch_ok}},\"git_acceleration\":{\"blood_git_active\":$git_ok,\"head_env_ok\":$env_ok,\"git_profile_status_ok\":$prof_ok,\"git_env_vars\":$git_env_cnt},\"workspace_cache\":${Workspace.stats()},\"total_ms\":$elapsed}"
+        let report = "{\"version\":\"$STANDALONE_VERSION\",\"os\":\"windows\",\"implementation\":\"blood\",\"blood_accelerator\":{\"active\":true,\"mode\":\"standalone-blood\",\"blood_version\":\"0.0.30\"},\"checks\":{\"builtin_echo\":{\"ok\":$echo_ok},\"piped_rg\":{\"ok\":$pipe_ok},\"builtin_parallel_burst\":{\"ok\":$batch_ok}},\"git_acceleration\":{\"blood_git_active\":$git_ok,\"head_env_ok\":$env_ok,\"git_profile_status_ok\":$prof_ok,\"git_env_vars\":$git_env_cnt},\"workspace_cache\":${Workspace.stats()},\"total_ms\":$elapsed}"
         std.sys.Stdio.write_out("$report\n")?
     } else {
         let status = if pipe_ok { "PASS" } else { "FAIL" }
         let git_state = if git_ok && prof_ok { "active (standalone Blood)" } else if git_ok { "partial (HEAD native, config fallback)" } else if !env_ok { "fallback (custom GIT_* env)" } else { "inactive (not in git repo)" }
-        std.sys.Stdio.write_out("fastsh doctor (Blood 0.0.26 standalone)\npiped `| rg` self-test: $status\nnative echo: $echo_ok\nparallel batch: $batch_ok\ngit acceleration: $git_state (GIT_* vars: $git_env_cnt)\nelapsed: ${elapsed}ms\n")?
+        std.sys.Stdio.write_out("fastsh doctor (Blood 0.0.30 standalone)\npiped `| rg` self-test: $status\nnative echo: $echo_ok\nparallel batch: $batch_ok\ngit acceleration: $git_state (GIT_* vars: $git_env_cnt)\nelapsed: ${elapsed}ms\n")?
     }
     if pipe_ok && batch_ok && echo_ok { 0 } else { 1 }
 }

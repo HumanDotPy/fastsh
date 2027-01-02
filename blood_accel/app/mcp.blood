@@ -10,8 +10,11 @@ priv fn rpc_error(id: str, code: i64, msg: str) -> str {
 
 priv fn rpc_text(id: str, msg: str, error: bool, cap: u64) -> str {
     let end = if cap == 0 || msg.len() <= cap { msg.len() } else { msg.floor_char_boundary(cap) }
-    let text = std.json.encode(msg[0..end].clone())
-    rpc(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":$error}")
+    let out = std.bytes.Bytes.with_capacity(end + 128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, msg[0..end])
+    out.push_str("}],\"isError\":$error}}")
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap: u64, env_cap: Option<u64>, mut sessions: Vec<Session>, mut serial: u64, mut pending: Option<MetricEvent>)
@@ -29,10 +32,12 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
         let req = Request { cmd: args.field("cmd")?.as_str()?, cwd: dir, timeout: timeout }
         let row = run_one(std.sys.Env.snapshot(), req)
         clean_job(mut row.result,args.bool_or("compact",false)?,exact_read(req.cmd))
-        let raw = render_job(row)
+        let raw: str = ""
+        push_job(mut raw, row)
         if lift && raw.len() > cap && exact_read(req.cmd) { cap *= 2 }
-        let text = bounded_output(raw, cap, [], [])
-        pending = record_job(client_id, req.cmd, req.cwd, row.result, row.external, text.len(), raw.len() > text.len() && text.contains("fastsh-out-"))
+        let size = raw.len()
+        let text = bounded_output(move raw, cap, [], [])
+        pending = record_job(client_id, req.cmd, req.cwd, row.result, row.external, text.len(), size > text.len() && text.contains("fastsh-out-"))
         return rpc_text(id, text, row.result.exit_code != 0, cap)
     }
     if name == "run_batch" {
@@ -49,13 +54,14 @@ priv fn call_tool(id: str, params: std.json.Cursor, client_id: str, default_cap:
         for i in 0..rows.len() {
             clean_job(mut rows[i].result,compact,exact_read(plan.items[i].cmd))
         }
-        let raw = render_batch(plan.items, rows, elapsed, false)
+        let (raw, spans) = render_batch_with_spans(plan.items, rows, elapsed)
         if lift && raw.len() > cap && !plan.items.is_empty() {
             let all = for item in plan.items { if !exact_read(item.cmd) { break false } } else { true }
             if all { cap *= 2 }
         }
-        let text = bounded_output(raw, cap, plan.items, rows)
-        pending = record_batch(client_id, plan.items, rows, elapsed, text.len(), raw.len() > text.len() && text.contains("fastsh-out-"))
+        let size = raw.len()
+        let text = bounded_output(move raw, cap, plan.items, spans)
+        pending = record_batch(client_id, plan.items, rows, elapsed, text.len(), size > text.len() && text.contains("fastsh-out-"))
         return rpc_text(id, text, false, cap)
     }
     if name == "session" {
@@ -119,7 +125,7 @@ priv fn handle_rpc(data: [u8], mut client_id: str, mut default_cap: u64, env_cap
         "initialize" => {
             let params = doc.field("params")?
             let version = params.str_or("protocolVersion", "2025-06-18")?
-            rpc(id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode(MCP_GUIDE)},\"serverInfo\":{\"name\":\"fastsh\",\"version\":\"4.0.0\"}}")
+            rpc(id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode(MCP_GUIDE)},\"serverInfo\":{\"name\":\"fastsh\",\"version\":\"$STANDALONE_VERSION\"}}")
         },
         "tools/list" => rpc(id, TOOL_LIST),
         "tools/call" => { call_tool(id, doc.field("params")?, current, budget, env_cap, mut sessions, mut serial, mut pending) catch { std.json.Bad { .. } => rpc_error(id, -32602, "invalid tool arguments") } },

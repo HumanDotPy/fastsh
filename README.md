@@ -1,6 +1,6 @@
 # fastsh
 
-`fastsh` is now a **100% pure [Blood `v0.0.26`](https://github.com/anomalyco/blood)** Windows `x86_64` executable ([`blood_accel/`](blood_accel/README.md)) — zero Rust, zero Cargo, zero external DLLs. It compiles directly via Blood + LLVM into a single static `~4.8 MiB` `fastsh.exe` (`+crt-static`) and outperforms the former Rust `v3.2.0` + `fastsh_blood.dll` host on **both cold first-call and warm latency** across all 22 real-world MCP workloads.
+`fastsh` is now a **100% pure [Blood `v0.0.30`](https://github.com/anomalyco/blood)** Windows `x86_64` executable ([`blood_accel/`](blood_accel/README.md)) — zero Rust, zero Cargo, zero external DLLs. It compiles directly via Blood + LLVM into a single static `~4.8 MiB` `fastsh.exe` (`+crt-static`) and outperforms the former Rust `v3.2.0` + `fastsh_blood.dll` host on **both cold first-call and warm latency** across all 22 real-world MCP workloads.
 
 Fastsh runs shell commands for coding agents over MCP. This Windows fork of [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) implements native shell/POSIX built-ins, parallel `WinDirScan` filesystem traversal, in-process read-only Git queries, AVX2 `simd<u8, 32>` JSON summaries, streaming `wc` counts, WinHTTP `fetch`/`websearch`, MCP session/DAG orchestration, 24-agent installation, and the embedded metrics dashboard natively in Blood on x64 CPUs with AVX2.
 
@@ -17,7 +17,7 @@ Across **22 real-world MCP workloads** on three Windows repositories (`fastsh`, 
 
 ## Install on Windows x64
 
-- **Single-command turnkey install (Windows `x86_64`):** Download `fastsh-windows-x86_64.exe` from [GitHub Releases](../../releases) and run `.\fastsh-windows-x86_64.exe install --with-rules`. `fastsh install` copies the single static `fastsh.exe` to `%LOCALAPPDATA%\fastsh\` and wires MCP configs — zero Blood, Rust, or LLVM runtime dependencies required. Run `fastsh doctor` to verify `fastsh doctor (Blood 0.0.26 standalone)` and `git acceleration: active (standalone Blood)`.
+- **Single-command turnkey install (Windows `x86_64`):** Download `fastsh-windows-x86_64.exe` from [GitHub Releases](../../releases) and run `.\fastsh-windows-x86_64.exe install --with-rules`. `fastsh install` copies the single static `fastsh.exe` to `%LOCALAPPDATA%\fastsh\` and wires MCP configs — zero Blood, Rust, or LLVM runtime dependencies required. Run `fastsh doctor` to verify `fastsh doctor (Blood 0.0.30 standalone)` and `git acceleration: active (standalone Blood)`.
 - **Self-updates:** `fastsh update [--check]` and `./scripts/update-fork.ps1` track `HumanDotPy/fastsh` releases, verify SHA-256 checksums, and atomically update `fastsh.exe` (with rollback).
 - **Kill-switches & changelog:** Set `FASTSH_NO_CACHE=1` to bypass all caches, `FASTSH_NO_GIT_CACHE=1` to bypass Git result caching while keeping fresh in-process Git execution, or `FASTSH_NATIVE_ONLY=1` to forbid Git Bash fallback. See [`CHANGELOG.md`](CHANGELOG.md) and [`blood_accel/README.md`](blood_accel/README.md).
 

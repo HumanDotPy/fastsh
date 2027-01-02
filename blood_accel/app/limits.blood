@@ -22,6 +22,26 @@ priv fn scaled_count(value: str) -> Option<u64> {
     .Some(n)
 }
 
+@derive(Copy)
+priv struct ReadLimit {
+    amount: u64
+    backward: bool
+    tail: bool
+    bytes: bool
+}
+
+priv fn limited_text(s: str, limit: ReadLimit) -> str {
+    let size = if limit.bytes { std.num.min(limit.amount, s.len()) } else {
+        line_span_size(s, limit.amount, limit.backward)
+    }
+    let cut = if limit.backward { s.len()-size } else { size }
+    let lo = if limit.tail { cut } else { 0 }
+    let hi = if limit.tail { s.len() } else { cut }
+    if s.floor_char_boundary(cut) == cut { return s[lo..hi].clone() }
+    let raw = std.bytes.of_str(s)
+    std.text.from_utf8_lossy(raw.view_of()[lo..hi])
+}
+
 priv fn line_limit(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace } {
     let tail = a[0] == "tail"
     let pos: u64 = 1
@@ -49,26 +69,18 @@ priv fn line_limit(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs
     let from = tail && value.starts_with("+")
     let exclude = !tail && value.starts_with("-")
     let amount = if from { n-std.num.min(n, 1) } else { n }
+    let limit = ReadLimit { amount: amount, backward: (tail && !from) || exclude, tail: tail, bytes: bytes }
     let out: str = ""
     if tail && !from && n == 0 { return .Some(JobResult {}) }
     for j in pos..std.num.max(pos+1, a.len()) {
         let path = if j == a.len() { "-" } else { a[j].clone() }
-        let data: Option<str> = if path == "-" { .Some(stdin.clone()) } else { Workspace.read(read_path(cwd, path)) }
+        let data: Option<str> = if path == "-" { .Some(limited_text(stdin, limit)) } else { Workspace.read_limit(read_path(cwd, path), limit) }
         let .Some(s) = data else { return .Some(error_text(1, "cannot read $path")) }
         if header || (!quiet && a.len() > pos+1) {
             if j != pos { out.push("\n") }
             out.push("==> $path <==\n")
         }
-        let backward = (tail && !from) || exclude
-        let size = if bytes { std.num.min(amount, s.len()) } else { extract_lines(s, amount, backward).len() }
-        let cut = if backward { s.len()-size } else { size }
-        let lo = if tail { cut } else { 0 }
-        let hi = if tail { s.len() } else { cut }
-        if s.floor_char_boundary(cut) == cut { out.push(s[lo..hi]) }
-        else {
-            let raw = std.bytes.of_str(s)
-            out.push(std.text.from_utf8_lossy(raw.view_of()[lo..hi]))
-        }
+        out.push(s)
     }
     .Some(ok_text(move out))
 }

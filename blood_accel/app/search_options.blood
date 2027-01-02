@@ -154,7 +154,7 @@ priv fn count_patterns(opts: SearchOptions) -> Option<Vec<CountPattern>> {
     for p in opts.patterns {
         let plan = CountPattern { literal: p.clone() }
         if opts.word || opts.whole || search_fold(p, opts.casing) || (!opts.fixed && !simple_pattern(p)) {
-            plan.matcher = try regex.Matcher.compile(search_expr(p, opts), regex.CompileOptions { budget: .Runtime, word: opts.word })
+            plan.matcher = try regex.Matcher.compile(search_expr(p, opts), pattern_options(opts.word))
             if plan.matcher.is_none() { return .None }
         }
         plans.push(move plan)
@@ -162,17 +162,29 @@ priv fn count_patterns(opts: SearchOptions) -> Option<Vec<CountPattern>> {
     .Some(move plans)
 }
 
-priv fn add_counts(text: str, mut plans: Vec<CountPattern>) {
+priv fn add_counts(text: str, mut plans: Vec<CountPattern>, mut buffers: Vec<regex.Scratch>) {
     let start: u64 = 0
     while start < text.len() {
         let end = text.find_from("\n", start) ?? text.len()
         let stop = if end > start && text.byte(end-1) == 13 { end-1 } else { end }
         let line = text[start..stop]
-        for plan in mut plans {
-            let yes = if plan.matcher is .Some(re) { re.is_match_bytes_at(line, 0) }
-                else { line.contains(plan.literal) }
-            if yes { plan.total += 1 }
+        for i in 0..plans.len() {
+            let yes = if plans[i].matcher is .Some(re) { re.is_match_bytes_at_scratch(line, 0, mut buffers[i]) }
+                else { line.contains(plans[i].literal) }
+            if yes { plans[i].total += 1 }
         }
         start = end+1
     }
+}
+
+// Clamp both instruction count and expanded node cost for caller-supplied regexes.
+priv fn pattern_options(word: bool) -> regex.CompileOptions {
+    regex.CompileOptions { budget: .Runtime, word: word, max_ops: .Some(131072) }
+}
+
+test "user regex budgets keep normal patterns and refuse explosive expansions" {
+    let normal: Option<regex.Matcher> = try regex.Matcher.compile("(?m)^item[0-9]{1,12}$", pattern_options(false))
+    assert normal.is_some()
+    let huge: Option<regex.Matcher> = try regex.Matcher.compile("(?:a{500}){500}", pattern_options(false))
+    assert huge.is_none()
 }

@@ -1,4 +1,5 @@
 """Black-box tests for the Blood executable. All writes use a disposable home."""
+import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
@@ -102,6 +103,29 @@ def check(home: Path) -> None:
 
     assert cli("run", "--stdin", "cat", data="hello\n") == "hello\n"
     env["FASTSH_NATIVE_ONLY"] = "1"
+    # SHA inputs span multiple reads. Reusing scratch storage must not leak a tail.
+    pieces = {"empty": b"", "large": bytes(range(256)) * 4096 + b"last", "end": b"abc"}
+    for filename, body in pieces.items():
+        (home / filename).write_bytes(body)
+    for algorithm in ("md5", "sha1", "sha256", "sha384", "sha512"):
+        expected = "".join(f"{hashlib.new(algorithm, body).hexdigest()}  {filename}\n"
+                           for filename, body in pieces.items())
+        assert cli("run", f"{algorithm}sum empty large end") == expected
+        assert cli("run", "--stdin", f"{algorithm}sum", data="abc") == (
+            hashlib.new(algorithm, b"abc").hexdigest() + "  -\n")
+    (home / "read-limit").write_text("hello 😀\n" + "middle\n" * 60000 + "end\n", encoding="utf8", newline="")
+    reads = rpc(calls=[("run", dict(cmd=cmd)) for cmd in (
+        "head -n 1 read-limit", "tail -n 1 read-limit", "head -c 7 read-limit",
+        "echo changed >read-limit", "head -n 1 read-limit")])
+    assert [output(reads[i]).splitlines()[0] for i in (0, 1, 2, 4)] == [
+        "hello 😀", "end", "hello �", "changed"]
+    escaped_rpc = rpc(calls=[("run", dict(cmd="echo '\"hello\"'\necho '😀'"))])
+    assert output(escaped_rpc[0]).startswith('"hello"\n😀\n')
+    # Reuse compiled matcher scratch across lines, files and multiple --counts patterns.
+    (home / "header").write_text("x" * 4091 + "😀\nabc\nabcé\n", encoding="utf8", newline="")
+    (home / "header2").write_text("x" * 8191 + "😀\nabc\nabcé\n", encoding="utf8", newline="")
+    assert cli("run", "rg -co 'abcé?' header header2") == "header:2\nheader2:2\n"
+    assert cli("run", "rg --counts -e '^abc' -e 'é$' header header2") == "^abc\t4\né$\t2\n"
     blob = b"\x00\xff\r\nA\x80"
     assert raw("run", "--stdin", "cat", data=blob) == blob
     assert raw("run", "--stdin", "cat | tee blob.bin", data=blob) == blob
@@ -114,7 +138,7 @@ def check(home: Path) -> None:
     assert raw("run", "--stdin", "iconv -f UTF-8 -t WINDOWS-1252", data=euro) == b"\x80\x00"
     assert raw("run", "--stdin", "tr A B", data=blob) == blob.replace(b"A", b"B")
     for script in ("sleep .02s; sleep 2; touch late", "sleep 2 | tee late"):
-        timed = subprocess.run([exe, "run", "--json", "--timeout-ms", "60", script],
+        timed = subprocess.run([exe, "run", "--json", "--no-stdin", "--timeout-ms", "60", script],
                                cwd=home, env=env, capture_output=True, timeout=4)
         assert timed.returncode == 124 and json.loads(timed.stdout)["timed_out"], timed
         assert not (home / "late").exists()

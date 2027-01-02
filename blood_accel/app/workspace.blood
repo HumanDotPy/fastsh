@@ -3,58 +3,64 @@ namespace fastsh_blood
 // Only immutable file snapshots cross the cache lock. File I/O and
 // metadata validation run on the caller, never under the mutex.
 priv struct Snapshot {
-    path: str
     stat: std.sys.Stat
     text: str
-    used: u64
 }
+
+priv fn new_file_cache() -> cache.Cache<str, Snapshot> {
+    let cfg = cache.Config {
+        max_entries: 4096,
+        max_weight: 67108864,
+        policy: cache.Policy.Lru
+    }
+    loop {
+        match try cache.Cache.new<str, Snapshot>(cfg) {
+            .Ok(c) => break c
+            .Err(_) => { assert false }
+        }
+    }
+}
+
 priv struct FileStore {
     trees: Vec<TreeResult> = []
     git_entries: Vec<GitCacheEntry> = []
     git_profile: GitProfileCache = GitProfileCache {}
-    slots: Vec<Snapshot> = []
-    index: Map<str, u64> = Map.new()
-    bytes: u64 = 0
-    tick: u64 = 0
+    cache: cache.Cache<str, Snapshot>
     hits: u64 = 0
     misses: u64 = 0
 }
 
-priv fn evict(mut store: FileStore, at: u64) {
-    let victim = store.slots.swap_remove(at) catch { std.NotFound => { return } }
-    store.index.remove(victim.path)
-    store.bytes -= victim.text.len()
-    if at < store.slots.len() { store.index.insert(store.slots[at].path.clone(), at) }
+priv fn new_file_store() -> FileStore {
+    FileStore { cache: new_file_cache() }
 }
 
-priv fn lookup_file(mut store: FileStore, path: str, stat: std.sys.Stat) -> Option<str> {
-    if store.index.lookup(path) is .Some(id) {
-        if store.slots[id].stat == stat {
-            store.tick += 1
-            store.slots[id].used = store.tick
+priv fn lookup_file(mut store: FileStore, path: str, stat: std.sys.Stat, limit: Option<ReadLimit>) -> Option<str> {
+    let matched = store.cache.with_get_mut_at(path, 0, { mut snap =>
+        let r: Option<str> = if snap.stat != stat { .None }
+            else if limit is .Some(range) { .Some(limited_text(snap.text, range)) }
+            else { .Some(snap.text.clone()) }
+        r
+    })
+    match matched {
+        .Some(.Some(text)) => {
             store.hits += 1
-            return .Some(store.slots[id].text.clone())
+            .Some(move text)
         }
-        evict(mut store, id)
+        .Some(.None) => {
+            let _ = store.cache.remove(path)
+            store.misses += 1
+            .None
+        }
+        .None => {
+            store.misses += 1
+            .None
+        }
     }
-    store.misses += 1
-    .None
 }
 
 priv fn save_file(mut store: FileStore, path: str, stat: std.sys.Stat, text: str) {
     if text.len() > 524288 || text.len() != stat.len { return }
-    if store.index.lookup(path) is .Some(at) { evict(mut store, at) }
-    while store.bytes + text.len() > 67108864 || store.slots.len() >= 4096 {
-        let oldest: u64 = 0
-        for i in 1..store.slots.len() {
-            if store.slots[i].used < store.slots[oldest].used { oldest = i }
-        }
-        evict(mut store, oldest)
-    }
-    store.tick += 1
-    store.bytes += text.len()
-    store.index.insert(path.clone(), store.slots.len())
-    store.slots.push(Snapshot { path: path.clone(), stat: stat, text: text.clone(), used: store.tick })
+    let _ = store.cache.put_weighted(path.clone(), Snapshot { stat: stat, text: text.clone() }, text.len())
 }
 
 priv struct WebPage {
@@ -102,6 +108,7 @@ priv shareable service Workspace {
     fn git_profile_check(env: std.sys.EnvMap, cwd: str, verb: str) -> bool
     fn git_query(env: std.sys.EnvMap, argv: Vec<str>, cwd: str) -> Option<JobResult>
     fn read(path: str) -> Option<str>
+    fn read_limit(path: str, limit: ReadLimit) -> Option<str>
     fn reset()
     fn stats() -> str
 }
@@ -173,7 +180,7 @@ priv fn drop_ledger(move ledger: std.sync.Mutex<Ledger>) {
 }
 
 priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str, move web_dir: str, move proxy_config: WebProxy): Workspace needs { std.sys.Fs, Change, std.sys.Clock, std.sys.Dns, WinHttp, FileApi, WinDirScan } {
-    let files: std.sync.Mutex<FileStore> = std.sync.Mutex.new(FileStore {})
+    let files: std.sync.Mutex<FileStore> = std.sync.Mutex.new(new_file_store())
     let ledger: std.sync.Mutex<Ledger> = std.sync.Mutex.new(Ledger {})
     let pages: std.sync.Mutex<Vec<WebPage>> = std.sync.Mutex.new([])
     defer drop_pages(move pages)
@@ -207,9 +214,9 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str, mov
                 }
             }
             if cached is .Some(page) {
-                if !page.recheck && now >= page.loaded && now-page.loaded < page.ttl { return ok_text(page.text.clone()) }
-                stale_text = page.text.clone()
-                stale_etag = page.etag.clone()
+                if !page.recheck && now >= page.loaded && now-page.loaded < page.ttl { return ok_text(move page.text) }
+                stale_text = move page.text
+                stale_etag = move page.etag
                 stale_recheck = page.recheck
                 stale_ttl = page.ttl
             }
@@ -431,30 +438,40 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str, mov
         }
         true
     }
-    fn read(path: str) -> Option<str> {
-        if !enabled { return read_string(path) }
-        let before: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-        let .Some(st) = before else { return .None }
-        if st.kind != .File || st.len > 524288 { return read_string(path) }
-        let found = files.with { mut store => lookup_file(mut store, path, st) }
-        if found.is_some() { return found }
-        let .Some(text) = read_string(path) else { return .None }
-        let after: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-        if after is .Some(now) && now == st {
-            files.with { mut store => save_file(mut store, path, st, text) }
-        }
-        .Some(move text)
-    }
+    fn read(path: str) -> Option<str> { cached_read(files, enabled, path, .None) }
+    fn read_limit(path: str, limit: ReadLimit) -> Option<str> { cached_read(files, enabled, path, .Some(limit)) }
     fn reset() {
         files.with { mut store =>
             while !store.trees.is_empty() { discard_tree(mut store.trees, 0) }
             while !store.git_entries.is_empty() { discard_git_entry(mut store.git_entries, 0) }
-            store = FileStore {}
+            store = new_file_store()
         }
     }
     fn stats() -> str {
         files.with { mut store =>
-            "{\"enabled\":$enabled,\"entries\":${store.slots.len()},\"lru_kb\":${store.bytes / 1024},\"hits\":${store.hits},\"misses\":${store.misses}}"
+            "{\"enabled\":$enabled,\"entries\":${store.cache.len()},\"lru_kb\":${store.cache.weight() / 1024},\"hits\":${store.hits},\"misses\":${store.misses}}"
         }
     }
+}
+
+priv fn read_selected(path: str, limit: Option<ReadLimit>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read_string(path) else { return .None }
+    if limit is .Some(range) { return .Some(limited_text(text, range)) }
+    .Some(move text)
+}
+
+priv fn cached_read(files: std.sync.Mutex<FileStore>, enabled: bool, path: str, limit: Option<ReadLimit>) -> Option<str> needs { std.sys.Fs } {
+    if !enabled { return read_selected(path, limit) }
+    let before: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = before else { return .None }
+    if st.kind != .File || st.len > 524288 { return read_selected(path, limit) }
+    let found = files.with { mut store => lookup_file(mut store, path, st, limit) }
+    if found.is_some() { return found }
+    let .Some(text) = read_string(path) else { return .None }
+    let after: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if after is .Some(now) && now == st {
+        files.with { mut store => save_file(mut store, path, st, text) }
+    }
+    if limit is .Some(range) { return .Some(limited_text(text, range)) }
+    .Some(move text)
 }

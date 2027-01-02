@@ -152,7 +152,7 @@ priv fn run_graph(plan: JobPlan, width: u64, fail_fast: bool) -> Vec<Finished>
             for k in 0..order.len() {
                 let i = order[k]
                 if rows[k].result.exit_code != 0 { failed = true }
-                results[i] = rows[k].clone()
+                results[i] = std.mem.replace(mut rows[k], Finished { result: JobResult {}, external: false })
                 done[i] = true
                 left -= 1
             }

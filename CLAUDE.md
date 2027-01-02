@@ -7,7 +7,7 @@ Guidance for **Claude Code** and **Claude Desktop** when using `fastsh` or editi
 - **Read web docs in 2 steps:** `fetch <url>` for the structural map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 - **Use `session`** (`start` / `read` / `write` / `kill`) for background servers and watchers.
 
-For module architecture, invariants, and security boundaries, see [`AGENTS.md`](AGENTS.md). Verify changes locally with Blood `v0.0.26`:
+For module architecture, invariants, and security boundaries, see [`AGENTS.md`](AGENTS.md). Verify changes locally with Blood `v0.0.30`:
 
 ```powershell
 Push-Location blood_accel

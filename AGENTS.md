@@ -21,11 +21,11 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 ---
 
-## 2. Source Architecture (Pure Blood `v0.0.26`, Windows `x86_64`, `+crt-static`)
+## 2. Source Architecture (Pure Blood `v0.0.30`, Windows `x86_64`, `+crt-static`)
 
 | Path | Responsibility |
 | --- | --- |
-| `blood_accel/package.blood`, `package.lock` | Blood `v0.0.26` package manifest and locked deps (`diff`, `git`, `git.config`, `regex`, `walk`) |
+| `blood_accel/package.blood`, `package.lock` | Blood `v0.0.30` package manifest and locked deps (`cache`, `diff`, `git`, `git.config`, `regex`, `walk`) |
 | `blood_accel/win_dirscan.blood` | Bulk Win32 `FindFirstFileExW(FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH)` & handle-free `GetFileAttributesExW` (`WinMeta`) |
 | `blood_accel/index_util.blood`, `status_fast.blood`, `diff_fast.blood`, `rev_fast.blood` | Native Git index (`skipHash=true`), fused worktree status, tree/index/worktree diff (`--stat`/`--name-only`/`--name-status`), `rev-parse`, and `log --oneline` |
 | `blood_accel/json_fast.blood`, `wc.blood` | AVX2 `simd<u8, 32>` zero-DOM JSON summaries (`length`, `keys | length`, `type`) and SIMD streaming `wc` |

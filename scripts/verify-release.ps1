@@ -441,6 +441,10 @@ if ($ExpectBlood) {
     if ($docJson.implementation -ne 'blood' -or -not $docJson.blood_accelerator.active) {
         throw "fastsh doctor --json did not report active standalone Blood implementation: $($docJsonRes.Stdout)"
     }
+    $pin = & "$PSScriptRoot/Assert-Blood.ps1" -PinOnly
+    if ($docJson.blood_accelerator.blood_version -cne $pin) {
+        throw "Doctor compiler version differs from package.blood ($pin)"
+    }
     if (-not $docJson.git_acceleration.blood_git_active) {
         throw "fastsh doctor --json reported inactive blood_git_active: $($docJsonRes.Stdout)"
     }

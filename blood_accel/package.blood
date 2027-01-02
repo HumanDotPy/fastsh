@@ -1,16 +1,17 @@
 Package {
     name: "fastsh_blood"
-    version: "4.0.0"
+    version: "4.0.1"
     caps: [.Env, .Fs, .Stdio, .Process, .Clock, .Random, .Scheduler, .Net]
     deps: [
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "diff", source: .Blood, caps: [], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
         Dep { name: "regex", source: .Blood }
+        Dep { name: "cache", source: .Blood }
     ]
     ffi: Ffi {
         symbols: ["FindFirstFileExW", "FindNextFileW", "FindClose", "GetFileInformationByHandle", "GetFileInformationByHandleEx", "MultiByteToWideChar", "WideCharToMultiByte", "GetACP", "GetFileAttributesExW", "GetLastError", "GetFileAttributesW", "SetFileAttributesW", "SetFileInformationByHandle", "CreateHardLinkW", "CopyFileW", "CreateFileW", "CloseHandle", "SetFileTime", "TzSpecificLocalTimeToSystemTime", "SystemTimeToFileTime", "FindFirstChangeNotificationW", "FindCloseChangeNotification", "WaitForSingleObject", "RegGetValueW", "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSetOption", "WinHttpSetTimeouts", "WinHttpSendRequest", "WinHttpReceiveResponse", "WinHttpQueryHeaders", "WinHttpReadData", "WinHttpCloseHandle", "FindResourceW", "LoadResource", "LockResource", "SizeofResource", "RtlMoveMemory", "ShellExecuteW"]
         windows: Link { libs: ["winhttp", "shell32"] }
     }
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
 }

@@ -8,8 +8,8 @@ priv fn text_input(a: Vec<str>, pos: u64, cwd: str, stdin: str) -> Option<str> n
     Workspace.read(read_path(cwd, a[pos]))
 }
 
-priv fn extract_lines(s: str, n: u64, tail: bool) -> str {
-    if n == 0 || s.is_empty() { return "" }
+priv fn line_span_size(s: str, n: u64, tail: bool) -> u64 {
+    if n == 0 || s.is_empty() { return 0 }
     let i: u64 = if tail { s.len() } else { 0 }
     let remain = n
     if tail {
@@ -21,16 +21,16 @@ priv fn extract_lines(s: str, n: u64, tail: bool) -> str {
                 if remain == 0 { i += 1; break }
             }
         }
-        return s[i..s.len()].clone()
+        return s.len()-i
     }
     while i < s.len() {
         let next = s.find_from("\n", i) ?? s.len()
-        if next == s.len() { return s.clone() }
+        if next == s.len() { return s.len() }
         i = next + 1
         remain -= 1
         if remain == 0 { break }
     }
-    s[0..i].clone()
+    i
 }
 
 priv fn line_tools(a: Vec<str>, cwd: str, stdin: str) -> Option<JobResult> needs { Workspace, std.sys.Fs } {

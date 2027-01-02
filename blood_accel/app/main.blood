@@ -94,7 +94,7 @@ priv fn execute(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: str,
 priv fn cli(args: Vec<str>) -> u8 needs { Desktop, std.sys.Random, std.sys.Net, Workspace, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if args.is_empty() { return 2 }
     if args[0] == "--version" || args[0] == "-V" {
-        std.sys.Stdio.write_out("fastsh 4.0.0\n")?
+        std.sys.Stdio.write_out("fastsh $STANDALONE_VERSION\n")?
         return 0
     }
     if args[0] == "install" || args[0] == "uninstall" { return install(args)? }
