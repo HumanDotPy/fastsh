@@ -16,13 +16,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Type-check Python test and benchmark scripts
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check ty
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ty check scripts
+
       - name: Install pinned Blood (SHA-256 verified)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $pin = ./scripts/Assert-Blood.ps1 -PinOnly
           $bloodUrl = "https://github.com/anomalyco/blood/releases/download/v$pin/blood-$pin-windows-x86_64.zip"
-          $expectedSha = '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb'
+          $expectedSha = 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
           $zipPath = Join-Path $env:RUNNER_TEMP "blood-$pin-windows-x86_64.zip"
           $bloodRoot = Join-Path $env:RUNNER_TEMP "blood-$pin"
           Invoke-WebRequest -Uri $bloodUrl -OutFile $zipPath -TimeoutSec 240

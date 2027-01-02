@@ -14,7 +14,7 @@ priv fn simple_file(a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.
         let bre = a[3]
         if bre.contains("+") || bre.contains("|") || bre.contains("?") { return .None }
         let pattern = bre.replace("\\(", "(").replace("\\)", ")")
-        let compiled: Option<regex.Matcher> = try regex.Matcher.compile("^$pattern", regex.CompileOptions { budget: .Runtime })
+        let compiled: Option<regex.Matcher> = try regex.Matcher.compile("^$pattern", pattern_options(false))
         let .Some(re) = compiled else { return .Some(error_text(2, "expr: invalid regex")) }
         let group = bre.contains("\\(")
         let value: str = if re.captures(opt) is .Some(hit) {
@@ -201,7 +201,7 @@ priv fn native_run(env: std.sys.EnvMap, script: str, cwd: str, ms: u64, input: s
                 made.stdout = ""
                 return .Some(move made)
             }
-            let vars = std.sys.EnvMap.set(env.clone(),key.clone(),made.stdout.trim()) catch {
+            let vars = std.sys.EnvMap.set(env.clone(),key,made.stdout.trim()) catch {
                 std.Malformed { .. } => { return .Some(error_text(1,"invalid assignment")) }
             }
             let .Some(row) = eval_list(vars,body,cwd,ms, mut external)? else { return .Some(error_text(2,"unsupported assignment tail")) }

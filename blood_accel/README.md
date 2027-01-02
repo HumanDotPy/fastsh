@@ -1,10 +1,10 @@
-# Fastsh in Blood 0.0.26
+# Fastsh in Blood 0.0.30
 
 `fastsh` is a pure-Blood standalone Windows `x86_64` executable. Zero Rust, zero Cargo, and zero external accelerator DLLs participate in the build or runtime.
 
 ## Building & Testing
 
-From a Windows x64 developer shell with [Blood `v0.0.26`](https://github.com/anomalyco/blood), LLVM (`clang`, `lld-link`, `llvm-rc`), the Windows SDK, MSVC build tools, and PowerShell 7.2+:
+From a Windows x64 developer shell with [Blood `v0.0.30`](https://github.com/anomalyco/blood), LLVM (`clang`, `lld-link`, `llvm-rc`), the Windows SDK, MSVC build tools, and PowerShell 7.2+:
 
 ```powershell
 Push-Location blood_accel

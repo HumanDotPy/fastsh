@@ -155,7 +155,7 @@ priv fn fd_command(a: Vec<str>, cwd: str) -> Option<JobResult> needs { std.sys.F
     } else if !pattern.is_empty() {
         let raw = if fixed { quoted_regex(pattern) } else { pattern.clone() }
         let expr = if insensitive { "(?i)$raw" } else { raw.clone() }
-        matcher = try regex.Matcher.compile(expr, regex.CompileOptions { budget: .Runtime })
+        matcher = try regex.Matcher.compile(expr, pattern_options(false))
         if matcher.is_none() { return .Some(error_text(2, "fd: invalid search pattern")) }
     }
     if terms.len() < 2 { search_root(mut scan, ".")? }

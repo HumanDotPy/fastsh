@@ -34,9 +34,11 @@ priv fn new_file_store() -> FileStore {
     FileStore { cache: new_file_cache() }
 }
 
-priv fn lookup_file(mut store: FileStore, path: str, stat: std.sys.Stat) -> Option<str> {
+priv fn lookup_file(mut store: FileStore, path: str, stat: std.sys.Stat, limit: Option<ReadLimit>) -> Option<str> {
     let matched = store.cache.with_get_mut_at(path, 0, { mut snap =>
-        let r: Option<str> = if snap.stat == stat { .Some(snap.text.clone()) } else { .None }
+        let r: Option<str> = if snap.stat != stat { .None }
+            else if limit is .Some(range) { .Some(limited_text(snap.text, range)) }
+            else { .Some(snap.text.clone()) }
         r
     })
     match matched {
@@ -106,6 +108,7 @@ priv shareable service Workspace {
     fn git_profile_check(env: std.sys.EnvMap, cwd: str, verb: str) -> bool
     fn git_query(env: std.sys.EnvMap, argv: Vec<str>, cwd: str) -> Option<JobResult>
     fn read(path: str) -> Option<str>
+    fn read_limit(path: str, limit: ReadLimit) -> Option<str>
     fn reset()
     fn stats() -> str
 }
@@ -435,20 +438,8 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str, mov
         }
         true
     }
-    fn read(path: str) -> Option<str> {
-        if !enabled { return read_string(path) }
-        let before: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-        let .Some(st) = before else { return .None }
-        if st.kind != .File || st.len > 524288 { return read_string(path) }
-        let found = files.with { mut store => lookup_file(mut store, path, st) }
-        if found.is_some() { return found }
-        let .Some(text) = read_string(path) else { return .None }
-        let after: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-        if after is .Some(now) && now == st {
-            files.with { mut store => save_file(mut store, path, st, text) }
-        }
-        .Some(move text)
-    }
+    fn read(path: str) -> Option<str> { cached_read(files, enabled, path, .None) }
+    fn read_limit(path: str, limit: ReadLimit) -> Option<str> { cached_read(files, enabled, path, .Some(limit)) }
     fn reset() {
         files.with { mut store =>
             while !store.trees.is_empty() { discard_tree(mut store.trees, 0) }
@@ -461,4 +452,26 @@ priv layer CachedFiles(move enabled: bool, move fence: str, move cidrs: str, mov
             "{\"enabled\":$enabled,\"entries\":${store.cache.len()},\"lru_kb\":${store.cache.weight() / 1024},\"hits\":${store.hits},\"misses\":${store.misses}}"
         }
     }
+}
+
+priv fn read_selected(path: str, limit: Option<ReadLimit>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read_string(path) else { return .None }
+    if limit is .Some(range) { return .Some(limited_text(text, range)) }
+    .Some(move text)
+}
+
+priv fn cached_read(files: std.sync.Mutex<FileStore>, enabled: bool, path: str, limit: Option<ReadLimit>) -> Option<str> needs { std.sys.Fs } {
+    if !enabled { return read_selected(path, limit) }
+    let before: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = before else { return .None }
+    if st.kind != .File || st.len > 524288 { return read_selected(path, limit) }
+    let found = files.with { mut store => lookup_file(mut store, path, st, limit) }
+    if found.is_some() { return found }
+    let .Some(text) = read_string(path) else { return .None }
+    let after: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if after is .Some(now) && now == st {
+        files.with { mut store => save_file(mut store, path, st, text) }
+    }
+    if limit is .Some(range) { return .Some(limited_text(text, range)) }
+    .Some(move text)
 }

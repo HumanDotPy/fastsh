@@ -132,7 +132,7 @@ priv fn filter_page(body: str, opts: Filters) -> str fails { Unsupported } {
     let query = opts.query
     let matcher: Option<regex.Matcher> = .None
     if find != "" {
-        matcher = try regex.Matcher.compile(find, regex.CompileOptions { budget: .Runtime })
+        matcher = try regex.Matcher.compile(find, pattern_options(false))
         if matcher.is_none() { fail Unsupported {} }
     }
     let out: str = ""

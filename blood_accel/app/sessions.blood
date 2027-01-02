@@ -45,7 +45,7 @@ priv fn session_call(mut sessions: Vec<Session>, mut serial: u64, req: SessionRe
         if value == 0 || value > 65535 { return ("invalid port", true) }
         port = value.to_u16()
     } else if req.wait != "" && req.wait != "@exit" {
-        matcher = try regex.Matcher.compile(req.wait, regex.CompileOptions { budget: .Runtime })
+        matcher = try regex.Matcher.compile(req.wait, pattern_options(false))
         if matcher.is_none() { return ("invalid wait_for pattern", true) }
     }
     let active = req.id.clone()

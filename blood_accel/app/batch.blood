@@ -61,11 +61,11 @@ priv fn run_many(items: Vec<Request>, width: u64) -> Vec<Finished>
     results
 }
 
-priv fn render_job(item: Finished) -> str {
-    if item.skipped { return "${item.result.stdout}[0ms · error]" }
+priv fn push_job(mut out: str, item: Finished) {
     let r = item.result
-    let out = r.stdout.clone()
-    if out != "" && !out.ends_with("\n") { out.push("\n") }
+    out.push(r.stdout)
+    if item.skipped { out.push("[0ms · error]"); return }
+    if !r.stdout.is_empty() && !r.stdout.ends_with("\n") { out.push("\n") }
     if r.stderr != "" {
         out.push("[stderr]\n")
         out.push(r.stderr)
@@ -76,7 +76,6 @@ priv fn render_job(item: Finished) -> str {
     if r.timed_out { out.push(" · timed out") }
     if r.exit_code != 0 { out.push(" · exit ${r.exit_code}") }
     out.push("]")
-    out
 }
 
 @derive(Copy)
@@ -97,7 +96,7 @@ priv fn render_batch_with_spans(items: Vec<Request>, results: Vec<Finished>, ela
         let start = out.len()
         let label = if items[i].id == "" { "" } else { " · ${items[i].id}" }
         out.push("=== [${i+1}$label] ${items[i].cmd} ===\n")
-        out.push(render_job(results[i]))
+        push_job(mut out, results[i])
         out.push("\n\n")
         spans.push(JobSpan { start, end: out.len() })
     }

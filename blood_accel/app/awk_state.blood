@@ -80,7 +80,7 @@ priv fn awk_var(st: AwkState, key: str) -> AwkValue { st.vars.lookup(key) ?? Awk
 priv fn awk_re(mut st: AwkState, pattern: str) -> u64 fails { AwkError } {
     if st.patterns.lookup(pattern) is .Some(id) { return id }
     if st.regexes.len() >= 1024 { fail AwkError {} }
-    let re: Option<regex.Matcher> = try regex.Matcher.compile("(?s)$pattern", regex.CompileOptions { budget: .Runtime })
+    let re: Option<regex.Matcher> = try regex.Matcher.compile("(?s)$pattern", pattern_options(false))
     let .Some(compiled) = re else { fail AwkError {} }
     let id = st.regexes.len()
     st.regexes.push(move compiled)

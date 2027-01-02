@@ -48,11 +48,11 @@ priv fn prior_context(text: str, start: u64, row: u64, floor: u64, opts: SearchO
     }
 }
 
-priv fn search_matches(re: regex.Matcher, line: str, opts: SearchOptions, file: str, row: u64, mut out: str) -> u64 {
+priv fn search_matches(re: regex.Matcher, line: str, opts: SearchOptions, file: str, row: u64, mut scratch: regex.Scratch, mut out: str) -> u64 {
     let pos: u64 = 0
     let n: u64 = 0
     while pos < line.len() {
-        let .Some(hit) = re.find_bytes_at(line, pos) else { break }
+        let .Some(hit) = re.find_bytes_at_scratch(line, pos, mut scratch) else { break }
         if hit.lo == hit.hi {
             pos = hit.hi+1
             while pos < line.len() && !line.is_char_boundary(pos) { pos += 1 }
@@ -100,20 +100,20 @@ priv fn regex_required_literal(opts: SearchOptions) -> str {
         }
         i += 1
     }
-    // If the very next char makes the last literal byte optional (`?`, `*`, `{0`), trim that last byte!
+    // If the very next char makes the last literal byte optional (`?`, `*`, `{0`), trim the last character.
     if i > start && i < p.len() {
         let nx = p.byte(i)
-        if nx == '?' || nx == '*' || nx == '{' { i -= 1 }
+        if nx == '?' || nx == '*' || nx == '{' { i = p.floor_char_boundary(i-1) }
     }
     if i >= start + 3 { p[start..i].clone() } else { "" }
 }
 
 priv fn search_lines(opts: SearchOptions, matcher: Option<regex.Matcher>, text: str, path: str, file: str,
-    mut out: str) -> bool {
+    required: str, mut scratch: regex.Scratch, mut out: str) -> bool {
     let pattern = opts.patterns[0]
     let context = (opts.before != 0 || opts.after != 0) && !opts.count && !opts.only && !opts.list
     let fast = !context && matcher.is_none() && !opts.invert && !pattern.is_empty() && !pattern.contains("\n")
-    let pre = if !context && matcher.is_some() { regex_required_literal(opts) } else { "" }
+    let pre = if context { "" } else { required }
     if !pre.is_empty() && (text.find(pre) ?? text.len()) == text.len() { return false }
     let i: u64 = 0
     let row: u64 = 1
@@ -142,7 +142,7 @@ priv fn search_lines(opts: SearchOptions, matcher: Option<regex.Matcher>, text: 
             if opts.number { for k in i..start { if text.byte(k) == 10 { row += 1 } } }
             let stop = if end > start && text.byte(end-1) == 13 { end-1 } else { end }
             let line = text[start..stop]
-            let hit = if matcher is .Some(re) { re.is_match_bytes_at(line, 0) } else { false }
+            let hit = if matcher is .Some(re) { re.is_match_bytes_at_scratch(line, 0, mut scratch) } else { false }
             if !hit {
                 i = end+1
                 row += 1
@@ -152,7 +152,7 @@ priv fn search_lines(opts: SearchOptions, matcher: Option<regex.Matcher>, text: 
             end = text.find_from("\n", i) ?? text.len()
             let stop = if end > i && text.byte(end-1) == 13 { end-1 } else { end }
             let line = text[i..stop]
-            let hit = if matcher is .Some(re) { re.is_match_bytes_at(line, 0) } else { line.contains(pattern) }
+            let hit = if matcher is .Some(re) { re.is_match_bytes_at_scratch(line, 0, mut scratch) } else { line.contains(pattern) }
             if matched == opts.limit || hit == opts.invert {
                 if remaining > 0 {
                     search_row(mut out, file, row, opts.number, "-", text[i..end], opts, end < text.len())
@@ -170,7 +170,7 @@ priv fn search_lines(opts: SearchOptions, matcher: Option<regex.Matcher>, text: 
         if opts.only {
             if !opts.invert && matcher is .Some(re) {
                 let stop = if end > start && text.byte(end-1) == 13 { end-1 } else { end }
-                occurrences += search_matches(re, text[start..stop], opts, file, row, mut out)
+                occurrences += search_matches(re, text[start..stop], opts, file, row, mut scratch, mut out)
             }
         } else if !opts.count {
             if context {

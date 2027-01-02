@@ -131,7 +131,7 @@ priv fn outline_command(args: Vec<str>, cwd: str) -> JobResult needs { Workspace
         else if arg.starts_with("-n") { value = arg[2..arg.len()].clone() }
         else { return error_text(1, "outline: unknown option $arg") }
         if arg == "--match" || arg.starts_with("--match=") {
-            matcher = try regex.Matcher.compile(value, regex.CompileOptions { budget: .Runtime })
+            matcher = try regex.Matcher.compile(value, pattern_options(false))
             if matcher.is_none() { return error_text(1, "outline: invalid --match regex: $value") }
         } else {
             let n: Option<u64> = try std.num.parse_u64(value)

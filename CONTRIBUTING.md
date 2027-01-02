@@ -1,6 +1,6 @@
 # Contributing to `fastsh`
 
-Requires Windows 10/11 (`x86_64`), [Blood `v0.0.26`](https://github.com/anomalyco/blood), LLVM (`clang`, `lld-link`, `llvm-rc`), MSVC Build Tools / Windows SDK, and PowerShell 7.2+. No Rust or Cargo toolchain is used.
+Requires Windows 10/11 (`x86_64`), [Blood `v0.0.30`](https://github.com/anomalyco/blood), LLVM (`clang`, `lld-link`, `llvm-rc`), MSVC Build Tools / Windows SDK, and PowerShell 7.2+. No Rust or Cargo toolchain is used.
 
 ## Development Loop
 

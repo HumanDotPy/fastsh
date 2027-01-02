@@ -2,6 +2,13 @@
 
 All notable changes to the Windows Blood-accelerated `HumanDotPy/fastsh` edition are documented here.
 
+## [4.0.1] - 2027-01-01
+
+- Updated the standalone Windows executable and locked packages to Blood 0.0.30.
+- Reuse compiled regular expression scratch space and stream file checksums through a shared buffer.
+- Copy only the requested prefix or suffix on cached reads. Move rendered output through the cap and write JSON strings into the response buffer.
+- Added coverage for UTF-8 boundaries, multiline JSON, cache invalidation and multiple file hashes. The CLI, MCP handshake and PE metadata share a version.
+
 ## [4.0.0] - 2026-12-29 — 100% Pure Blood `v0.0.26` (Rust & Cargo Removed)
 
 ### Changed — Complete Rust & Cargo Removal + Blood `v0.0.26` Upgrade

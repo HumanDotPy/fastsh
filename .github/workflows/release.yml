@@ -18,19 +18,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+      - name: Install pinned Blood v0.0.30 (SHA-256 verified)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $pin = ./scripts/Assert-Blood.ps1 -PinOnly
           $bloodUrl = "https://github.com/anomalyco/blood/releases/download/v$pin/blood-$pin-windows-x86_64.zip"
-          $expectedSha = '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb'
+          $expectedSha = 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
           $zipPath = Join-Path $env:RUNNER_TEMP "blood-$pin-windows-x86_64.zip"
           $bloodRoot = Join-Path $env:RUNNER_TEMP "blood-$pin"
           Invoke-WebRequest -Uri $bloodUrl -OutFile $zipPath -TimeoutSec 240
           $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actualSha -ne $expectedSha) {
-            throw "Blood v0.0.26 SHA-256 mismatch: expected $expectedSha, got $actualSha"
+            throw "Blood v0.0.30 SHA-256 mismatch: expected $expectedSha, got $actualSha"
           }
           Expand-Archive -LiteralPath $zipPath -DestinationPath $bloodRoot -Force
           $bloodExe = Get-ChildItem -LiteralPath $bloodRoot -Recurse -Filter 'blood.exe' | Select-Object -First 1
@@ -100,10 +100,10 @@ jobs:
           Get-Content $shaPath
 
           $licLines = @(
-            'Third-Party Licenses bundled in fastsh (Windows x86_64 Pure Blood v0.0.26)',
+            'Third-Party Licenses bundled in fastsh (Windows x86_64 Pure Blood v0.0.30)',
             '=========================================================================',
             '',
-            'blood 0.0.26 (compiler runtime, stdlib, pkg/diff, pkg/git, pkg/git.config, pkg/regex, pkg/walk) | Apache-2.0 OR MIT - https://github.com/anomalyco/blood'
+            'blood 0.0.30 (compiler runtime, stdlib, pkg/cache, pkg/diff, pkg/git, pkg/git.config, pkg/regex, pkg/walk) | Apache-2.0 OR MIT - https://github.com/anomalyco/blood'
           )
           $licPath = Join-Path (Get-Location).Path 'dist/THIRD_PARTY_LICENSES.txt'
           [System.IO.File]::WriteAllText($licPath, (($licLines -join "`n") + "`n"), $utf8NoBom)
@@ -171,9 +171,9 @@ jobs:
             dist/THIRD_PARTY_LICENSES.txt
           generate_release_notes: true
           body: |
-            ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64`, Pure Blood `v0.0.26`)
+            ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64`, Pure Blood `v0.0.30`)
 
-            Download **`fastsh-windows-x86_64.exe`** — a single static `~4.8 MiB` executable compiled directly from Blood `v0.0.26` with zero Rust runtime and zero external DLLs. Prebuilt binaries compile directly on GitHub Actions (`+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt once.
+            Download **`fastsh-windows-x86_64.exe`** — a single static `~4.8 MiB` executable compiled directly from Blood `v0.0.30` with zero Rust runtime and zero external DLLs. Prebuilt binaries compile directly on GitHub Actions (`+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt once.
 
             ```powershell
             # 1. Verify SHA-256 against SHA256SUMS.txt

@@ -160,10 +160,11 @@ test "MCP cuts keep long and nested fences balanced at UTF-8 boundaries" {
     assert fit_message("    ```", 50) == "    ```"
 }
 
-priv fn bounded_output(full: str, cap: u64, items: Vec<Request>, spans: Vec<JobSpan>) -> str
+priv fn bounded_output(move full: str, cap: u64, items: Vec<Request>, spans: Vec<JobSpan>) -> str
     needs { Workspace, std.sys.Fs, std.sys.Env } {
     let wire = cap != 0 && cap <= 8800
     if cap == 0 || (full.len() <= cap && (!wire || full.len() < 1534 || wire_size(full) <= 9200)) {
+        if cap == 0 || (!full.contains("```") && !full.contains("~~~")) { return move full }
         return fit_message(full, cap)
     }
     let kind = if items.is_empty() { "output capped:" } else { "batch output capped at ${cap}B from" }
@@ -221,13 +222,13 @@ test "batch preview span parity and pkg/cache FileStore LRU eviction bounds" {
         save_file(mut store, "src/mod_${k}.blood", st_zero, payload)
     }
     assert store.cache.len() == 4096 && store.cache.weight() == 4096 * 64
-    assert lookup_file(mut store, "src/mod_0.blood", st_zero).is_none()
+    assert lookup_file(mut store, "src/mod_0.blood", st_zero, .None).is_none()
     let hits: u64 = 0
     for k in 4000..4500 {
-        if lookup_file(mut store, "src/mod_${k}.blood", st_zero).is_some() { hits += 1 }
+        if lookup_file(mut store, "src/mod_${k}.blood", st_zero, .None).is_some() { hits += 1 }
     }
     assert hits == 500 && store.hits == 500
     let st_changed = std.sys.Stat { kind: .File, len: 64, modified: std.time.Timestamp { ns: 2000 }, inode: 1 }
-    assert lookup_file(mut store, "src/mod_4499.blood", st_changed).is_none()
+    assert lookup_file(mut store, "src/mod_4499.blood", st_changed, .None).is_none()
     assert store.cache.len() == 4095
 }
